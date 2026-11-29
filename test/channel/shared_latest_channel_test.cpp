@@ -84,7 +84,7 @@ class SharedLatestChannelTest : public ::testing::Test {
     return tx.offer(std::as_bytes(std::span{&sequence, 1})).has_value();
   }
 
-  static std::uint64_t decode(const salias::flow::Message& message) {
+  static std::uint64_t decode(const salias::Message& message) {
     std::uint64_t value = 0;
     std::memcpy(&value, message.payload.data(), sizeof(value));
     return value;
@@ -110,7 +110,7 @@ TEST_F(SharedLatestChannelTest, EvictionIntentRejectsReadsWithoutSkippingOrLeaki
   // Pause a writer between announcing an eviction and checking the consumer leases.
   std::atomic_ref<std::uint64_t>(intent_).store(16, std::memory_order_seq_cst);
   EXPECT_FALSE(rx.try_recv());
-  std::array<salias::flow::Message, 2> messages{};
+  std::array<salias::Message, 2> messages{};
   EXPECT_EQ(rx.try_recv_run(messages.data(), 2), 0u);
   EXPECT_EQ(cursors_[0].lease_start, kInactive);
   EXPECT_EQ(cursors_[0].position, 0u);
@@ -135,7 +135,7 @@ TEST_F(SharedLatestChannelTest, PinnedWriteFailureDoesNotEvictOrReserveSequenceN
   }
   auto rejected = tx.claim(sizeof(std::uint64_t));
   ASSERT_FALSE(rejected);
-  EXPECT_EQ(rejected.error(), salias::flow::FlowError::BackPressured);
+  EXPECT_EQ(rejected.error(), salias::channel::PublishError::BackPressured);
   EXPECT_EQ(retained_, kRetentionBytes);
   EXPECT_EQ(visible_, kCapacity);
   EXPECT_EQ(next_sequence_, 256u);
@@ -165,7 +165,7 @@ TEST_F(SharedLatestChannelTest, CannotEvictUncommittedClaimsOrExposePublicationH
   std::memset(second->payload.data(), 2, second->payload.size());
   auto rejected = tx.claim(8);
   ASSERT_FALSE(rejected);
-  EXPECT_EQ(rejected.error(), salias::flow::FlowError::BackPressured);
+  EXPECT_EQ(rejected.error(), salias::channel::PublishError::BackPressured);
   EXPECT_EQ(next_sequence_, 2u);
   EXPECT_EQ(retained_, 0u);
   tx.commit(*second);
@@ -196,7 +196,7 @@ TEST_F(SharedLatestChannelTest, RejectsMalformedEvictionHeadersWithoutChangingSh
     std::memcpy(bytes_, &header, sizeof(header));
     auto rejected = tx.claim(8);
     ASSERT_FALSE(rejected);
-    EXPECT_EQ(rejected.error(), salias::flow::FlowError::BackPressured);
+    EXPECT_EQ(rejected.error(), salias::channel::PublishError::BackPressured);
     EXPECT_EQ(retained_, 0u);
     EXPECT_EQ(visible_, kRetentionBytes);
     EXPECT_EQ(next_sequence_, 128u);
@@ -231,7 +231,7 @@ TEST_F(SharedLatestChannelTest, BatchLeasePinsEveryPayloadUntilFlush) {
   for (std::uint64_t sequence = 0; sequence < 256; ++sequence) {
     ASSERT_TRUE(offer(tx, sequence));
   }
-  std::array<salias::flow::Message, 32> messages{};
+  std::array<salias::Message, 32> messages{};
   EXPECT_EQ(rx.try_recv_run(nullptr, 32), 0u);
   EXPECT_EQ(rx.try_recv_run(messages.data(), 0), 0u);
   ASSERT_EQ(rx.try_recv_run(messages.data(), 32), 32u);
@@ -386,7 +386,7 @@ TEST_F(SharedLatestChannelTest, SeekCannotReleaseAnOutstandingBatchLease) {
   for (std::uint64_t sequence = 0; sequence < 256; ++sequence) {
     ASSERT_TRUE(offer(tx, sequence));
   }
-  std::array<salias::flow::Message, 16> messages{};
+  std::array<salias::Message, 16> messages{};
   ASSERT_EQ(rx.try_recv_run(messages.data(), 16), 16u);
   auto blocked = rx.skip_to_latest(0);
   ASSERT_FALSE(blocked);

@@ -14,9 +14,7 @@
 #include <thread>
 #include <vector>
 
-#include "core/channel/hybrid_mpsc.hpp"
 #include "core/frame/header.hpp"
-#include "core/wait/spin_pause.hpp"
 #include "salias/salias.hpp"
 
 namespace {
@@ -39,43 +37,6 @@ std::vector<std::byte> payload_for(std::size_t sequence) {
     payload[i] = static_cast<std::byte>((sequence + i) % 251);
   }
   return payload;
-}
-
-template <salias::channel::Order Ordering>
-void local_roundtrip() {
-  using Channel = salias::channel::HybridMpscChannel<Ordering, salias::wait::SpinPause>;
-  auto created = Channel::create(typename Channel::Config{
-      .num_producers = 1, .num_consumers = 2, .ring_capacity_per_producer = 4096});
-  require(created.has_value());
-  auto channel = std::move(*created);
-  auto publisher = channel.tx(0);
-  std::array subscribers{channel.rx(0), channel.rx(1)};
-  for (std::size_t group = 0; group < rounds * lengths.size(); ++group) {
-    std::size_t sent = 0;
-    while (sent < batch_size) {
-      const auto length = static_cast<std::uint32_t>(lengths[group % lengths.size()]);
-      auto batch = publisher.claim_batch(length, static_cast<std::uint32_t>(batch_size - sent));
-      require(batch && batch->frame_count > 0 && batch->payload_len == length);
-      // Poison padding so an oversized receive view cannot accidentally pass comparison.
-      std::ranges::fill(batch->region, std::byte{0xa5});
-      for (std::size_t index = 0; index < batch->frame_count; ++index) {
-        const auto payload = payload_for(group * batch_size + sent + index);
-        const auto offset = index * batch->frame_len + salias::frame::kHeaderSize;
-        std::ranges::copy(payload, batch->region.subspan(offset, payload.size()).begin());
-      }
-      publisher.commit_batch(*batch);
-      for (auto& subscriber : subscribers) {
-        for (std::size_t index = 0; index < batch->frame_count; ++index) {
-          const auto message = subscriber.try_recv();
-          const auto payload = payload_for(group * batch_size + sent + index);
-          require(message && std::ranges::equal(message->payload, payload));
-          subscriber.release(*message);
-        }
-        require(!subscriber.try_recv());
-      }
-      sent += batch->frame_count;
-    }
-  }
 }
 
 template <salias::Mode M>
@@ -161,8 +122,6 @@ void ipc_roundtrip() {
 
 int main() {
   try {
-    local_roundtrip<salias::channel::Order::Fifo>();
-    local_roundtrip<salias::channel::Order::Ordered>();
     ipc_roundtrip<salias::Mode::FifoMpsc>();
     ipc_roundtrip<salias::Mode::FifoMpmc>();
     ipc_roundtrip<salias::Mode::OrderedMpsc>();

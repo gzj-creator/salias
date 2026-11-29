@@ -1,5 +1,5 @@
 {
-  "aggregate_sha256": "186f9339429ab87fb9cdc9b8d1d8f455ad75809882c56e8a121dfe033456fd06",
+  "aggregate_sha256": "871a0e0560b8e687741b2cc55bc0ed2abfac935337f0e5fae27248d4e1fc9790",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
@@ -7,11 +7,11 @@
     "extras": 0,
     "removed": 23
   },
-  "basis_commit": "8f8e469b4a59c69046886bde87ab5627a12ce03b",
+  "basis_commit": "8778b2a4a732d61867d1dbba9e68170962b1f3af",
   "files": [
     {
       "path": "CMakeLists.txt",
-      "sha256": "d67d35023d9ffb056c01a0d7878b2f5a3d49c8f71c93260013df860dfe01fdf3"
+      "sha256": "ceffb4951585c42c6e063ca1089fe76027380d962a9bba3c33c63e20ecd786ee"
     },
     {
       "path": "cmake/saliasConfig.cmake.in",
@@ -19,47 +19,31 @@
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "04e56c443554ec3935b37dcb9f0e98ba156c86de85e039d1d3c9b81de795972f"
+      "sha256": "f6f640e76bbb575844e5fbd6fb5cfdb439a2ffc8c9ff84169cd17ebc1779d81d"
     },
     {
       "path": "mcpp.toml",
-      "sha256": "e8028336f85a020119271c302280f7dfee7c76d52a070416dbfb90759743528f"
+      "sha256": "a51a4a5e1ab52fc4ec73e800ebb0a53589328b82088c7d5a1289aefed77a60d8"
     },
     {
       "path": "src/core/CMakeLists.txt",
-      "sha256": "e15ddf7e0a31ce02eb5760a8751155393145f0ede3cda36582a6627aa2deefda"
+      "sha256": "9dcf43e7e685f0935285244602162d161f07ac667aed1e40a236b252684f79dc"
     },
     {
       "path": "src/core/channel/error.hpp",
-      "sha256": "97b0a71374a829c30b222458a6df9ff9308df1bfa6ddf5191ebea30d79e9800e"
+      "sha256": "5e4a98a1a19b07a3d317c049819de40153353436b096acae3f27fe8404a913e9"
     },
     {
-      "path": "src/core/channel/hybrid_control.hpp",
-      "sha256": "ee1edc36b9d06129ca4c5fcb9ddc1ef7d74c91378224579a1ce07db102c2fddd"
+      "path": "src/core/channel/hybrid_detail.hpp",
+      "sha256": "09520ca6ccba3aeec693e869005e5e83272a54f54e3b798e9881e782418eafd8"
     },
     {
-      "path": "src/core/channel/hybrid_mpsc.hpp",
-      "sha256": "e30e248f6d63a0c9154890d070a81bb1bdec1fbea775c7b0425303651d84a4c5"
+      "path": "src/core/channel/message.hpp",
+      "sha256": "8295771242b37404bb3f8e890df585f7a58327903dffb7ce3a75171adba1e4a0"
     },
     {
       "path": "src/core/channel/shared_hybrid_mpsc.hpp",
-      "sha256": "9ec770c7aaec0370f13bcb2c618f229d15deb910965b76d971f3d532ad86c7e3"
-    },
-    {
-      "path": "src/core/flow/consumer.hpp",
-      "sha256": "d36856d9b81857ab6ece3662b7b4f0c7ae22f4e1fe7c74b2cb915f8bf317818a"
-    },
-    {
-      "path": "src/core/flow/error.hpp",
-      "sha256": "df44ce84dca007bbd84f778dee20ceb79fe057a81b498c72d38205c6dc941cad"
-    },
-    {
-      "path": "src/core/flow/position.hpp",
-      "sha256": "ee7ea97b8fdc0d3edbd2183e12dc1b9b7ccc880b61e4968843291f01ed7dc100"
-    },
-    {
-      "path": "src/core/flow/producer.hpp",
-      "sha256": "f2abd0572f3f7a19d9a73a405451aba9268fa5468fa6eec38a43f82686da61dc"
+      "sha256": "434cc51cdb86e9d94532f0d13eac1c7892cd2348ec55de98232e75f445021adf"
     },
     {
       "path": "src/core/frame/codec.hpp",
@@ -96,10 +80,6 @@
     {
       "path": "src/core/platform/monotonic_clock.hpp",
       "sha256": "6cdc655f0cf6f20cec1fdac9f35071cb7a354e8b4f2334c4375cfc2eca0a306c"
-    },
-    {
-      "path": "src/core/ring/atomic_cell.hpp",
-      "sha256": "2ee519e307c6c4e26035df4dd85ff4f802d4e57c730c3ab1937761799cf4c663"
     },
     {
       "path": "src/core/ring/error.hpp",
@@ -183,11 +163,11 @@
     },
     {
       "path": "src/salias/include/salias/message.hpp",
-      "sha256": "2c4bf3c032ee9ddb423a524f055d6d25c8e24db155ccc2b15d446bd28479a3d4"
+      "sha256": "6ae592a72097eedc06e511c6a778f918af6d7f300999995439aafb3e73e8b71e"
     },
     {
       "path": "src/salias/include/salias/publisher.hpp",
-      "sha256": "307231bd4918a2d7d83d67f7f44b8906f61fc62cfacb9b185cd16babf3693f35"
+      "sha256": "e599e91bd55e8c22ebe57ebb0f731976e50b8f4d94a35fc0075a918f6d078ed8"
     },
     {
       "path": "src/salias/include/salias/salias.hpp",
@@ -198,12 +178,12 @@
       "sha256": "a998f54b4e445eb686bae6cc44b3415eea12e717b9e4ab5d462d0bb1ade7e164"
     }
   ],
-  "freeze_date": "2026-11-02",
+  "freeze_date": "2026-11-29",
   "module_export_counts": {
     "core": 29,
     "extras": 0
   },
-  "release_tag": "v6.2.0",
+  "release_tag": "v6.2.1",
   "schema_version": 1,
   "state": "v6_extras_removed_released",
   "wire_protocol_version": 15

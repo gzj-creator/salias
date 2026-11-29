@@ -16,6 +16,7 @@
 
 #include "core/channel/shared_hybrid_mpsc.hpp"
 #include "core/platform/mapping.hpp"
+#include "core/wait/wait_strategy.hpp"
 
 namespace {
 
@@ -128,7 +129,7 @@ class SharedReliableProbeTest : public ::testing::TestWithParam<std::tuple<bool,
     if (std::get<1>(GetParam())) {
       auto batch = tx.claim_batch(sizeof(std::uint64_t), max_frames);
       if (!batch) {
-        EXPECT_EQ(batch.error(), salias::flow::FlowError::BackPressured);
+        EXPECT_EQ(batch.error(), salias::channel::PublishError::BackPressured);
         return 0;
       }
       for (std::uint32_t index = 0; index < batch->frame_count; ++index) {
@@ -141,7 +142,7 @@ class SharedReliableProbeTest : public ::testing::TestWithParam<std::tuple<bool,
     }
     auto claim = tx.claim(sizeof(std::uint64_t));
     if (!claim) {
-      EXPECT_EQ(claim.error(), salias::flow::FlowError::BackPressured);
+      EXPECT_EQ(claim.error(), salias::channel::PublishError::BackPressured);
       return 0;
     }
     std::memcpy(claim->payload.data(), &claim->sequence, sizeof(claim->sequence));
@@ -325,11 +326,11 @@ TEST_P(SharedReliableProbeTest, EmptyConsumerVectorKeepsInvalidClaimSemantics) {
   if (std::get<1>(GetParam())) {
     const auto claim = tx.claim_batch(sizeof(std::uint64_t), 1);
     ASSERT_FALSE(claim);
-    EXPECT_EQ(claim.error(), salias::flow::FlowError::MessageTooLarge);
+    EXPECT_EQ(claim.error(), salias::channel::PublishError::MessageTooLarge);
   } else {
     const auto claim = tx.claim(sizeof(std::uint64_t));
     ASSERT_FALSE(claim);
-    EXPECT_EQ(claim.error(), salias::flow::FlowError::MessageTooLarge);
+    EXPECT_EQ(claim.error(), salias::channel::PublishError::MessageTooLarge);
   }
   EXPECT_EQ(probes(), 0u);
 }
@@ -476,5 +477,95 @@ TEST_P(SharedReliableProbeTest, BatchAllowsOnlySafePrefixWithoutProbing) {
 
 INSTANTIATE_TEST_SUITE_P(WindowsAndClaims, SharedReliableProbeTest,
                          ::testing::Combine(::testing::Bool(), ::testing::Bool()));
+
+/// @brief 桩 A：needs_wake() 恒为 false，模拟忙轮询策略；wake() 只计数。
+struct BusyPollWait {
+  int* wake_calls = nullptr;
+  constexpr bool needs_wake() const noexcept { return false; }
+  void wait(std::uint32_t*, std::uint32_t) noexcept {}
+  void wake(std::uint32_t*) noexcept { ++*wake_calls; }
+  void reset() noexcept {}
+};
+
+/// @brief 桩 B（对照）：needs_wake() 恒为 true，不提供 activate()；wake() 只计数。
+struct WakeWithoutActivateWait {
+  int* wake_calls = nullptr;
+  constexpr bool needs_wake() const noexcept { return true; }
+  void wait(std::uint32_t*, std::uint32_t) noexcept {}
+  void wake(std::uint32_t*) noexcept { ++*wake_calls; }
+  void reset() noexcept {}
+};
+
+/// 与 Tx::wake_consumer() 中 if constexpr 的条件相同：策略是否提供 activate()。
+template <class Wait>
+concept ProvidesActivate = requires(Wait& strategy) { strategy.activate(); };
+
+static_assert(salias::wait::WaitStrategy<BusyPollWait>);
+static_assert(salias::wait::WaitStrategy<WakeWithoutActivateWait>);
+static_assert(!ProvidesActivate<WakeWithoutActivateWait>);
+
+/// @brief 按 shared_latest_channel_test.cpp 的方式在进程内构造单 producer 的 Fifo 通道，
+///        wait_word 指向调用方的局部变量，然后 claim 并 commit 一帧。
+template <class Wait>
+void commit_one_frame(std::uint32_t& wait_word, Wait strategy) {
+  using WaitChannel = salias::channel::SharedHybridMpscChannel<salias::channel::Order::Fifo, Wait>;
+  std::uint64_t visible = 0;
+  std::uint64_t sequence = 0;
+  std::uint64_t consumer_position = 0;
+  std::uint64_t consumer_sequence = 0;
+  std::uint32_t producer_count = 1;
+  std::uint32_t consumer_count = 1;
+  typename WaitChannel::ProducerSharedState producer{
+      .visible_producer_pos = &visible,
+      .local_sequence = &sequence,
+      .consumers = {},
+  };
+  producer.consumers.push_back(typename WaitChannel::ConsumerSharedState{
+      .position = &consumer_position,
+      .sequence = &consumer_sequence,
+  });
+  auto mapping = salias::platform::Mapping::create({.size = 4096});
+  ASSERT_TRUE(mapping);
+  auto ring = salias::ring::MagicRing::create(std::move(*mapping));
+  ASSERT_TRUE(ring);
+  std::vector<salias::ring::MagicRing> rings;
+  rings.push_back(std::move(*ring));
+  std::vector<typename WaitChannel::ProducerSharedState> producers;
+  producers.push_back(std::move(producer));
+  auto channel = WaitChannel(std::move(rings), std::move(producers),
+                             typename WaitChannel::SharedControl{
+                                 .consumer_sequences = {},
+                                 .wait_word = &wait_word,
+                                 .num_producers = &producer_count,
+                                 .num_consumers = &consumer_count,
+                             },
+                             std::move(strategy));
+  auto tx = channel.tx(0);
+  auto claim = tx.claim(sizeof(std::uint64_t));
+  ASSERT_TRUE(claim);
+  tx.commit(*claim);
+  // 8 字节帧头加 8 字节 payload。水位前进时 commit 才调用 wake_consumer()。
+  ASSERT_EQ(visible, 16u);
+}
+
+/// 迁移 HybridMpscChannelTest.CommitSkipsWakeForBusyPollingStrategy（需求 10.6、10.7）。
+/// needs_wake() 为 true 时 wake_consumer() 先给 wait_word 加 1；只有策略提供 activate()
+/// 且消费到通知票据时才再加 1 并调用 wake()（附录 D.9）。
+TEST(SharedReliableWakeTest, CommitSkipsWakeForBusyPollingAndWithoutActivateOnlyBumpsWaitWord) {
+  std::uint32_t busy_poll_word = 0;
+  int busy_poll_wakes = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      commit_one_frame(busy_poll_word, BusyPollWait{.wake_calls = &busy_poll_wakes}));
+  EXPECT_EQ(busy_poll_word, 0u);
+  EXPECT_EQ(busy_poll_wakes, 0);
+
+  // 对照：同样构造并 commit 一次，needs_wake() 为 true 时 wait_word 变为 1。
+  std::uint32_t control_word = 0;
+  int control_wakes = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      commit_one_frame(control_word, WakeWithoutActivateWait{.wake_calls = &control_wakes}));
+  EXPECT_EQ(control_word, 1u);
+  EXPECT_EQ(control_wakes, 0);
+}
 
 }  // namespace

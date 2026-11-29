@@ -4,9 +4,11 @@
  */
 #include "salias/fixed_channel.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sched.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -71,6 +73,30 @@ template <
         (Topology == salias::FixedTopology::Spsc || Topology == salias::FixedTopology::Mpsc ? 1
                                                                                             : 2)>
 using Fixed = salias::FixedChannel<Topology, Schema, Capacity, Producers, Consumers>;
+
+TEST(FixedChannelTest, CreateUsesExpectedControlAndRingShmNames) {
+  const std::string name = unique_name("shm-names");
+  using Channel = Fixed<salias::FixedTopology::Spsc, PayloadSchema, 8>;
+  const auto created = Channel::create(name);
+  ASSERT_TRUE(created);
+
+  std::uint64_t hash = 14695981039346656037ull;
+  for (const unsigned char character : name) {
+    hash ^= character;
+    hash *= 1099511628211ull;
+  }
+  constexpr char hex_digits[] = "0123456789abcdef";
+  std::string base = "/salias-fixed-";
+  for (int shift = 60; shift >= 0; shift -= 4) {
+    base.push_back(hex_digits[(hash >> shift) & 0x0fu]);
+  }
+  for (const char* suffix : {"-c", "-r"}) {
+    const std::string path = base + suffix;
+    const int fd = ::shm_open(path.c_str(), O_RDONLY, 0);
+    ASSERT_GE(fd, 0) << path;
+    EXPECT_EQ(::close(fd), 0);
+  }
+}
 
 TEST(FixedChannelTest, SpscNamedCreateConnectSchemaAndClaimPaths) {
   const std::string name = unique_name("spsc");

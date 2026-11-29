@@ -1,7 +1,5 @@
 add_library(salias_core STATIC
   platform/mapping.cpp
-  flow/consumer.cpp
-  flow/producer.cpp
   ring/magic_ring.cpp
 )
 add_library(salias::salias_core ALIAS salias_core)

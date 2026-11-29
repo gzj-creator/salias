@@ -1,7 +1,7 @@
 [package]
 name = "salias"
 namespace = "gzj-creator"
-version = "6.2.0"
+version = "6.2.1"
 description = "Shared-memory IPC channels"
 standard = "c++23"
 platforms = ["linux", "macos"]
@@ -15,7 +15,6 @@ path = "src/salias.cppm"
 [build]
 sources = ["src/salias.cppm", "src/salias/src/channel.cpp",
            "src/core/platform/mapping.cpp",
-           "src/core/flow/consumer.cpp", "src/core/flow/producer.cpp",
            "src/core/ring/magic_ring.cpp"]
 include_dirs = ["src", "src/salias/include"]
 cxxflags = ["-Wall", "-Wextra", "-Wpedantic"]

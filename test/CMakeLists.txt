@@ -115,7 +115,6 @@ salias_enable_sanitizers(salias_platform_tests)
 salias_register_test(salias_platform_tests "$<TARGET_FILE:salias_platform_tests>")
 
 add_executable(salias_ring_tests
-  ring/atomic_cell_test.cpp
   ring/fast_spsc_ring_test.cpp
   ring/fast_ring_topologies_test.cpp
   ring/magic_ring_test.cpp
@@ -138,18 +137,7 @@ salias_enable_sanitizers(salias_frame_tests)
 
 salias_register_test(salias_frame_tests "$<TARGET_FILE:salias_frame_tests>")
 
-add_executable(salias_flow_tests
-  flow/spsc_flow_test.cpp
-)
-target_link_libraries(salias_flow_tests PRIVATE salias_core GTest::gtest_main)
-
-salias_enable_warnings(salias_flow_tests)
-salias_enable_sanitizers(salias_flow_tests)
-
-salias_register_test(salias_flow_tests "$<TARGET_FILE:salias_flow_tests>")
-
 add_executable(salias_channel_tests
-  channel/hybrid_mpsc_channel_test.cpp
   channel/shared_latest_channel_test.cpp
   channel/shared_reliable_channel_test.cpp
 )
@@ -165,6 +153,8 @@ add_executable(salias_api_tests
   api/claim_api_v4_test.cpp
   api/fixed_channel_test.cpp
   api/latest_subscription_test.cpp
+  api/layout_contract_test.cpp
+  api/named_control_image_test.cpp
 )
 target_link_libraries(salias_api_tests PRIVATE salias GTest::gtest_main)
 
@@ -172,6 +162,15 @@ salias_enable_warnings(salias_api_tests)
 salias_enable_sanitizers(salias_api_tests)
 
 salias_register_test(salias_api_tests "$<TARGET_FILE:salias_api_tests>")
+
+add_executable(salias_shm_util_tests
+  api/shm_naming_property_test.cpp
+)
+target_link_libraries(salias_shm_util_tests PRIVATE salias GTest::gtest_main)
+target_include_directories(salias_shm_util_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/salias/src")
+salias_enable_warnings(salias_shm_util_tests)
+salias_enable_sanitizers(salias_shm_util_tests)
+salias_register_test(salias_shm_util_tests "$<TARGET_FILE:salias_shm_util_tests>")
 
 # P3-1 非对称屏障用例：需要 core 头以便直接检查进程级注册状态与 heavy fence 故障注入。
 # 故障注入开关（SALIAS_TEST_HOOKS）只放开测试专用的 setter，被检查的原子变量本身

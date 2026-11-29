@@ -33,7 +33,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -50,6 +49,7 @@
 #include "core/platform/monotonic_clock.hpp"
 #include "core/platform/asymmetric_fence.hpp"
 #include "core/ring/magic_ring.hpp"
+#include "shm_util.hpp"
 
 namespace salias {
 /// @brief salias 顶层命名空间，聚合公共 API（channel/publisher/subscriber）及其实现细节。
@@ -63,23 +63,11 @@ inline constexpr std::size_t kControlSize = 16u * 1024u;  // 控制段固定 16 
 inline constexpr std::size_t kCacheLineGuard = 128;  // 双 cache line 填充宽度，规避伪共享。
 inline constexpr std::size_t kMaxProducers = 16;  // 单 channel 最大 producer 数。
 inline constexpr std::size_t kMaxConsumers = 8;   // 单 channel 最大 consumer 数。
-inline constexpr std::size_t kHugePage2MiB = std::size_t{2} * 1024 * 1024;     // 2 MiB huge page。
-inline constexpr std::size_t kHugePage1GiB = std::size_t{1024} * 1024 * 1024;  // 1 GiB huge page。
-inline constexpr std::uint32_t kNamedFlagHugetlbfs = 1u;  // flags 位 0：是否用 hugetlbfs。
-inline constexpr std::uint32_t kNamedHugeShift = 1u;      // huge page 编码起始位移。
-inline constexpr std::uint32_t kNamedHugeMask = 0x6u;     // huge page 编码 2 位掩码。
 // 非法端点哨兵值，用于标记未分配或无效的 producer/consumer id。
 inline constexpr std::uint32_t kInvalidEndpoint = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint64_t kDeadProcessStartToken = std::numeric_limits<std::uint64_t>::max();
-inline constexpr const char* kDefaultHugetlbfsDir = "/dev/hugepages";  // hugetlbfs 默认挂载点。
 // 发布窗口下限（字节）：非 0 窗口须不小于一页，避免小于一次 poll 批量导致长期回压。
 inline constexpr std::size_t kMinPublicationWindow = 4096;
-
-#if defined(MAP_POPULATE)
-inline constexpr int kPopulateFlag = MAP_POPULATE;
-#else
-inline constexpr int kPopulateFlag = 0;
-#endif
 
 /// @brief 具名 ring 的后端存储类型。
 /// @details PosixShm 使用 shm_open 共享内存；Hugetlbfs 使用挂载在 hugetlbfs 的普通文件，
@@ -197,6 +185,80 @@ static_assert(sizeof(NamedControl) <= kControlSize);
 static_assert(sizeof(NamedControl) == 14'208);
 static_assert(offsetof(NamedControl, global_sequence) == 2 * kCacheLineGuard);
 
+static_assert(alignof(NamedPositionSlot) == 64);
+static_assert(offsetof(NamedPositionSlot, value) == 0);
+static_assert(offsetof(NamedPositionSlot, pad) == 8);
+
+static_assert(alignof(NamedConsumerSlot) == 64);
+static_assert(offsetof(NamedConsumerSlot, state) == 0);
+static_assert(offsetof(NamedConsumerSlot, pid) == 8);
+static_assert(offsetof(NamedConsumerSlot, delivery_policy) == 12);
+static_assert(offsetof(NamedConsumerSlot, process_start) == 16);
+static_assert(offsetof(NamedConsumerSlot, notification_ticket) == 24);
+static_assert(offsetof(NamedConsumerSlot, pad) == 32);
+
+static_assert(alignof(NamedConsumerCursorSlot) == 64);
+static_assert(offsetof(NamedConsumerCursorSlot, position) == 0);
+static_assert(offsetof(NamedConsumerCursorSlot, sequence) == 8);
+static_assert(offsetof(NamedConsumerCursorSlot, message_sequence) == 16);
+static_assert(offsetof(NamedConsumerCursorSlot, generation) == 24);
+static_assert(offsetof(NamedConsumerCursorSlot, lease_start) == 32);
+static_assert(offsetof(NamedConsumerCursorSlot, lease_end) == 40);
+static_assert(offsetof(NamedConsumerCursorSlot, lagged_messages) == 48);
+static_assert(offsetof(NamedConsumerCursorSlot, skipped_messages) == 56);
+
+static_assert(sizeof(NamedProducerSlot) == 768);
+static_assert(alignof(NamedProducerSlot) == 128);
+static_assert(offsetof(NamedProducerSlot, visible_producer_pos) == 0);
+static_assert(offsetof(NamedProducerSlot, local_sequence) == 8);
+static_assert(offsetof(NamedProducerSlot, reservation_position) == 16);
+static_assert(offsetof(NamedProducerSlot, reservation_sequence) == 24);
+static_assert(offsetof(NamedProducerSlot, retained_position) == 32);
+static_assert(offsetof(NamedProducerSlot, retention_intent) == 40);
+static_assert(offsetof(NamedProducerSlot, reservation_message_sequence) == 48);
+static_assert(offsetof(NamedProducerSlot, retained_message_sequence) == 56);
+static_assert(offsetof(NamedProducerSlot, hot_pad) == 64);
+static_assert(offsetof(NamedProducerSlot, producer_pid) == 128);
+static_assert(offsetof(NamedProducerSlot, producer_process_start) == 136);
+static_assert(offsetof(NamedProducerSlot, claim_active) == 144);
+static_assert(offsetof(NamedProducerSlot, coordination_pad) == 148);
+static_assert(offsetof(NamedProducerSlot, consumers) == 256);
+
+static_assert(alignof(NamedControl) == 128);
+static_assert(offsetof(NamedControl, magic) == 0);
+static_assert(offsetof(NamedControl, version) == 4);
+static_assert(offsetof(NamedControl, mode) == 8);
+static_assert(offsetof(NamedControl, flags) == 12);
+static_assert(offsetof(NamedControl, capacity) == 16);
+static_assert(offsetof(NamedControl, fixed_payload_size) == 24);
+static_assert(offsetof(NamedControl, ready) == 32);
+static_assert(offsetof(NamedControl, wait_word) == 36);
+static_assert(offsetof(NamedControl, notification_enabled) == 40);
+static_assert(offsetof(NamedControl, publication_window) == 48);
+static_assert(offsetof(NamedControl, high_watermark_percent) == 56);
+static_assert(offsetof(NamedControl, publication_window_messages) == 64);
+static_assert(offsetof(NamedControl, registration_gate) == 72);
+static_assert(offsetof(NamedControl, registration_gate_process_start) == 80);
+static_assert(offsetof(NamedControl, schema_id) == 88);
+static_assert(offsetof(NamedControl, schema_version) == 96);
+static_assert(offsetof(NamedControl, schema_flags) == 100);
+static_assert(offsetof(NamedControl, claim_fence_protocol) == 104);
+static_assert(offsetof(NamedControl, pad) == 105);
+static_assert(offsetof(NamedControl, global_sequence) == 256);
+static_assert(offsetof(NamedControl, next_producer) == 384);
+static_assert(offsetof(NamedControl, num_producers) == 512);
+static_assert(offsetof(NamedControl, next_consumer) == 640);
+static_assert(offsetof(NamedControl, num_consumers) == 768);
+static_assert(offsetof(NamedControl, consumers) == 896);
+static_assert(offsetof(NamedControl, consumer_sequences) == 1408);
+static_assert(offsetof(NamedControl, producers) == 1920);
+
+static_assert(kNamedMagic == 0x53414C43u);
+static_assert(kNamedVersion == 15);
+static_assert(kControlSize == 16'384);
+static_assert(kMaxProducers == 16);
+static_assert(kMaxConsumers == 8);
+
 /// @brief 依据 channel 模式推导 ordering 语义。
 /// @details FifoMpsc/FifoMpmc 采用 FIFO 顺序；OrderedMpsc/OrderedMpmc 采用有序（按
 /// 序列号）语义。
@@ -227,30 +289,6 @@ bool is_valid_channel_name(std::string_view name) noexcept {
     }
   }
   return true;
-}
-
-/// @brief 将公共 channel 名编码为固定长度 POSIX shm 键，规避 macOS 的短名称限制。
-std::uint64_t channel_name_hash(std::string_view name) noexcept {
-  constexpr std::uint64_t offset_basis = 14695981039346656037ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  std::uint64_t hash = offset_basis;
-  for (const unsigned char character : name) {
-    hash ^= character;
-    hash *= prime;
-  }
-  return hash;
-}
-
-std::string encoded_channel_name(std::string_view name) {
-  constexpr std::array<char, 16> hex_digits = {'0', '1', '2', '3', '4', '5', '6', '7',
-                                               '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
-  std::array<char, 16> encoded{};
-  std::uint64_t hash = channel_name_hash(name);
-  for (std::size_t index = encoded.size(); index != 0; --index) {
-    encoded[index - 1] = hex_digits[hash & 0x0fu];
-    hash >>= 4;
-  }
-  return std::string(encoded.data(), encoded.size());
 }
 
 /// @brief 判断 value 是否为 2 的幂。
@@ -366,21 +404,6 @@ bool is_valid_ring_capacity(std::uint64_t capacity) noexcept {
   return page_size > 0 && size % static_cast<std::size_t>(page_size) == 0;
 }
 
-/// @brief 返回指定 huge page 规格对应的字节大小，None 返回 0。
-/// @param huge huge page 规格。
-/// @return 字节大小；None 为 0。
-std::size_t huge_page_size(HugePage huge) noexcept {
-  switch (huge) {
-    case HugePage::None:
-      return 0;
-    case HugePage::Size2MB:
-      return kHugePage2MiB;
-    case HugePage::Size1GB:
-      return kHugePage1GiB;
-  }
-  return 0;
-}
-
 /// @brief 将公共 API 层的 HugePage 枚举转换为平台层 platform::HugePage 枚举。
 /// @param huge 公共层 huge page 规格。
 /// @return 平台层对应值。
@@ -401,18 +424,19 @@ platform::HugePage to_platform_huge_page(HugePage huge) noexcept {
 /// @param huge huge page 规格。
 /// @return 容量整除页大小返回 true。
 bool is_valid_huge_capacity(std::size_t capacity, HugePage huge) noexcept {
-  const std::size_t page_size = huge_page_size(huge);
+  const std::size_t page_size = shm_detail::huge_page_size(huge);
   return page_size == 0 || capacity % page_size == 0;
 }
 
 /// @brief 构造控制段的 POSIX 共享内存名称（/salias-<name>-ctl）。
 std::string control_shm_name(std::string_view name) {
-  return "/salias-" + encoded_channel_name(name) + "-c";
+  return "/salias-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-c";
 }
 
 /// @brief 构造某 producer 的 ring 的 POSIX 共享内存名称（/salias-<name>-ring-<id>）。
 std::string ring_shm_name(std::string_view name, std::uint32_t producer_id) {
-  return "/salias-" + encoded_channel_name(name) + "-r-" + std::to_string(producer_id);
+  return "/salias-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-r-" +
+         std::to_string(producer_id);
 }
 
 /// @brief 构造某 producer 的 ring 在 hugetlbfs 文件系统中的公开名（不含目录）。
@@ -420,61 +444,10 @@ std::string ring_public_name(std::string_view name, std::uint32_t producer_id) {
   return std::string(name) + "-producer-" + std::to_string(producer_id);
 }
 
-/// @brief 读取 hugetlbfs 挂载目录，优先取环境变量 SALIAS_HUGETLBFS_DIR，否则用默认值。
-std::string hugetlbfs_dir() {
-  if (const char* directory = std::getenv("SALIAS_HUGETLBFS_DIR");
-      directory != nullptr && directory[0] != '\0') {
-    return directory;
-  }
-  return kDefaultHugetlbfsDir;
-}
-
-/// @brief 构造某 ring 在 hugetlbfs 中的完整文件路径，自动去除尾部多余斜杠。
+/// @brief 根据公开名构造 ring 在 hugetlbfs 中的完整路径。
 std::string huge_ring_path(std::string_view name) {
-  std::string directory = hugetlbfs_dir();
-  if (!directory.empty() && directory.back() == '/') {
-    directory.pop_back();
-  }
-  return directory + "/salias-" + std::string(name) + "-ring";
-}
-
-/// @brief 将 HugePage 规格编码为控制段 flags 位字段（bit0=hugetlbfs，bit1-2=huge 编码）。
-/// @param huge huge page 规格。
-/// @return 编码后的 flags 值。
-std::uint32_t named_flags_for(HugePage huge) noexcept {
-  switch (huge) {
-    case HugePage::None:
-      return 0;
-    case HugePage::Size2MB:
-      return kNamedFlagHugetlbfs | (1u << kNamedHugeShift);
-    case HugePage::Size1GB:
-      return kNamedFlagHugetlbfs | (2u << kNamedHugeShift);
-  }
-  return 0;
-}
-
-/// @brief 反向解码控制段 flags 为 NamedRingSpec，用于 connect 端重建后端信息。
-/// @param flags 控制段 flags 字段。
-/// @retval std::nullopt flags 含未知位或 huge 编码非法。
-/// @retval NamedRingSpec 解析成功。
-/// @note 拒绝任何未知位，保证未来扩展时旧端点不会误用新标志。
-std::optional<NamedRingSpec> named_ring_spec_from_flags(std::uint32_t flags) noexcept {
-  constexpr std::uint32_t known_mask = kNamedFlagHugetlbfs | kNamedHugeMask;
-  if ((flags & ~known_mask) != 0) {
-    return std::nullopt;
-  }
-  const bool hugetlbfs = (flags & kNamedFlagHugetlbfs) != 0;
-  const std::uint32_t huge_code = (flags & kNamedHugeMask) >> kNamedHugeShift;
-  if (!hugetlbfs) {
-    return huge_code == 0 ? std::optional<NamedRingSpec>{NamedRingSpec{}} : std::nullopt;
-  }
-  if (huge_code == 1) {
-    return NamedRingSpec{.backend = NamedRingBackend::Hugetlbfs, .huge = HugePage::Size2MB};
-  }
-  if (huge_code == 2) {
-    return NamedRingSpec{.backend = NamedRingBackend::Hugetlbfs, .huge = HugePage::Size1GB};
-  }
-  return std::nullopt;
+  auto directory = shm_detail::hugetlbfs_dir();
+  return shm_detail::join_dir(std::move(directory), "salias-" + std::string(name) + "-ring");
 }
 
 /// @brief 依据 HugePage 规格正向构造 NamedRingSpec，用于 create 端。
@@ -484,55 +457,19 @@ NamedRingSpec named_ring_spec_for(HugePage huge) noexcept {
              : NamedRingSpec{.backend = NamedRingBackend::Hugetlbfs, .huge = huge};
 }
 
+/// @brief 反向解码控制段 flags 为 NamedRingSpec，用于 connect 端重建后端信息。
+/// @param flags 控制段 flags 字段。
+/// @retval std::nullopt flags 含未知位或 huge 编码非法。
+/// @retval NamedRingSpec 解析成功。
+/// @note 拒绝任何未知位，保证未来扩展时旧端点不会误用新标志。
+std::optional<NamedRingSpec> named_ring_spec_from_flags(std::uint32_t flags) noexcept {
+  return shm_detail::decode_huge_flags(flags).transform(named_ring_spec_for);
+}
+
 /// @brief 返回某 ring 在清理时使用的名称：hugetlbfs 用文件路径，PosixShm 用 shm 名称。
 std::string ring_cleanup_name(std::string_view public_name, const std::string& shm_name,
                               NamedRingSpec spec) {
   return spec.backend == NamedRingBackend::Hugetlbfs ? huge_ring_path(public_name) : shm_name;
-}
-
-/// @brief 若 fd 有效则关闭，忽略返回值，供 RAII 与错误路径统一使用。
-void close_if_open(int fd) noexcept {
-  if (fd >= 0) {
-    static_cast<void>(::close(fd));
-  }
-}
-
-/// @brief 以 O_CREAT|O_EXCL 创建指定大小的 POSIX 共享内存段，失败时自动回收。
-/// @param name shm 名称（以 / 开头）。
-/// @param size 段大小（字节）。
-/// @retval fd>=0 成功。
-/// @retval -1 创建或 ftruncate 失败（已清理半成品）。
-/// @note O_EXCL 保证首个创建者独占；失败时 unlink 防止遗留空段。
-int create_sized_shm(const std::string& name, std::size_t size) noexcept {
-  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-  if (fd < 0) {
-    return -1;
-  }
-  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
-    close_if_open(fd);
-    static_cast<void>(::shm_unlink(name.c_str()));
-    return -1;
-  }
-  return fd;
-}
-
-/// @brief 在 hugetlbfs 挂载点创建指定大小的文件，失败时自动回收。
-/// @param name ring 公开名（不含目录）。
-/// @param size 文件大小（字节）。
-/// @retval fd>=0 成功。
-/// @retval -1 创建或 ftruncate 失败（已清理半成品）。
-int create_sized_hugetlbfs_file(std::string_view name, std::size_t size) {
-  const std::string path = huge_ring_path(name);
-  const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-  if (fd < 0) {
-    return -1;
-  }
-  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
-    close_if_open(fd);
-    static_cast<void>(::unlink(path.c_str()));
-    return -1;
-  }
-  return fd;
 }
 
 /// @brief RAII 封装控制段的 mmap 映射与文件描述符生命周期。
@@ -545,7 +482,7 @@ class ControlMapping {
   /// @retval ControlMapping 成功。
   /// @retval Error::PlatformFail 创建或映射失败。
   static Result<ControlMapping> create(const std::string& name) noexcept {
-    const int fd = create_sized_shm(name, kControlSize);
+    const int fd = shm_detail::create_sized_shm(name, kControlSize);
     if (fd < 0) {
       return std::unexpected(Error::PlatformFail);
     }
@@ -566,11 +503,11 @@ class ControlMapping {
     }
     struct stat status {};
     if (::fstat(fd, &status) != 0) {
-      close_if_open(fd);
+      shm_detail::close_if_open(fd);
       return std::unexpected(Error::PlatformFail);
     }
     if (status.st_size != static_cast<off_t>(kControlSize)) {
-      close_if_open(fd);
+      shm_detail::close_if_open(fd);
       return std::unexpected(Error::NotFound);
     }
     return map_fd(fd);
@@ -604,10 +541,10 @@ class ControlMapping {
  private:
   /// @brief 将已打开的 fd 以 MAP_SHARED|MAP_POPULATE 映射，失败时关闭 fd。
   static Result<ControlMapping> map_fd(int fd) noexcept {
-    void* mapped =
-        ::mmap(nullptr, kControlSize, PROT_READ | PROT_WRITE, MAP_SHARED | kPopulateFlag, fd, 0);
+    void* mapped = ::mmap(nullptr, kControlSize, PROT_READ | PROT_WRITE,
+                          shm_detail::populate_mmap_flags(), fd, 0);
     if (mapped == MAP_FAILED) {
-      close_if_open(fd);
+      shm_detail::close_if_open(fd);
       return std::unexpected(Error::PlatformFail);
     }
     return ControlMapping(static_cast<std::byte*>(mapped), kControlSize, fd);
@@ -621,7 +558,7 @@ class ControlMapping {
     if (base_ != nullptr) {
       static_cast<void>(::munmap(base_, len_));
     }
-    close_if_open(fd_);
+    shm_detail::close_if_open(fd_);
     base_ = nullptr;
     len_ = 0;
     fd_ = -1;
@@ -633,13 +570,13 @@ class ControlMapping {
 };
 
 /// @brief 将 flow 层错误映射为公共 API 层 Error。
-Error map_flow_error(flow::FlowError error) noexcept {
+Error map_publish_error(channel::PublishError error) noexcept {
   switch (error) {
-    case flow::FlowError::Ok:
+    case channel::PublishError::Ok:
       return Error::Ok;
-    case flow::FlowError::BackPressured:
+    case channel::PublishError::BackPressured:
       return Error::BackPressured;
-    case flow::FlowError::MessageTooLarge:
+    case channel::PublishError::MessageTooLarge:
       return Error::MessageTooLarge;
   }
   return Error::BadConfig;
@@ -687,7 +624,7 @@ Error map_platform_error(platform::PlatformError error) noexcept {
 Result<ring::MagicRing> map_ring_from_fd(int fd, std::size_t capacity, HugePage huge) noexcept {
   auto mapped = platform::Mapping::map_shared_fd(
       fd, platform::MapOptions{.size = capacity, .huge = to_platform_huge_page(huge)});
-  close_if_open(fd);
+  shm_detail::close_if_open(fd);
   if (!mapped) {
     return std::unexpected(map_platform_error(mapped.error()));
   }
@@ -708,8 +645,8 @@ Result<ring::MagicRing> map_ring_from_fd(int fd, std::size_t capacity, HugePage 
 Result<ring::MagicRing> create_named_ring(std::string_view public_name, const std::string& shm_name,
                                           std::size_t capacity, NamedRingSpec spec) {
   const int fd = spec.backend == NamedRingBackend::Hugetlbfs
-                     ? create_sized_hugetlbfs_file(public_name, capacity)
-                     : create_sized_shm(shm_name, capacity);
+                     ? shm_detail::create_sized_file(huge_ring_path(public_name), capacity)
+                     : shm_detail::create_sized_shm(shm_name, capacity);
   if (fd < 0) {
     return std::unexpected(Error::PlatformFail);
   }
@@ -1282,11 +1219,7 @@ class NamedChannelState {
     }
     static_cast<void>(::shm_unlink(control_name_.c_str()));
     for (const auto& ring_name : ring_names_) {
-      if (hugetlbfs_) {
-        static_cast<void>(::unlink(ring_name.c_str()));
-      } else {
-        static_cast<void>(::shm_unlink(ring_name.c_str()));
-      }
+      shm_detail::unlink_by_backend(ring_name, hugetlbfs_);
     }
     owns_names_ = false;
   }
@@ -1339,11 +1272,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
   std::vector<std::string> cleanup_names;
   auto cleanup_created_names = [&]() noexcept {
     for (const auto& cleanup_name : cleanup_names) {
-      if (ring_spec.backend == NamedRingBackend::Hugetlbfs) {
-        static_cast<void>(::unlink(cleanup_name.c_str()));
-      } else {
-        static_cast<void>(::shm_unlink(cleanup_name.c_str()));
-      }
+      shm_detail::unlink_by_backend(cleanup_name, ring_spec.backend == NamedRingBackend::Hugetlbfs);
     }
     static_cast<void>(::shm_unlink(control_name.c_str()));
   };
@@ -1371,7 +1300,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
     control->magic = kNamedMagic;
     control->version = kNamedVersion;
     control->mode = static_cast<std::uint32_t>(M);
-    control->flags = named_flags_for(config.huge);
+    control->flags = shm_detail::encode_huge_flags(config.huge);
     control->capacity = config.capacity;
     control->fixed_payload_size = schema.payload_size;
     control->schema_id = schema.schema_id;
@@ -1688,7 +1617,7 @@ Publisher<M, RawPayloadSchema>::Publisher(std::shared_ptr<PublisherEndpoint<M>> 
 /// @param claim 底层 flow 层返回的 claim（含 payload 区域与 producer id）。
 template <Mode M>
 PublishClaim<M, RawPayloadSchema>::PublishClaim(const PublisherEndpoint<M>* owner,
-                                                flow::Claim claim) noexcept
+                                                channel::Claim claim) noexcept
     : owner_(owner), claim_(claim), committed_(false) {}
 
 /// @brief 移动构造；源对象置为已提交空状态，确保其析构不再 commit。
@@ -1767,7 +1696,7 @@ Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim(
   }
   auto claim = endpoint_->tx.claim(static_cast<std::uint32_t>(payload_len));
   if (!claim) {
-    return std::unexpected(map_flow_error(claim.error()));
+    return std::unexpected(map_publish_error(claim.error()));
   }
   return PublishClaim<M>(endpoint_.get(), claim.value());
 }
@@ -1787,7 +1716,7 @@ Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim_for(
   }
   auto claim = endpoint_->tx.claim(static_cast<std::uint32_t>(payload_len), *deadline, true);
   if (!claim) {
-    return std::unexpected(map_flow_error(claim.error()));
+    return std::unexpected(map_publish_error(claim.error()));
   }
   return PublishClaim<M>(endpoint_.get(), claim.value());
 }
@@ -1803,7 +1732,7 @@ Result<bool> Publisher<M, RawPayloadSchema>::offer(std::span<const std::byte> pa
   }
   auto offered = endpoint_->tx.offer(payload);
   if (!offered) {
-    return std::unexpected(map_flow_error(offered.error()));
+    return std::unexpected(map_publish_error(offered.error()));
   }
   return offered.value();
 }
@@ -1823,7 +1752,7 @@ Result<bool> Publisher<M, RawPayloadSchema>::offer_for(std::span<const std::byte
   }
   auto offered = endpoint_->tx.offer(payload, *deadline, true);
   if (!offered) {
-    return std::unexpected(map_flow_error(offered.error()));
+    return std::unexpected(map_publish_error(offered.error()));
   }
   return offered.value();
 }
@@ -1858,7 +1787,7 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::offer_batch(
                                     : static_cast<std::uint32_t>(payloads.size());
     auto batch = endpoint_->tx.claim_batch(static_cast<std::uint32_t>(first_size), limit);
     if (!batch) {
-      return std::unexpected(map_flow_error(batch.error()));
+      return std::unexpected(map_publish_error(batch.error()));
     }
     for (std::uint32_t index = 0; index < batch->frame_count; ++index) {
       // 每帧在连续区域中的偏移 = 帧序号 * 帧长 + 帧头大小，跳过帧头写入 payload。
@@ -1876,7 +1805,7 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::offer_batch(
   for (const auto payload : payloads) {
     auto offered = endpoint_->tx.offer(payload);
     if (!offered) {
-      return published == 0 ? Result<std::size_t>{std::unexpected(map_flow_error(offered.error()))}
+      return published == 0 ? Result<std::size_t>{std::unexpected(map_publish_error(offered.error()))}
                             : Result<std::size_t>{published};
     }
     ++published;
@@ -1913,7 +1842,7 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::offer_batch_for(
     auto batch =
         endpoint_->tx.claim_batch(static_cast<std::uint32_t>(first_size), limit, *deadline, true);
     if (!batch) {
-      return std::unexpected(map_flow_error(batch.error()));
+      return std::unexpected(map_publish_error(batch.error()));
     }
     for (std::uint32_t index = 0; index < batch->frame_count; ++index) {
       auto destination = batch->region.subspan(static_cast<std::size_t>(index) * batch->frame_len +
@@ -1931,7 +1860,7 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::offer_batch_for(
   for (const auto payload : payloads) {
     auto offered = endpoint_->tx.offer(payload, *deadline, true);
     if (!offered) {
-      return published == 0 ? Result<std::size_t>{std::unexpected(map_flow_error(offered.error()))}
+      return published == 0 ? Result<std::size_t>{std::unexpected(map_publish_error(offered.error()))}
                             : Result<std::size_t>{published};
     }
     ++published;

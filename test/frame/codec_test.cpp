@@ -17,6 +17,7 @@
 #include <cstdint>
 
 #include "core/frame/header.hpp"
+#include "core/frame/sequence.hpp"
 
 namespace {  // 匿名命名空间：帧编解码测试用例，仅本编译单元可见。
 
@@ -71,6 +72,22 @@ TEST(FrameCodecTest, ExpiringFrameAddsAlignedTransportMetadata) {
   EXPECT_EQ(salias::frame::frame_len(8, true), 24u);
   EXPECT_EQ(salias::frame::frame_len(9, true), 32u);
   EXPECT_EQ(salias::frame::frame_len(9, true) - salias::frame::frame_len(9), 8u);
+}
+
+/// 验证 sequence 序列号低 24 位入帧头 metadata、高 40 位入旁路存储的拆分重建。
+TEST(FrameSequenceTest, EncodesLowSequenceBitsAndPreservesFlags) {
+  constexpr std::uint64_t kSequence = 0x1234'5678'9ABCull;
+  constexpr std::uint32_t kFlags = salias::frame::FLAG_BEGIN | salias::frame::FLAG_END;
+
+  std::uint32_t meta = kFlags;
+  std::uint64_t sequence_high = 0;
+
+  salias::frame::encode_sequence(kSequence, meta, sequence_high);
+
+  EXPECT_EQ(meta & 0xFFu, kFlags);
+  EXPECT_EQ((meta >> 8) & 0x00FF'FFFFu, 0x0078'9ABCu);
+  EXPECT_EQ(sequence_high, kSequence >> 24);
+  EXPECT_EQ(salias::frame::decode_sequence(meta, sequence_high), kSequence);
 }
 
 }  // namespace

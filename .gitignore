@@ -17,3 +17,12 @@ CMakeUserPresets.json
 
 # 基准测试/运行时产生的日志，不应提交
 *.log
+
+# 基准原始输出与 v6.2.1 验收产物
+/doc/benchmarks/**/raw/
+/doc/benchmarks/**/profiles/
+/doc/benchmarks/2026-11-28-v6.2.1-simplification/*
+!/doc/benchmarks/2026-11-28-v6.2.1-simplification/README.md
+!/doc/benchmarks/2026-11-28-v6.2.1-simplification/workstreams/
+/doc/benchmarks/2026-11-28-v6.2.1-simplification/workstreams/*
+!/doc/benchmarks/2026-11-28-v6.2.1-simplification/workstreams/W4-std-headers-baseline.json

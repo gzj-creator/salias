@@ -166,9 +166,8 @@ std::string unique_name(std::string_view suffix) {
          std::string(suffix);
 }
 
-/// @brief 复算控制段 shm 名称，用于构造“已创建但尚未 ftruncate”的竞态现场。
-/// @details 该编码是连接协议的一部分；测试直接构造半成品段，验证连接端不会映射零长文件。
-std::string control_shm_name_for_test(std::string_view name) {
+/// @brief 按共享内存协议独立计算控制段或 ring 的 POSIX shm 名称。
+std::string shm_name_for_test(std::string_view name, std::string_view suffix) {
   std::uint64_t hash = 14695981039346656037ull;
   for (const unsigned char character : name) {
     hash ^= character;
@@ -180,7 +179,7 @@ std::string control_shm_name_for_test(std::string_view name) {
     encoded[index - 1] = hex_digits[hash & 0x0fu];
     hash >>= 4;
   }
-  return "/salias-" + std::string(encoded.data(), encoded.size()) + "-c";
+  return "/salias-" + std::string(encoded.data(), encoded.size()) + std::string(suffix);
 }
 
 /// @brief 构造一个最小可用的 channel 配置。
@@ -234,7 +233,7 @@ salias::Message wait_for_message(salias::Subscriber<M>& subscriber) {
 
 TEST(ChannelApiTest, ConnectDoesNotMapZeroSizedControlSegment) {
   const std::string name = unique_name("zero-sized-control");
-  const std::string shm_name = control_shm_name_for_test(name);
+  const std::string shm_name = shm_name_for_test(name, "-c");
   const int fd = ::shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
   ASSERT_GE(fd, 0);
   ASSERT_EQ(::close(fd), 0);
@@ -243,6 +242,17 @@ TEST(ChannelApiTest, ConnectDoesNotMapZeroSizedControlSegment) {
   EXPECT_FALSE(connected);
   EXPECT_EQ(connected.error(), salias::Error::NotFound);
   EXPECT_EQ(::shm_unlink(shm_name.c_str()), 0);
+}
+
+TEST(ChannelApiTest, CreateUsesExpectedProducerRingShmName) {
+  const auto config = config_for(salias::Mode::FifoMpsc, "ring-name");
+  const auto created = salias::Channel<salias::Mode::FifoMpsc>::create(config);
+  ASSERT_TRUE(created);
+
+  const std::string path = shm_name_for_test(config.name, "-r-0");
+  const int fd = ::shm_open(path.c_str(), O_RDONLY, 0);
+  ASSERT_GE(fd, 0) << path;
+  EXPECT_EQ(::close(fd), 0);
 }
 
 TEST(ChannelApiTest, TypedSendAndCopyReceiveRoundTripWithoutBorrowedRelease) {
@@ -882,6 +892,50 @@ TEST(ChannelApiTest, StalePayloadCannotImpersonateFutureHeaderAfterVariableWrap)
   EXPECT_EQ(subscriber.poll(32, [](const salias::Message&) noexcept {}), 0u);
 }
 
+/// @brief 验证 FifoMpsc 环绕复用同一物理槽位时，未提交的 claim 不会暴露上一轮的已提交帧：
+///   capacity 4096 时，4088 字节 payload 加 8 字节帧头正好占满整个 ring。第一帧 release 后，
+///   第二次 try_claim 从位置 4096 开始，按 pos & (capacity - 1) 落回同一槽位，payload 地址
+///   与第一次相同；提交前 try_recv 返回空，提交后收到第二次写入的内容，sequence 为 1。
+TEST(ChannelApiTest, FifoMpscWrappedClaimReusesSlotWithoutExposingStaleFrame) {
+  auto created = salias::Channel<salias::Mode::FifoMpsc>::create(
+      config_for(salias::Mode::FifoMpsc, "fifo-wrapped-claim-slot"));
+  ASSERT_TRUE(created);
+  auto channel = std::move(*created);
+  auto publisher = channel.publisher();
+  auto subscriber = channel.subscriber();
+  constexpr std::size_t kPayloadSize = 4088;
+
+  auto first = publisher.try_claim(kPayloadSize);
+  ASSERT_TRUE(first);
+  std::byte* const slot = first->payload().data();
+  std::ranges::fill(first->payload(), std::byte{0x11});
+  publisher.commit(std::move(*first));
+  auto first_message = subscriber.try_recv();
+  ASSERT_TRUE(first_message);
+  EXPECT_EQ(first_message->sequence, 0u);
+  // release 立即回写消费位置 4096，生产者才能再次申请整个 ring。
+  subscriber.release(*first_message);
+
+  auto wrapped = publisher.try_claim(kPayloadSize);
+  ASSERT_TRUE(wrapped);
+  EXPECT_EQ(wrapped->payload().data(), slot);
+  std::ranges::fill(wrapped->payload(), std::byte{0x22});
+  // 槽位里还是第一帧的已提交帧头。可见水位仍是 4096，try_recv 不会读这个位置；
+  // 帧头的序列号低位是 0，也与期望的 1 不符。
+  EXPECT_FALSE(subscriber.try_recv());
+  publisher.commit(std::move(*wrapped));
+
+  auto wrapped_message = subscriber.try_recv();
+  ASSERT_TRUE(wrapped_message);
+  EXPECT_EQ(wrapped_message->position, 4096u);
+  EXPECT_EQ(wrapped_message->sequence, 1u);
+  EXPECT_EQ(wrapped_message->payload.size(), kPayloadSize);
+  EXPECT_TRUE(std::ranges::all_of(wrapped_message->payload,
+                                  [](std::byte value) { return value == std::byte{0x22}; }));
+  subscriber.release(*wrapped_message);
+  EXPECT_FALSE(subscriber.try_recv());
+}
+
 template <salias::Mode M>
 void check_concurrent_batches() {
   constexpr std::uint32_t kProducers = 3;
@@ -1123,6 +1177,77 @@ TEST(ChannelApiTest, OrderedMpscWaitsForEarlierGlobalSequence) {
   subscriber.release(*second_message);
 }
 
+/// @brief 验证 OrderedMpsc 的 poll 停在跨 producer 的全局序列号空洞处，补齐后跨 ring 继续：
+///   p2、p0、p1 依次 claim 得到 sequence 0、1、2；只提交 p2 与 p1 时 poll 只交付 sequence 0，
+///   提交 p0 后再依次交付 sequence 1 与 2。
+TEST(ChannelApiTest, OrderedMpscPollStopsAtCrossProducerGapAndResumes) {
+  auto config = config_for(salias::Mode::OrderedMpsc, "ordered-cross-producer-gap");
+  config.num_producers = 3;
+  auto created = salias::Channel<salias::Mode::OrderedMpsc>::create(config);
+  ASSERT_TRUE(created);
+  auto channel = std::move(*created);
+  // 依次创建 p0、p1、p2，producer_id 分别为 0、1、2。
+  std::array publishers{channel.publisher(), channel.publisher(), channel.publisher()};
+  auto subscriber = channel.subscriber();
+
+  // 全局 sequence 在 try_claim 时分配。sent 的下标即该 sequence，payload 记录来源 producer。
+  const std::array<Payload, 3> sent{
+      Payload{.producer = 2, .sequence = 0},
+      Payload{.producer = 0, .sequence = 1},
+      Payload{.producer = 1, .sequence = 2},
+  };
+  auto first = publishers[2].try_claim(sizeof(Payload));
+  auto gap = publishers[0].try_claim(sizeof(Payload));
+  auto later = publishers[1].try_claim(sizeof(Payload));
+  ASSERT_TRUE(first);
+  ASSERT_TRUE(gap);
+  ASSERT_TRUE(later);
+  std::memcpy(first->payload().data(), &sent[0], sizeof(Payload));
+  std::memcpy(gap->payload().data(), &sent[1], sizeof(Payload));
+  std::memcpy(later->payload().data(), &sent[2], sizeof(Payload));
+
+  std::uint64_t expected = 0;
+  auto check = [&](const salias::Message& message) noexcept {
+    ASSERT_LT(expected, sent.size());
+    EXPECT_EQ(message.sequence, expected);
+    EXPECT_EQ(message.producer_id, sent[expected].producer);
+    EXPECT_EQ(decode(message.payload), sent[expected]);
+    ++expected;
+  };
+
+  publishers[2].commit(std::move(*first));
+  publishers[1].commit(std::move(*later));
+  // sequence 2 已提交，但 sequence 1 仍是空洞：poll 交付 sequence 0 后停下，不越过空洞。
+  EXPECT_EQ(subscriber.poll(32, check), 1u);
+  EXPECT_EQ(subscriber.poll(32, check), 0u);
+
+  // 补齐空洞后，同一次 poll 从 p0 的 ring 继续读到 p1 的 ring。
+  publishers[0].commit(std::move(*gap));
+  EXPECT_EQ(subscriber.poll(32, check), 2u);
+  EXPECT_FALSE(subscriber.try_recv());
+}
+
+/// @brief 验证 OrderedMpsc 的 create 拒绝可能让序列号低位混淆的 ring 容量：
+///   帧头只存序列号低 24 位。2 个 producer 时，单个 ring 最多容纳的帧数（capacity / 8）
+///   必须少于 2^24。128 MiB 恰好是 2^24 帧，create 返回 BadConfig；其余配置相同、
+///   capacity 为 64 MiB（2^23 帧）的对照可以创建，说明拒绝来自序列号低位窗口校验。
+TEST(ChannelApiTest, OrderedMpscCreateRejectsCapacityThatCanAliasLowSequenceBits) {
+  auto aliasing = config_for(salias::Mode::OrderedMpsc, "ordered-sequence-window-128m");
+  aliasing.capacity = 128u * 1024u * 1024u;
+  aliasing.num_producers = 2;
+  auto rejected = salias::Channel<salias::Mode::OrderedMpsc>::create(aliasing);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), salias::Error::BadConfig);
+
+  // 对照：只把 capacity 减半。create 会建 2 个 64 MiB 的 ring 并预先缺页，
+  // 通道在用例结束时析构，删除控制段与 ring。
+  auto fitting = config_for(salias::Mode::OrderedMpsc, "ordered-sequence-window-64m");
+  fitting.capacity = 64u * 1024u * 1024u;
+  fitting.num_producers = 2;
+  auto accepted = salias::Channel<salias::Mode::OrderedMpsc>::create(fitting);
+  ASSERT_TRUE(accepted) << static_cast<int>(accepted.error());
+}
+
 /// @brief 验证 FifoMpmc 模式下同一条消息会被广播到每一个 subscriber。
 TEST(ChannelApiTest, FifoMpmcDeliversEachMessageToEverySubscriber) {
   auto config = config_for(salias::Mode::FifoMpmc, "fifo-fanout");
@@ -1210,6 +1335,41 @@ TEST(ChannelApiTest, OfferBatchPublishesContiguousMessages) {
     EXPECT_EQ(decode(message->payload).sequence, expected);
     subscriber.release(*message);
   }
+}
+
+/// @brief 验证 OrderedMpsc 的 offer_batch 为等长批次分配连续的全局 sequence：
+///   3 条等长 payload 经 claim_batch 一次取得 3 个连续 sequence，新建通道上从 0 开始；
+///   一次 poll 按 sequence 0、1、2 交付，producer_id 与 payload 与发布时一致。
+TEST(ChannelApiTest, OrderedMpscOfferBatchAssignsContiguousGlobalSequences) {
+  auto created = salias::Channel<salias::Mode::OrderedMpsc>::create(
+      config_for(salias::Mode::OrderedMpsc, "ordered-offer-batch-sequences"));
+  ASSERT_TRUE(created);
+  auto channel = std::move(*created);
+  auto publisher = channel.publisher();
+  auto subscriber = channel.subscriber();
+
+  // sent 的下标即期望的全局 sequence；唯一的 producer 的 producer_id 为 0。
+  const std::array<Payload, 3> sent{
+      Payload{.producer = 0, .sequence = 0},
+      Payload{.producer = 0, .sequence = 1},
+      Payload{.producer = 0, .sequence = 2},
+  };
+  const std::array encoded{encode(sent[0]), encode(sent[1]), encode(sent[2])};
+  const std::array<std::span<const std::byte>, 3> payloads{encoded[0], encoded[1], encoded[2]};
+  auto published = publisher.offer_batch(payloads);
+  ASSERT_TRUE(published);
+  EXPECT_EQ(*published, 3u);
+
+  std::uint64_t expected = 0;
+  auto check = [&](const salias::Message& message) noexcept {
+    ASSERT_LT(expected, sent.size());
+    EXPECT_EQ(message.sequence, expected);
+    EXPECT_EQ(message.producer_id, sent[expected].producer);
+    EXPECT_EQ(decode(message.payload), sent[expected]);
+    ++expected;
+  };
+  EXPECT_EQ(subscriber.poll(32, check), 3u);
+  EXPECT_FALSE(subscriber.try_recv());
 }
 
 /// @brief 验证 connect 在模式不匹配时返回 BadConfig——

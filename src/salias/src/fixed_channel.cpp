@@ -10,20 +10,20 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+
+#include "shm_util.hpp"
 
 namespace salias::detail {
 
@@ -33,19 +33,6 @@ inline constexpr std::uint64_t kFixedMagic = 0x53414C4649584544ull;  // "SALFIXE
 inline constexpr std::uint32_t kFixedVersion = 1;
 inline constexpr std::size_t kControlSize = 4096;
 inline constexpr std::size_t kMaxNameLength = 128;
-inline constexpr std::size_t kHugePage2MiB = std::size_t{2} * 1024 * 1024;
-inline constexpr std::size_t kHugePage1GiB = std::size_t{1} * 1024 * 1024 * 1024;
-inline constexpr const char* kDefaultHugetlbfsDir = "/dev/hugepages";
-inline constexpr std::uint32_t kFlagHugetlbfs = 1u;
-inline constexpr std::uint32_t kHugeShift = 1u;
-inline constexpr std::uint32_t kHugeMask = 0x6u;
-
-#if defined(MAP_POPULATE)
-inline constexpr int kPopulateFlag = MAP_POPULATE;
-#else
-inline constexpr int kPopulateFlag = 0;
-#endif
-
 struct alignas(64) Control {
   std::uint64_t magic = 0;
   std::uint32_t version = 0;
@@ -64,6 +51,26 @@ struct alignas(64) Control {
 
 static_assert(offsetof(Control, ready) < 64);
 
+static_assert(sizeof(Control) == 128);
+static_assert(alignof(Control) == 64);
+static_assert(offsetof(Control, magic) == 0);
+static_assert(offsetof(Control, version) == 8);
+static_assert(offsetof(Control, flags) == 12);
+static_assert(offsetof(Control, schema_id) == 16);
+static_assert(offsetof(Control, schema_version) == 24);
+static_assert(offsetof(Control, payload_size) == 28);
+static_assert(offsetof(Control, ring_storage_size) == 32);
+static_assert(offsetof(Control, capacity_slots) == 40);
+static_assert(offsetof(Control, producer_count) == 48);
+static_assert(offsetof(Control, consumer_count) == 52);
+static_assert(offsetof(Control, ready) == 56);
+static_assert(offsetof(Control, reserved) == 60);
+static_assert(offsetof(Control, ring_mapping_size) == 64);
+
+static_assert(kFixedMagic == 0x53414C4649584544ull);
+static_assert(kFixedVersion == 1);
+static_assert(kControlSize == 4096);
+
 bool valid_name(std::string_view name) noexcept {
   if (name.empty() || name.size() > kMaxNameLength) {
     return false;
@@ -79,98 +86,22 @@ bool valid_name(std::string_view name) noexcept {
   return true;
 }
 
-std::uint64_t name_hash(std::string_view name) noexcept {
-  constexpr std::uint64_t offset_basis = 14695981039346656037ull;
-  constexpr std::uint64_t prime = 1099511628211ull;
-  std::uint64_t hash = offset_basis;
-  for (const unsigned char character : name) {
-    hash ^= character;
-    hash *= prime;
-  }
-  return hash;
-}
-
-std::string encoded_name(std::string_view name) {
-  constexpr std::array<char, 16> hex_digits = {'0', '1', '2', '3', '4', '5', '6', '7',
-                                               '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
-  std::array<char, 16> encoded{};
-  std::uint64_t hash = name_hash(name);
-  for (std::size_t index = encoded.size(); index != 0; --index) {
-    encoded[index - 1] = hex_digits[hash & 0x0fu];
-    hash >>= 4;
-  }
-  return std::string(encoded.data(), encoded.size());
-}
-
 std::string control_name(std::string_view name) {
-  return "/salias-fixed-" + encoded_name(name) + "-c";
+  return "/salias-fixed-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-c";
 }
 
 std::string ring_shm_name(std::string_view name) {
-  return "/salias-fixed-" + encoded_name(name) + "-r";
-}
-
-std::string hugetlbfs_dir() {
-  if (const char* value = std::getenv("SALIAS_HUGETLBFS_DIR");
-      value != nullptr && value[0] != '\0') {
-    return value;
-  }
-  return kDefaultHugetlbfsDir;
+  return "/salias-fixed-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-r";
 }
 
 std::string huge_ring_path(std::string_view name) {
-  std::string directory = hugetlbfs_dir();
-  if (!directory.empty() && directory.back() == '/') {
-    directory.pop_back();
-  }
-  return directory + "/salias-fixed-" + encoded_name(name) + "-r";
-}
-
-std::size_t huge_page_size(HugePage huge) noexcept {
-  switch (huge) {
-    case HugePage::None:
-      return 0;
-    case HugePage::Size2MB:
-      return kHugePage2MiB;
-    case HugePage::Size1GB:
-      return kHugePage1GiB;
-  }
-  return 0;
-}
-
-std::uint32_t flags_for(HugePage huge) noexcept {
-  switch (huge) {
-    case HugePage::None:
-      return 0;
-    case HugePage::Size2MB:
-      return kFlagHugetlbfs | (1u << kHugeShift);
-    case HugePage::Size1GB:
-      return kFlagHugetlbfs | (2u << kHugeShift);
-  }
-  return 0;
-}
-
-std::optional<HugePage> huge_from_flags(std::uint32_t flags) noexcept {
-  constexpr std::uint32_t known_mask = kFlagHugetlbfs | kHugeMask;
-  if ((flags & ~known_mask) != 0) {
-    return std::nullopt;
-  }
-  const bool hugetlbfs = (flags & kFlagHugetlbfs) != 0;
-  const std::uint32_t code = (flags & kHugeMask) >> kHugeShift;
-  if (!hugetlbfs) {
-    return code == 0 ? std::optional<HugePage>{HugePage::None} : std::nullopt;
-  }
-  if (code == 1) {
-    return HugePage::Size2MB;
-  }
-  if (code == 2) {
-    return HugePage::Size1GB;
-  }
-  return std::nullopt;
+  auto directory = shm_detail::hugetlbfs_dir();
+  const std::string shm_name = ring_shm_name(name);
+  return shm_detail::join_dir(std::move(directory), std::string_view(shm_name).substr(1));
 }
 
 std::size_t mapping_size_for(std::size_t storage_size, HugePage huge) noexcept {
-  std::size_t alignment = huge_page_size(huge);
+  std::size_t alignment = shm_detail::huge_page_size(huge);
   if (alignment == 0) {
     const long page = ::sysconf(_SC_PAGESIZE);
     if (page <= 0) {
@@ -185,57 +116,15 @@ std::size_t mapping_size_for(std::size_t storage_size, HugePage huge) noexcept {
   return (storage_size + alignment - 1) & ~(alignment - 1);
 }
 
-void close_if_open(int fd) noexcept {
-  if (fd >= 0) {
-    static_cast<void>(::close(fd));
-  }
-}
-
 void unlink_shm_name(const std::string& name) noexcept {
   if (!name.empty()) {
     static_cast<void>(::shm_unlink(name.c_str()));
   }
 }
 
-void unlink_ring_name(const std::string& name, bool hugetlbfs) noexcept {
-  if (name.empty()) {
-    return;
-  }
-  if (hugetlbfs) {
-    static_cast<void>(::unlink(name.c_str()));
-  } else {
-    static_cast<void>(::shm_unlink(name.c_str()));
-  }
-}
-
-int create_sized_shm(const std::string& name, std::size_t size) noexcept {
-  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-  if (fd < 0) {
-    return -1;
-  }
-  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
-    close_if_open(fd);
-    static_cast<void>(::shm_unlink(name.c_str()));
-    return -1;
-  }
-  return fd;
-}
-
-int create_sized_file(const std::string& path, std::size_t size) noexcept {
-  const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-  if (fd < 0) {
-    return -1;
-  }
-  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
-    close_if_open(fd);
-    static_cast<void>(::unlink(path.c_str()));
-    return -1;
-  }
-  return fd;
-}
-
 std::byte* map_region(int fd, std::size_t size) noexcept {
-  void* mapped = ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED | kPopulateFlag, fd, 0);
+  void* mapped =
+      ::mmap(nullptr, size, PROT_READ | PROT_WRITE, shm_detail::populate_mmap_flags(), fd, 0);
   return mapped == MAP_FAILED ? nullptr : static_cast<std::byte*>(mapped);
 }
 
@@ -271,7 +160,7 @@ struct FixedSharedSegment::State {
     }
     if (owns_names) {
       unlink_shm_name(control_name);
-      unlink_ring_name(ring_name, hugetlbfs);
+      shm_detail::unlink_by_backend(ring_name, hugetlbfs);
     }
   }
 };
@@ -298,30 +187,30 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
 
   const std::string control_path = control_name(name);
   const std::string data_path = huge == HugePage::None ? ring_shm_name(name) : huge_ring_path(name);
-  int control_fd = create_sized_shm(control_path, kControlSize);
+  int control_fd = shm_detail::create_sized_shm(control_path, kControlSize);
   if (control_fd < 0) {
     return std::unexpected(Error::PlatformFail);
   }
   std::byte* control = map_region(control_fd, kControlSize);
-  close_if_open(control_fd);
+  shm_detail::close_if_open(control_fd);
   if (control == nullptr) {
     unlink_shm_name(control_path);
     return std::unexpected(Error::PlatformFail);
   }
 
-  int ring_fd = huge == HugePage::None ? create_sized_shm(data_path, mapping_size)
-                                       : create_sized_file(data_path, mapping_size);
+  int ring_fd = huge == HugePage::None ? shm_detail::create_sized_shm(data_path, mapping_size)
+                                       : shm_detail::create_sized_file(data_path, mapping_size);
   if (ring_fd < 0) {
     static_cast<void>(::munmap(control, kControlSize));
     unlink_shm_name(control_path);
     return std::unexpected(Error::PlatformFail);
   }
   std::byte* ring = map_region(ring_fd, mapping_size);
-  close_if_open(ring_fd);
+  shm_detail::close_if_open(ring_fd);
   if (ring == nullptr) {
     static_cast<void>(::munmap(control, kControlSize));
     unlink_shm_name(control_path);
-    unlink_ring_name(data_path, huge != HugePage::None);
+    shm_detail::unlink_by_backend(data_path, huge != HugePage::None);
     return std::unexpected(Error::PlatformFail);
   }
 
@@ -329,7 +218,7 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
   auto* shared = reinterpret_cast<Control*>(control);
   shared->magic = kFixedMagic;
   shared->version = kFixedVersion;
-  shared->flags = flags_for(huge);
+  shared->flags = shm_detail::encode_huge_flags(huge);
   shared->schema_id = schema.schema_id;
   shared->schema_version = schema.version;
   shared->payload_size = schema.payload_size;
@@ -354,7 +243,7 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
     static_cast<void>(::munmap(ring, mapping_size));
     static_cast<void>(::munmap(control, kControlSize));
     unlink_shm_name(control_path);
-    unlink_ring_name(data_path, huge != HugePage::None);
+    shm_detail::unlink_by_backend(data_path, huge != HugePage::None);
     return std::unexpected(Error::OutOfMemory);
   }
 }
@@ -375,12 +264,12 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
     }
     struct stat status {};
     if (::fstat(fd, &status) != 0 || status.st_size != static_cast<off_t>(kControlSize)) {
-      close_if_open(fd);
+      shm_detail::close_if_open(fd);
       std::this_thread::yield();
       continue;
     }
     control = map_region(fd, kControlSize);
-    close_if_open(fd);
+    shm_detail::close_if_open(fd);
     if (control == nullptr) {
       return std::unexpected(Error::PlatformFail);
     }
@@ -419,7 +308,7 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
     cleanup_control();
     return std::unexpected(Error::BadConfig);
   }
-  const auto huge = huge_from_flags(shared->flags);
+  const auto huge = shm_detail::decode_huge_flags(shared->flags);
   if (!huge || shared->ring_mapping_size != mapping_size_for(layout.ring_storage_size, *huge)) {
     cleanup_control();
     return std::unexpected(Error::VersionMismatch);
@@ -442,12 +331,12 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
   const auto ring_mapping_size = static_cast<std::size_t>(shared->ring_mapping_size);
   if (::fstat(ring_fd, &ring_status) != 0 ||
       ring_status.st_size != static_cast<off_t>(ring_mapping_size)) {
-    close_if_open(ring_fd);
+    shm_detail::close_if_open(ring_fd);
     cleanup_control();
     return std::unexpected(Error::VersionMismatch);
   }
   std::byte* ring = map_region(ring_fd, ring_mapping_size);
-  close_if_open(ring_fd);
+  shm_detail::close_if_open(ring_fd);
   if (ring == nullptr) {
     cleanup_control();
     return std::unexpected(Error::PlatformFail);

@@ -106,7 +106,7 @@ salias_install_component(core "core-only")
 if(EXISTS "${install_prefix}/include/core")
   message(FATAL_ERROR "internal headers must not be installed to include/core")
 endif()
-if(NOT EXISTS "${install_prefix}/include/salias/core/flow/producer.hpp")
+if(NOT EXISTS "${install_prefix}/include/salias/core/channel/message.hpp")
   message(FATAL_ERROR "internal headers were not installed below include/salias/core")
 endif()
 if(EXISTS "${install_prefix}/include/salias/extras"

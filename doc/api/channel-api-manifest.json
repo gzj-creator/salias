@@ -2,7 +2,7 @@
   "schema_version": 1,
   "api": "salias-channel",
   "baseline_date": "2026-11-02",
-  "baseline_version": "6.2.0",
+  "baseline_version": "6.2.1",
   "current_api_state": "v6_extras_removed_released",
   "removal_metadata": {
     "approved_by": "repository owner",
@@ -115,9 +115,9 @@
     },
     {
       "name": "salias::Message",
-      "kind": "alias",
+      "kind": "struct",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/message.hpp", "line": 31, "declaration": "using Message = flow::Message;"},
+      "location": {"file": "src/core/channel/message.hpp", "line": 28, "declaration": "struct Message {"},
       "replacement": "salias::Message (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
     },
@@ -125,7 +125,7 @@
       "name": "salias::RawPayloadSchema",
       "kind": "struct",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/message.hpp", "line": 34, "declaration": "struct RawPayloadSchema final {};"},
+      "location": {"file": "src/salias/include/salias/message.hpp", "line": 31, "declaration": "struct RawPayloadSchema final {};"},
       "replacement": "salias::RawPayloadSchema (self; raw payload mode of Channel)",
       "exports": {"header": true, "umbrella": true, "module": false, "cmake": true, "mcpp": true},
       "notes": "Supporting marker for Channel<Mode>; raw and typed are one product, not two."
@@ -134,7 +134,7 @@
       "name": "salias::Schema",
       "kind": "struct_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/message.hpp", "line": 132, "declaration": "struct Schema final {"},
+      "location": {"file": "src/salias/include/salias/message.hpp", "line": 129, "declaration": "struct Schema final {"},
       "replacement": "salias::Schema<T, Id, Version> (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
       "notes": "Zero-runtime helper; schema ID and version remain explicit template arguments."
@@ -165,7 +165,7 @@
       "name": "salias::Publisher",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 113, "declaration": "class Publisher<M, RawPayloadSchema> {"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 107, "declaration": "class Publisher<M, RawPayloadSchema> {"},
       "replacement": "salias::Publisher<Mode, Schema> (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
       "notes": "Endpoint returned by a channel; not a product-selection entry."
@@ -290,7 +290,7 @@
       "name": "salias::FifoMpscPublisher",
       "kind": "endpoint_alias",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 290, "declaration": "using FifoMpscPublisher = Publisher<Mode::FifoMpsc>;"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 284, "declaration": "using FifoMpscPublisher = Publisher<Mode::FifoMpsc>;"},
       "replacement": "salias::Publisher<salias::Mode::FifoMpsc> (self alias; endpoint spelling only)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
     },
@@ -298,7 +298,7 @@
       "name": "salias::FifoMpmcPublisher",
       "kind": "endpoint_alias",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 291, "declaration": "using FifoMpmcPublisher = Publisher<Mode::FifoMpmc>;"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 285, "declaration": "using FifoMpmcPublisher = Publisher<Mode::FifoMpmc>;"},
       "replacement": "salias::Publisher<salias::Mode::FifoMpmc> (self alias; endpoint spelling only)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
     },
@@ -306,7 +306,7 @@
       "name": "salias::OrderedMpscPublisher",
       "kind": "endpoint_alias",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 292, "declaration": "using OrderedMpscPublisher = Publisher<Mode::OrderedMpsc>;"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 286, "declaration": "using OrderedMpscPublisher = Publisher<Mode::OrderedMpsc>;"},
       "replacement": "salias::Publisher<salias::Mode::OrderedMpsc> (self alias; endpoint spelling only)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
     },
@@ -314,7 +314,7 @@
       "name": "salias::OrderedMpmcPublisher",
       "kind": "endpoint_alias",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 293, "declaration": "using OrderedMpmcPublisher ="},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 287, "declaration": "using OrderedMpmcPublisher ="},
       "replacement": "salias::Publisher<salias::Mode::OrderedMpmc> (self alias; endpoint spelling only)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
     },
@@ -322,7 +322,7 @@
       "name": "salias::LatestMpmcPublisher",
       "kind": "endpoint_alias",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 295, "declaration": "using LatestMpmcPublisher = Publisher<Mode::LatestMpmc>;"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 289, "declaration": "using LatestMpmcPublisher = Publisher<Mode::LatestMpmc>;"},
       "replacement": "salias::Publisher<salias::Mode::LatestMpmc> (self alias; returned by LatestMpmcChannel)",
       "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
     },

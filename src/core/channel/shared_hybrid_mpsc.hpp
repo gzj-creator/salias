@@ -29,10 +29,8 @@
 #include <vector>
 
 #include "core/channel/error.hpp"
-#include "core/channel/hybrid_mpsc.hpp"
-#include "core/flow/consumer.hpp"
-#include "core/flow/error.hpp"
-#include "core/flow/producer.hpp"
+#include "core/channel/hybrid_detail.hpp"
+#include "core/channel/message.hpp"
 #include "core/frame/codec.hpp"
 #include "core/frame/header.hpp"
 #include "core/frame/sequence.hpp"
@@ -161,10 +159,8 @@ class SharedHybridMpscChannel {
     std::vector<ConsumerSharedState> consumers;  ///< 所有 consumer 对本 ring 的进度字。
   };
 
-  /// create() 的返回类型：成功返回 channel，失败返回 ChannelError。
-  using CreateResult = std::expected<SharedHybridMpscChannel, ChannelError>;
-  /// offer() 的返回类型：成功返回 true，失败返回 flow::FlowError。
-  using OfferResult = std::expected<bool, flow::FlowError>;
+  /// offer() 的返回类型：成功返回 true，失败返回 channel::PublishError。
+  using OfferResult = std::expected<bool, channel::PublishError>;
 
   class Tx;
   class Rx;
@@ -194,15 +190,8 @@ class SharedHybridMpscChannel {
           .ring = std::move(rings[i]),
           .shared = producer_states[i],
           // Fifo 模式下从共享内存 acquire-load 本地序列号，与发布方保持一致。
-          .local_sequence = producer_states[i].local_sequence == nullptr
-                                ? 0
-                                : std::atomic_ref<std::uint64_t>(*producer_states[i].local_sequence)
-                                      .load(std::memory_order_acquire),
-          .message_sequence =
-              producer_states[i].reservation_message_sequence == nullptr
-                  ? 0
-                  : std::atomic_ref<std::uint64_t>(*producer_states[i].reservation_message_sequence)
-                        .load(std::memory_order_acquire),
+          .local_sequence = load_or(producer_states[i].local_sequence, 0),
+          .message_sequence = load_or(producer_states[i].reservation_message_sequence, 0),
       });
     }
   }
@@ -215,18 +204,6 @@ class SharedHybridMpscChannel {
   SharedHybridMpscChannel(const SharedHybridMpscChannel&) = delete;
   /// 禁止拷贝赋值。
   SharedHybridMpscChannel& operator=(const SharedHybridMpscChannel&) = delete;
-
-  /**
-   * @brief 返回当前 producer 总数。
-   * @return producer 数量；control_.num_producers 为空时返回 0。
-   * @note 以 acquire 读取共享内存中的计数，确保看到建表方的写入。
-   */
-  std::uint32_t producer_count() const noexcept {
-    if (control_.num_producers == nullptr) {
-      return 0;
-    }
-    return std::atomic_ref<std::uint32_t>(*control_.num_producers).load(std::memory_order_acquire);
-  }
 
   /**
    * @brief 返回当前 consumer 总数。
@@ -373,16 +350,14 @@ class SharedHybridMpscChannel {
         expected, 0, std::memory_order_seq_cst, std::memory_order_relaxed));
   }
 
-  wait::FutexWaitToken notification_token() const noexcept {
-    if (control_.wait_word == nullptr || !wait_.needs_wake()) {
-      return {};
-    }
-    return wait::FutexWaitToken{
-        control_.wait_word,
-        std::atomic_ref<std::uint32_t>(*control_.wait_word).load(std::memory_order_acquire)};
+ private:
+  /// 构造期读取共享字：指针非空时以 acquire 读取，否则返回 fallback。
+  static std::uint64_t load_or(const std::uint64_t* word, std::uint64_t fallback) noexcept {
+    return word == nullptr ? fallback
+                           : std::atomic_ref<std::uint64_t>(*const_cast<std::uint64_t*>(word))
+                                 .load(std::memory_order_acquire);
   }
 
- private:
   /**
    * @brief 单个 producer 的 ring、共享进度字与本地序列号缓存。
    * @details 把共享内存指针(ProducerSharedState)与本地拷贝(local_sequence)聚合，
@@ -496,11 +471,6 @@ class SharedHybridMpscChannel {
   /// 判定 producer_id 是否有效(在 producer_rings_ 范围内)。
   bool has_producer(std::uint32_t producer_id) const noexcept {
     return producer_id < producer_rings_.size();
-  }
-
-  /// 判定 consumer_id 是否有效(小于共享内存中的 consumer 总数)。
-  bool has_consumer(std::uint32_t consumer_id) const noexcept {
-    return consumer_id < consumer_count();
   }
 
   bool has_consumer(std::uint32_t consumer_id, std::uint64_t registration_token) const noexcept {
@@ -760,7 +730,7 @@ class SharedHybridMpscChannel {
    *       过该水位，帧头用普通读即可看到 commit 之前的 payload。
    */
   template <bool FixedPayloadSize = false>
-  std::optional<flow::Message> try_read_from_ring(std::uint32_t producer_id, std::uint64_t position,
+  std::optional<salias::Message> try_read_from_ring(std::uint32_t producer_id, std::uint64_t position,
                                                   std::uint64_t target_sequence,
                                                   std::uint64_t visible_bound,
                                                   std::uint32_t fixed_payload_size = 0) noexcept {
@@ -791,7 +761,7 @@ class SharedHybridMpscChannel {
       return std::nullopt;
     }
 
-    return flow::Message{
+    return salias::Message{
         .payload = producer.ring.slice(
             position + frame::kHeaderSize + (has_expiry ? sizeof(std::uint64_t) : 0), payload_len),
         .position = position,
@@ -822,7 +792,7 @@ class SharedHybridMpscChannel {
   class Tx {
    public:
     /// claim_batch 的返回类型：成功返回 BatchClaim，失败返回 FlowError。
-    using BatchClaimResult = std::expected<flow::BatchClaim, flow::FlowError>;
+    using BatchClaimResult = std::expected<channel::BatchClaim, channel::PublishError>;
 
     /**
      * @brief 构造发送端句柄。
@@ -845,19 +815,11 @@ class SharedHybridMpscChannel {
       auto& shared = channel.producer_rings_[producer_id].shared;
       auto* visible_pos = shared.visible_producer_pos;
       auto* reservation_pos = shared.reservation_position;
-      if (reservation_pos != nullptr) {
-        producer_pos_ =
-            std::atomic_ref<std::uint64_t>(*reservation_pos).load(std::memory_order_acquire);
-      } else if (visible_pos != nullptr) {
-        // 端点创建/重连时只需同步一次共享尾位置；此后 Tx 由单线程独占，
-        // producer_pos_ 可作为权威本地写游标，发布时再 release-store 给 consumer。
-        producer_pos_ =
-            std::atomic_ref<std::uint64_t>(*visible_pos).load(std::memory_order_acquire);
-      }
-      if (visible_pos != nullptr) {
-        published_pos_ =
-            std::atomic_ref<std::uint64_t>(*visible_pos).load(std::memory_order_acquire);
-      }
+      // 端点创建/重连时只需同步一次共享尾位置；此后 Tx 由单线程独占，
+      // producer_pos_ 可作为权威本地写游标，发布时再 release-store 给 consumer。
+      // reservation_position 优先，visible_producer_pos 兜底。
+      producer_pos_ = load_or(reservation_pos != nullptr ? reservation_pos : visible_pos, 0);
+      published_pos_ = load_or(visible_pos, 0);
       auto& producer = channel.producer_rings_[producer_id];
       if (producer.shared.reservation_message_sequence != nullptr) {
         producer.message_sequence =
@@ -880,12 +842,12 @@ class SharedHybridMpscChannel {
      * @note 流控：先用缓存的消费者位置判断空间，缓存过期时才跨核刷新最小消费者位置。
      *       claim 不写帧头、不发布水位；可见性由后续 commit 的一次 release 建立。
      */
-    flow::Producer::ClaimResult claim(std::uint32_t payload_len,
+    channel::ClaimResult claim(std::uint32_t payload_len,
                                       std::uint64_t expires_at_monotonic_ns = 0,
                                       bool has_expiry = false) noexcept {
       if (channel_ == nullptr || !channel_->has_producer(producer_id_) ||
           (Ordering == Order::Ordered && channel_->control_.global_seq == nullptr)) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       auto& producer = channel_->producer_rings_[producer_id_];
@@ -893,27 +855,27 @@ class SharedHybridMpscChannel {
           (DropOldest && (producer.shared.retained_position == nullptr ||
                           producer.shared.retention_intent == nullptr)) ||
           (Ordering == Order::Fifo && producer.shared.local_sequence == nullptr)) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
       ClaimReservationGuard reservation_guard(channel_->control_, producer.shared,
                                               asymmetric_claim_fence_);
       if (!reservation_guard.acquired()) {
-        return std::unexpected(flow::FlowError::BackPressured);
+        return std::unexpected(channel::PublishError::BackPressured);
       }
 
       const std::size_t need = frame::frame_len(payload_len, has_expiry);
       if (need > producer.ring.capacity()) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       // 单写者本地游标是当前可写入起点；无需每条消息重读共享 visible position。
       const std::uint64_t tail = producer_pos_;
       if constexpr (DropOldest) {
         if (need > channel_->control_.retention_capacity) {
-          return std::unexpected(flow::FlowError::MessageTooLarge);
+          return std::unexpected(channel::PublishError::MessageTooLarge);
         }
         if (!prepare_drop_oldest_write(producer, tail, need, 1)) {
-          return std::unexpected(flow::FlowError::BackPressured);
+          return std::unexpected(channel::PublishError::BackPressured);
         }
       } else {
         const std::size_t effective_cap = channel_->effective_capacity(producer.ring.capacity());
@@ -922,7 +884,7 @@ class SharedHybridMpscChannel {
           // 缓存过期，跨核刷新最小消费者位置后再判一次(慢路径)。
           cached_consumer_pos_ = channel_->minimum_consumer_position(producer, tail, need);
           if (!hybrid_detail::has_capacity(effective_cap, tail, cached_consumer_pos_, need)) {
-            return std::unexpected(flow::FlowError::BackPressured);
+            return std::unexpected(channel::PublishError::BackPressured);
           }
         }
         const auto message_window = channel_->control_.publication_window_messages;
@@ -933,7 +895,7 @@ class SharedHybridMpscChannel {
                 channel_->minimum_consumer_message_sequence(producer);
             if (producer.message_sequence < cached_consumer_message_sequence_ ||
                 producer.message_sequence - cached_consumer_message_sequence_ >= message_window) {
-              return std::unexpected(flow::FlowError::BackPressured);
+              return std::unexpected(channel::PublishError::BackPressured);
             }
           }
         }
@@ -957,7 +919,7 @@ class SharedHybridMpscChannel {
       if (has_expiry) {
         meta |= frame::FLAG_HAS_EXPIRY;
       }
-      return flow::Claim{
+      return channel::Claim{
           .payload = producer.ring.slice_mut(
               tail + frame::kHeaderSize + (has_expiry ? sizeof(std::uint64_t) : 0), payload_len),
           .start_pos = tail,
@@ -984,7 +946,7 @@ class SharedHybridMpscChannel {
       if (channel_ == nullptr || !channel_->has_producer(producer_id_) ||
           (Ordering == Order::Ordered && channel_->control_.global_seq == nullptr) ||
           max_frames == 0) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       auto& producer = channel_->producer_rings_[producer_id_];
@@ -992,17 +954,17 @@ class SharedHybridMpscChannel {
           (DropOldest && (producer.shared.retained_position == nullptr ||
                           producer.shared.retention_intent == nullptr)) ||
           (Ordering == Order::Fifo && producer.shared.local_sequence == nullptr)) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
       ClaimReservationGuard reservation_guard(channel_->control_, producer.shared,
                                               asymmetric_claim_fence_);
       if (!reservation_guard.acquired()) {
-        return std::unexpected(flow::FlowError::BackPressured);
+        return std::unexpected(channel::PublishError::BackPressured);
       }
 
       const std::size_t per = frame::frame_len(payload_len, has_expiry);
       if (per > producer.ring.capacity()) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       const std::uint64_t tail = producer_pos_;
@@ -1010,7 +972,7 @@ class SharedHybridMpscChannel {
       if constexpr (DropOldest) {
         const std::size_t retention_capacity = channel_->control_.retention_capacity;
         if (per > retention_capacity) {
-          return std::unexpected(flow::FlowError::MessageTooLarge);
+          return std::unexpected(channel::PublishError::MessageTooLarge);
         }
         const std::size_t watermark_fit = retention_capacity / per;
         fit = static_cast<std::uint32_t>(std::min<std::size_t>(max_frames, watermark_fit));
@@ -1033,7 +995,7 @@ class SharedHybridMpscChannel {
           fit = low;
         }
         if (fit == 0) {
-          return std::unexpected(flow::FlowError::BackPressured);
+          return std::unexpected(channel::PublishError::BackPressured);
         }
       } else {
         const std::size_t effective_cap = channel_->effective_capacity(producer.ring.capacity());
@@ -1045,7 +1007,7 @@ class SharedHybridMpscChannel {
           fit =
               hybrid_detail::batch_fit(effective_cap, tail, cached_consumer_pos_, per, max_frames);
           if (fit == 0) {
-            return std::unexpected(flow::FlowError::BackPressured);
+            return std::unexpected(channel::PublishError::BackPressured);
           }
         }
         const auto message_window = channel_->control_.publication_window_messages;
@@ -1068,7 +1030,7 @@ class SharedHybridMpscChannel {
             allowed = fit_messages();
           }
           if (allowed == 0) {
-            return std::unexpected(flow::FlowError::BackPressured);
+            return std::unexpected(channel::PublishError::BackPressured);
           }
           fit = allowed;
         }
@@ -1089,7 +1051,7 @@ class SharedHybridMpscChannel {
       producer_pos_ = tail + span_bytes;
       producer.message_sequence += fit;
       publish_reservation(producer, producer_pos_, base_sequence + fit, producer.message_sequence);
-      return flow::BatchClaim{
+      return channel::BatchClaim{
           .region = producer.ring.slice_mut(tail, static_cast<std::size_t>(span_bytes)),
           .start_pos = tail,
           .frame_len = static_cast<std::uint32_t>(per),
@@ -1108,7 +1070,7 @@ class SharedHybridMpscChannel {
      * @note 乱序 commit 先记在本地 pending，不把可见尾推过空洞。更早的帧补上后
      *       一次 release 发布整个连续前缀。只在水位前进时唤醒消费者。
      */
-    void commit(const flow::Claim& claim) noexcept {
+    void commit(const channel::Claim& claim) noexcept {
       if (channel_ == nullptr || !channel_->has_producer(producer_id_)) {
         return;
       }
@@ -1132,7 +1094,7 @@ class SharedHybridMpscChannel {
      * @param batch claim_batch() 返回的 BatchClaim。
      * @note 同一线程内批末 release 覆盖批内全部普通写。乱序的整批同样不越过空洞。
      */
-    void commit_batch(const flow::BatchClaim& batch) noexcept {
+    void commit_batch(const channel::BatchClaim& batch) noexcept {
       if (channel_ == nullptr || !channel_->has_producer(producer_id_) || batch.frame_count == 0) {
         return;
       }
@@ -1164,7 +1126,7 @@ class SharedHybridMpscChannel {
     OfferResult offer(std::span<const std::byte> payload, std::uint64_t expires_at_monotonic_ns = 0,
                       bool has_expiry = false) noexcept {
       if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(flow::FlowError::MessageTooLarge);
+        return std::unexpected(channel::PublishError::MessageTooLarge);
       }
       auto claim_result =
           claim(static_cast<std::uint32_t>(payload.size()), expires_at_monotonic_ns, has_expiry);
@@ -1414,7 +1376,7 @@ class SharedHybridMpscChannel {
    */
   class Rx {
    public:
-    using ReceiveResult = std::expected<std::optional<flow::Message>, ReceiveError>;
+    using ReceiveResult = std::expected<std::optional<salias::Message>, ReceiveError>;
     using WaitTicketState = typename SharedHybridMpscChannel::WaitTicketState;
 
     /**
@@ -1440,11 +1402,8 @@ class SharedHybridMpscChannel {
       }
       // Ordered 模式：从全局 consumer_sequences 取回期望序列号。
       if constexpr (Ordering == Order::Ordered) {
-        if (consumer_id < channel.control_.consumer_sequences.size() &&
-            channel.control_.consumer_sequences[consumer_id] != nullptr) {
-          expected_sequence_ =
-              std::atomic_ref<std::uint64_t>(*channel.control_.consumer_sequences[consumer_id])
-                  .load(std::memory_order_acquire);
+        if (consumer_id < channel.control_.consumer_sequences.size()) {
+          expected_sequence_ = load_or(channel.control_.consumer_sequences[consumer_id], 0);
         }
       }
       // 逐 producer 取回本地读位置与序列号缓存，与共享内存对齐。
@@ -1454,21 +1413,9 @@ class SharedHybridMpscChannel {
         if (consumer_id >= consumers.size()) {
           continue;
         }
-        if (consumers[consumer_id].position != nullptr) {
-          read_positions_[producer_id] =
-              std::atomic_ref<std::uint64_t>(*consumers[consumer_id].position)
-                  .load(std::memory_order_acquire);
-        }
-        if (consumers[consumer_id].sequence != nullptr) {
-          next_sequences_[producer_id] =
-              std::atomic_ref<std::uint64_t>(*consumers[consumer_id].sequence)
-                  .load(std::memory_order_acquire);
-        }
-        if (consumers[consumer_id].message_sequence != nullptr) {
-          read_message_sequences_[producer_id] =
-              std::atomic_ref<std::uint64_t>(*consumers[consumer_id].message_sequence)
-                  .load(std::memory_order_acquire);
-        }
+        read_positions_[producer_id] = load_or(consumers[consumer_id].position, 0);
+        next_sequences_[producer_id] = load_or(consumers[consumer_id].sequence, 0);
+        read_message_sequences_[producer_id] = load_or(consumers[consumer_id].message_sequence, 0);
       }
       flushed_positions_ = read_positions_;
     }
@@ -1490,10 +1437,10 @@ class SharedHybridMpscChannel {
      *       可见位置缓存：仅当本地读位置追平缓存可见位时才跨核刷新，稳态批量消费时
      *       把跨核 load 从"每消息"降到"每批次每环一次"。
      */
-    std::optional<flow::Message> try_recv() noexcept { return try_recv_payload<false>(0); }
+    std::optional<salias::Message> try_recv() noexcept { return try_recv_payload<false>(0); }
 
     template <bool FixedPayloadSize>
-    std::optional<flow::Message> try_recv_payload(std::uint32_t fixed_payload_size) noexcept {
+    std::optional<salias::Message> try_recv_payload(std::uint32_t fixed_payload_size) noexcept {
       if constexpr (DropOldest) {
         auto received = try_recv_latest<FixedPayloadSize>(false, fixed_payload_size);
         return received ? *received : std::nullopt;
@@ -1640,7 +1587,7 @@ class SharedHybridMpscChannel {
         }
         auto position = start;
         auto sequence = first_sequence;
-        std::optional<flow::Message> last;
+        std::optional<salias::Message> last;
         while (position < visible) {
           auto message = channel_->template try_read_from_ring<FixedPayloadSize>(
               producer_id, position, sequence, visible, fixed_payload_size);
@@ -1673,7 +1620,7 @@ class SharedHybridMpscChannel {
      * @note 进度通常由调用方在批末 flush_progress()；若批首有过期帧，则在返回首条存活
      *       帧前先发布过期前缀，仍由该帧起点保护借用 payload。批内对下一帧帧头做 prefetch。
      */
-    std::uint32_t try_recv_run(flow::Message* out, std::uint32_t cap) noexcept {
+    std::uint32_t try_recv_run(salias::Message* out, std::uint32_t cap) noexcept {
       if constexpr (DropOldest) {
         return try_recv_run_latest(out, cap);
       } else {
@@ -1793,7 +1740,7 @@ class SharedHybridMpscChannel {
      * @note 无 wait_word 时退化为纯自旋；否则 acquire-load wait_word 作为期望值，
      *       交由等待策略等待(避免虚假唤醒导致的 busy-loop)。
      */
-    flow::Message recv() noexcept { return recv_payload<false>(0); }
+    salias::Message recv() noexcept { return recv_payload<false>(0); }
 
     /// Try activation and arm this registration's one-shot notification ticket.  nullopt means
     /// the endpoint identity is invalid; false means the nonblocking activation gate was busy.
@@ -1815,13 +1762,8 @@ class SharedHybridMpscChannel {
       }
     }
 
-    /// Return an epoch snapshot after arming and before the caller's complete data scan.
-    wait::FutexWaitToken notification_token() const noexcept {
-      return channel_ == nullptr ? wait::FutexWaitToken{} : channel_->notification_token();
-    }
-
     template <bool FixedPayloadSize>
-    flow::Message recv_payload(std::uint32_t fixed_payload_size) noexcept {
+    salias::Message recv_payload(std::uint32_t fixed_payload_size) noexcept {
       std::uint32_t spin_attempts = 0;
       for (;;) {
         if (channel_ == nullptr) {
@@ -1921,7 +1863,7 @@ class SharedHybridMpscChannel {
      *       Ordered 模式额外更新全局 consumer_sequences；Fifo 模式更新各环 sequence。
      *       本方法是"每消息回写"语义，批量场景请用 consume + flush_progress。
      */
-    void release(const flow::Message& message) noexcept {
+    void release(const salias::Message& message) noexcept {
       if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
           message.producer_id >= channel_->producer_rings_.size()) {
         return;
@@ -1970,7 +1912,7 @@ class SharedHybridMpscChannel {
      * @param message 已消费的消息。
      * @note 配合 flush_progress() 使用，将共享内存回写从"每消息"收敛为"每批次每环"。
      */
-    void consume(const flow::Message& message) noexcept {
+    void consume(const salias::Message& message) noexcept {
       if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
           message.producer_id >= channel_->producer_rings_.size()) {
         return;
@@ -2066,7 +2008,7 @@ class SharedHybridMpscChannel {
       return false;
     }
 
-    static bool is_expired(const flow::Message& message,
+    static bool is_expired(const salias::Message& message,
                            std::optional<std::uint64_t>& now_ns) noexcept {
       if ((message.meta & frame::FLAG_HAS_EXPIRY) == 0) {
         return false;
@@ -2301,7 +2243,7 @@ class SharedHybridMpscChannel {
       }
     }
 
-    std::uint32_t try_recv_run_latest(flow::Message* out, std::uint32_t cap) noexcept {
+    std::uint32_t try_recv_run_latest(salias::Message* out, std::uint32_t cap) noexcept {
       if (out == nullptr || cap == 0 || channel_ == nullptr ||
           !channel_->has_consumer(consumer_id_, registration_token_) ||
           channel_->producer_rings_.empty()) {

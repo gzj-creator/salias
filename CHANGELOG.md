@@ -16,6 +16,62 @@ are released.
 
 ## [Unreleased]
 
+以下条目的目标版本为 `v6.2.1`，打 tag 时移入 `## [v6.2.1] - YYYY-MM-DD`。
+
+### Added
+
+- 新增代码简化的验证工具 `tools/disasm_check/`：`disasm_compare.py` 用去掉 LTO 的 Release 选项分别编译
+  v6.2.0 基线树与当前树的对比编译单元（`channel.cpp`、`fixed_channel.cpp`、`magic_ring.cpp` 与探针
+  `probe_tu.cpp`），逐函数比较归一化后的反汇编，clang 下另比较热路径结构体布局；`frozen_body_check.py`
+  逐字比较冻结函数体与热路径结构体的数据成员；两者共用冻结清单与机械改名表 `frozen_functions.txt`。
+- 新增 `bench/throughput_compare.py`：按 before、after、after、before 的顺序运行
+  `salias_fast_ring_compare` 与 `salias_fixed_channel_poll_compare`，换算为每条消息的 ns，并与
+  `bench/compare.py` 的结果一起按中位数和相对门槛（默认 1.03）汇总。
+- 补充 v6.2.1 的 Linux CTest、反汇编与 mcpp 验收结果。[验收摘要](doc/benchmarks/2026-11-28-v6.2.1-simplification/README.md)。
+- 新增 `test/api/layout_contract_test.cpp`（`salias_layout_contract_test` 布局断言），以编译期断言固定 `salias::Message`
+  的大小、对齐与成员偏移，并固定 `PublishClaim<FifoMpsc>` 的大小；编入 `salias_api_tests`，没有单独的目标。
+
+### Changed
+
+- CMake、vcpkg、mcpp 与 README 包版本统一为 `6.2.1`；API manifest 与 freeze 重新绑定目标版本 `v6.2.1`。
+  公开 API 符号、module 导出与共享内存 wire protocol v15 不变，冻结状态与 extras 删除 tag `v6.0.0` 不变。
+- 把 `Order` 与 `hybrid_detail` 辅助函数移到新头文件 `src/core/channel/hybrid_detail.hpp`，共享引擎改为包含该头文件。
+  函数体逐字不变，冻结函数体与结构体布局比对为 0 差异。
+- `salias::Message` 由 `flow::Message` 的别名改为独立结构体，定义在新头文件 `src/core/channel/message.hpp`；
+  `Claim`、`BatchClaim` 与 `ClaimResult` 改为定义在 `salias::channel` 中。`Message`、`Claim`、`BatchClaim`
+  的布局与冻结函数体比对不变。公开接口不变。
+- 因删除内部头文件，安装的头文件集合随之变化：`flow/*` 与 `ring/atomic_cell.hpp` 不再安装，新增 `channel/message.hpp`。
+- 共享引擎的构造函数共用共享位置与序列号的 acquire 读取逻辑。
+- 通用通道与 `FixedChannel` 共用私有的共享内存命名、大页标志和文件描述符操作。
+
+### Removed
+
+- 删除只被测试使用的进程内引擎 `HybridMpscChannel` 与 `HybridSharedControl`（`hybrid_mpsc.hpp`、`hybrid_control.hpp`），
+  以及它的测试 `HybridMpscChannelTest`（20 个用例）。相关覆盖迁至公开 Channel API 和共享引擎测试。
+- 删除 `batch_length_contract_test.cpp` 中的 `local_roundtrip()`，其覆盖由同文件的 `ipc_roundtrip` 承担。
+- 公开 API、共享内存 wire 协议与共享引擎的行为不变，被删除的头文件不在公开 API 中。
+- 删除内部 flow 层 `src/core/flow/` 下的 `consumer`、`producer`、`position`、`error` 头文件与 `consumer.cpp`、
+  `producer.cpp`，以及 `src/core/ring/atomic_cell.hpp`。这些头文件不在公开 API 中，公开 API 不变。
+- 删除 flow 层的测试 `SpscFlowTest`（4 个用例）、`AtomicCellTest`（1 个用例）与 `salias_flow_tests` 目标，
+  以及 `bench/hotpath_ab.cpp` 中的 L3 基准用例 `l3_spsc_xthread` 与 `l3_spsc_roundtrip`。
+- 删除共享引擎中没有调用者的计数、消费者校验与通知快照函数，以及 `PublishClaim` 中两个未使用的私有成员函数。
+
+### Tests
+
+- 新增 4 个公开 API 用例：`OrderedMpsc` 跨 producer 的序列号空洞、128 MiB 窗口的 `BadConfig` 拒绝（附 64 MiB 对照）、
+  `offer_batch` 分配的连续全局序列号，以及 `FifoMpsc` 环绕复用同一槽位时不暴露上一轮的已提交帧。
+- 新增 1 个共享引擎用例：`needs_wake()` 为 false 时 commit 不更新等待字；为 true 且策略没有 `activate()` 时只更新等待字，不调用 `wake()`。
+- `FrameSequenceTest` 从 `salias_channel_tests` 移到 `salias_frame_tests`（`test/frame/codec_test.cpp`），用例内容不变。
+- 测试改动只在 `test/` 中，产品代码与公开 API 不变。
+- 新增共享内存对象名、大页路径和标志、映射尺寸的测试。
+
+### Docs
+
+- `doc/api/channel-api-freeze.md` 改为目标版本 `v6.2.1`（尚未打 tag）的冻结基线，并写明这次重新冻结只因
+  版本元数据切换为 6.2.1；`doc/migration/channel-api-convergence.md` 的冻结基线改为 `v6.2.1`。
+- 删除 flow 层与 `salias::Message` 改为结构体后，`doc/api/channel-api-manifest.json` 与
+  `doc/api/channel-api-freeze.{json,md}` 重新绑定；冻结文件由 46 个变为 42 个。
+
 ## [v6.2.0] - 2026-11-02
 
 ### Added

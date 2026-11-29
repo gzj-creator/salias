@@ -23,7 +23,7 @@
 #include <type_traits>
 #include <utility>
 
-#include "core/flow/producer.hpp"
+#include "core/channel/message.hpp"
 #include "salias/config.hpp"
 #include "salias/error.hpp"
 #include "salias/message.hpp"
@@ -81,13 +81,7 @@ class PublishClaim<M, RawPayloadSchema> {
 
  private:
   /// 创建仅携带发布端身份与预留位置的 claim；发布端由调用方保证存活。
-  PublishClaim(const PublisherEndpoint<M>* owner, flow::Claim claim) noexcept;
-
-  /// @brief 返回预留的底层 flow::Claim；仅供 Publisher::commit() 使用。
-  flow::Claim& claim_handle() noexcept { return claim_; }
-
-  /// @brief 返回申请该 claim 的发布端身份；仅用于归属校验，不解引用。
-  const PublisherEndpoint<M>* owner() const noexcept { return owner_; }
+  PublishClaim(const PublisherEndpoint<M>* owner, channel::Claim claim) noexcept;
 
   /// @brief 标记 claim 已提交并清空预留描述，避免重复提交。
   void mark_committed() noexcept {
@@ -97,7 +91,7 @@ class PublishClaim<M, RawPayloadSchema> {
   }
 
   const PublisherEndpoint<M>* owner_ = nullptr;  ///< 非拥有发布端身份令牌，不参与生命周期管理。
-  flow::Claim claim_{};                          ///< L3 flow 层的底层预留描述符。
+  channel::Claim claim_{};                       ///< 通道层的底层预留描述符。
   bool committed_ = true;  ///< 是否已提交；默认 true 表示无效默认态，真实 claim 为 false。
 
   friend class Publisher<M, RawPayloadSchema>;  ///< Publisher 通过私有构造创建 PublishClaim。

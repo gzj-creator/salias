@@ -25,11 +25,7 @@
 #include <utility>
 #include <vector>
 
-#include "core/flow/consumer.hpp"
-#include "core/flow/producer.hpp"
 #include "core/frame/codec.hpp"
-#include "core/platform/mapping.hpp"
-#include "core/ring/magic_ring.hpp"
 
 namespace {
 
@@ -480,130 +476,6 @@ Sample run_4p(std::uint64_t messages_per_producer, int rep) {
   return sample;
 }
 
-struct L3Ring {
-  salias::platform::Mapping mapping;
-  salias::ring::MagicRing ring;
-  alignas(128) std::uint64_t producer_pos = 0;
-  alignas(128) std::uint64_t consumer_pos = 0;
-
-  static L3Ring create() {
-    auto mapping = salias::platform::Mapping::create(
-        salias::platform::MapOptions{.size = kRingCapacity});
-    if (!mapping) {
-      std::cerr << "mapping failed\n";
-      std::exit(8);
-    }
-    auto ring = salias::ring::MagicRing::create(std::move(mapping).value());
-    if (!ring) {
-      std::cerr << "ring failed\n";
-      std::exit(9);
-    }
-    L3Ring fixture;
-    fixture.ring = std::move(ring).value();
-    return fixture;
-  }
-
-  salias::flow::Positions positions() noexcept {
-    return {.producer = &producer_pos, .consumer = &consumer_pos, .cap = ring.capacity()};
-  }
-};
-
-Sample run_l3_xthread(std::uint64_t messages) {
-  auto fixture = L3Ring::create();
-  salias::flow::Producer producer(fixture.ring, fixture.positions());
-  salias::flow::Consumer consumer(fixture.ring, fixture.positions());
-  std::atomic<bool> start{false};
-  std::atomic<bool> failed{false};
-  std::atomic<std::uint64_t> backpressure{0};
-
-  std::thread thread([&] {
-    pin_cpu(1);
-    while (!start.load(std::memory_order_acquire)) {
-    }
-    std::uint64_t local_bp = 0;
-    for (std::uint64_t seq = 0; seq < messages; ++seq) {
-      salias::flow::Producer::ClaimResult claim;
-      for (;;) {
-        claim = producer.claim(kPayloadSize);
-        if (claim) {
-          break;
-        }
-        if (claim.error() == salias::flow::FlowError::BackPressured) {
-          ++local_bp;
-          continue;
-        }
-        failed.store(true, std::memory_order_release);
-        backpressure.store(local_bp, std::memory_order_relaxed);
-        return;
-      }
-      Payload payload{};
-      payload.seq = seq;
-      std::memcpy(claim->payload.data(), &payload, sizeof(payload));
-      producer.commit(*claim);
-    }
-    backpressure.store(local_bp, std::memory_order_relaxed);
-  });
-
-  pin_cpu(0);
-  start.store(true, std::memory_order_release);
-  const std::uint64_t t0 = monotonic_ns();
-  for (std::uint64_t expect = 0; expect < messages; ++expect) {
-    std::optional<salias::flow::Message> message;
-    while (!(message = consumer.poll())) {
-    }
-    Payload received{};
-    std::memcpy(&received, message->payload.data(), sizeof(received));
-    if (received.seq != expect) {
-      failed.store(true, std::memory_order_release);
-      break;
-    }
-    consumer.advance(message->next_position);
-  }
-  const std::uint64_t t1 = monotonic_ns();
-  thread.join();
-  if (failed.load(std::memory_order_acquire)) {
-    std::cerr << "l3 checksum failed\n";
-    std::exit(10);
-  }
-  const double ns = static_cast<double>(t1 - t0) / static_cast<double>(messages);
-  Sample sample;
-  sample.ns_per_msg = ns;
-  sample.mmsgs = 1000.0 / ns;
-  sample.backpressure = backpressure.load(std::memory_order_relaxed);
-  return sample;
-}
-
-Sample run_l3_roundtrip(std::uint64_t messages) {
-  auto fixture = L3Ring::create();
-  salias::flow::Producer producer(fixture.ring, fixture.positions());
-  salias::flow::Consumer consumer(fixture.ring, fixture.positions());
-  pin_cpu(0);
-  const std::uint64_t t0 = monotonic_ns();
-  for (std::uint64_t seq = 0; seq < messages; ++seq) {
-    auto claim = producer.claim(kPayloadSize);
-    if (!claim) {
-      std::cerr << "l3 roundtrip claim failed\n";
-      std::exit(11);
-    }
-    Payload payload{};
-    payload.seq = seq;
-    std::memcpy(claim->payload.data(), &payload, sizeof(payload));
-    producer.commit(*claim);
-    auto message = consumer.poll();
-    if (!message) {
-      std::cerr << "l3 roundtrip missed\n";
-      std::exit(12);
-    }
-    consumer.advance(message->next_position);
-  }
-  const std::uint64_t t1 = monotonic_ns();
-  const double ns = static_cast<double>(t1 - t0) / static_cast<double>(messages);
-  Sample sample;
-  sample.ns_per_msg = ns;
-  sample.mmsgs = 1000.0 / ns;
-  return sample;
-}
-
 void report(const char* name, const std::vector<Sample>& samples) {
   std::vector<double> ns;
   std::vector<double> rate;
@@ -706,12 +578,6 @@ int main(int argc, char** argv) {
     repeat("ordered_4p1c_poll", reps, [&](int rep) {
       return run_4p<salias::Mode::OrderedMpsc, true>(messages / 4, rep);
     });
-  }
-  if (selected("l3_spsc_xthread")) {
-    repeat("l3_spsc_xthread", reps, [&](int) { return run_l3_xthread(messages); });
-  }
-  if (selected("l3_spsc_roundtrip")) {
-    repeat("l3_spsc_roundtrip", reps, [&](int) { return run_l3_roundtrip(messages); });
   }
   return 0;
 }
