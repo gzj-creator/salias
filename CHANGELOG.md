@@ -16,7 +16,7 @@ are released.
 
 ## [Unreleased]
 
-以下条目的目标版本为 `v6.2.1`，打 tag 时移入 `## [v6.2.1] - YYYY-MM-DD`。
+## [v6.2.1] - 2026-11-29
 
 ### Added
 
@@ -33,7 +33,7 @@ are released.
 
 ### Changed
 
-- CMake、vcpkg、mcpp 与 README 包版本统一为 `6.2.1`；API manifest 与 freeze 重新绑定目标版本 `v6.2.1`。
+- CMake、vcpkg、mcpp 与 README 包版本统一为 `6.2.1`，API manifest 与 freeze 绑定 `v6.2.1`。
   公开 API 符号、module 导出与共享内存 wire protocol v15 不变，冻结状态与 extras 删除 tag `v6.0.0` 不变。
 - 把 `Order` 与 `hybrid_detail` 辅助函数移到新头文件 `src/core/channel/hybrid_detail.hpp`，共享引擎改为包含该头文件。
   函数体逐字不变，冻结函数体与结构体布局比对为 0 差异。
@@ -62,13 +62,13 @@ are released.
   `offer_batch` 分配的连续全局序列号，以及 `FifoMpsc` 环绕复用同一槽位时不暴露上一轮的已提交帧。
 - 新增 1 个共享引擎用例：`needs_wake()` 为 false 时 commit 不更新等待字；为 true 且策略没有 `activate()` 时只更新等待字，不调用 `wake()`。
 - `FrameSequenceTest` 从 `salias_channel_tests` 移到 `salias_frame_tests`（`test/frame/codec_test.cpp`），用例内容不变。
-- 测试改动只在 `test/` 中，产品代码与公开 API 不变。
 - 新增共享内存对象名、大页路径和标志、映射尺寸的测试。
+- 新增通用通道和 `FixedChannel` 控制段的布局断言，以及通用通道的控制段默认值测试。
 
 ### Docs
 
-- `doc/api/channel-api-freeze.md` 改为目标版本 `v6.2.1`（尚未打 tag）的冻结基线，并写明这次重新冻结只因
-  版本元数据切换为 6.2.1；`doc/migration/channel-api-convergence.md` 的冻结基线改为 `v6.2.1`。
+- API 冻结与迁移文档更新到 `v6.2.1`。使用公开 API 的下游可以用新版头文件重新编译原有调用。
+  直接引用已删除内部头文件的代码需要调整 include。[API 冻结记录](doc/api/channel-api-freeze.md)。
 - 删除 flow 层与 `salias::Message` 改为结构体后，`doc/api/channel-api-manifest.json` 与
   `doc/api/channel-api-freeze.{json,md}` 重新绑定；冻结文件由 46 个变为 42 个。
 

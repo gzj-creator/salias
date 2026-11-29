@@ -3,7 +3,7 @@
 `salias` 是支持 Linux 与 macOS 的 C++23 低延迟具名 IPC 消息通道。面向新用户的核心入口只有
 三个：通用可靠流 `Channel<Mode, Schema>`、固定布局快速流 `FixedChannel`，以及 latest fanout
 `LatestMpmcChannel`。`LatestByKey`、Priority 和 Ringbuffer/`salias::extras` 自 `v6.0.0` 起
-永久移除，不提供兼容入口或替代 API。当前 `v6.2.0` 已发布，数据面与 `v6.0.0` 相同。
+永久移除，不提供兼容入口或替代 API。当前发布版本为 `v6.2.1`，共享内存协议为 v15。
 
 ## 快速开始
 
@@ -444,13 +444,12 @@ Phase 2 的冻结客户端身份与正式 A/B 规则见
 
 ```text
 src/core/platform/   mmap、memfd、hugetlb、prefault
-src/core/ring/       MagicRing、AtomicCell、Fast*Ring 固定槽快路径
+src/core/ring/       MagicRing、Fast*Ring 固定槽快路径
 src/core/frame/      frame header、codec、sequence
-src/core/flow/       基础 producer/consumer
 src/core/wait/       SpinPause 与 WaitStrategy concept
 src/core/channel/    单一 hybrid per-producer-ring 引擎
 src/salias/          五种公共 Mode、具名 IPC facade 与候选 FixedChannel
-test/                platform/ring/frame/flow/channel/API 测试
+test/                platform/ring/frame/channel/API 测试
 bench/               stress 与 IPC compare 目标
 example/             simple/ 通用 Channel、concurrency/ 固定槽 Fast*Ring 示例
 ```

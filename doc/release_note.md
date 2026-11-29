@@ -233,3 +233,12 @@ salias 首个发版版本。它是一个 Linux-only 的 C++23 低延迟具名 IP
   - **Latest 与 Ordered 边界**：明确 Latest 只提供 `LatestMpmc`，但可通过 producer/consumer 数量配置覆盖 1P1S、1PNS 等形状；Ordered 只有 `OrderedMpsc` 和 `OrderedMpmc`，单 producer 的 SPSC/SPMC 形状直接使用 FIFO 即具备全序；`FixedChannel` 不提供 Ordered 或 Latest 变体。
   - **版本治理**：CMake、vcpkg、mcpp 与 README 包版本统一为 `6.2.0`；API manifest/freeze 重新绑定 `v6.2.0`，冻结 47 个文件的聚合 SHA-256 为 `186f9339429ab87fb9cdc9b8d1d8f455ad75809882c56e8a121dfe033456fd06`，公开 API 面未变化。
   - **验证**：Release CTest 30/30、Release 与 ASan/UBSan 示例测试 10/10、Channel API/freeze 检查通过；既有共享内存通道不因本版本要求重建。
+
+## v6.2.1 - 2026-11-29
+
+补丁版本（patch），Git 标签为 `v6.2.1`，发布提交标题为 `chore: 发布 v6.2.1`。
+
+- 删除仅由测试使用的进程内引擎、内部 flow 层和 `AtomicCell`。`salias::Message` 改为独立结构体并保留原布局。共享引擎共用构造期读取逻辑，通用通道与 `FixedChannel` 共用私有 shm 辅助函数。
+- 使用公开 API 的下游可用新版头文件重新编译原有调用。直接引用已移除内部头文件的代码需要调整 include。共享内存协议为 v15。[API 冻结记录](api/channel-api-freeze.md)。
+- Linux 的 Release CTest 30/30 和 ASan/UBSan CTest 29/29 通过，覆盖新增的共享内存和控制段测试。mcpp 离线 Release 构建及两项导入测试通过。发布提交复核了版本一致性和 42 个冻结文件。[验收摘要](benchmarks/2026-11-28-v6.2.1-simplification/README.md)。
+- 发布范围截至 W7 的布局断言和控制段默认值测试。两处泄漏修复、跨版本互连复核与正式 ABBA 性能验收待完成。
