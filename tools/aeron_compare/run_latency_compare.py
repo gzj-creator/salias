@@ -122,7 +122,7 @@ def run_case(args, case, number, salias_client=None, salias_env=None):
         if case["engine"] == "aeron":
             driver_log = prefix.with_suffix(".driver.log").open("w")
             driver = subprocess.Popen([
-                "taskset", "-c", "3", str(args.aeron_build / "binaries/aeronmd"),
+                "taskset", "-c", "3", str(args.aeron_driver),
                 f"-Daeron.dir={driver_dir}", "-Daeron.dir.delete.on.start=true",
                 "-Daeron.threading.mode=SHARED", "-Daeron.shared.idle.strategy=backoff",
                 "-Daeron.term.buffer.sparse.file=false", "-Daeron.term.buffer.length=1048576",
@@ -202,9 +202,9 @@ def run_case(args, case, number, salias_client=None, salias_env=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--aeron-build", type=Path, default=None)
+    parser.add_argument("--aeron-driver", type=Path, default=None)
     parser.add_argument("--aeron-client", type=Path, default=None)
-    parser.add_argument("--salias-client", type=Path, default=ROOT / "build/release/bench/salias_ipc_compare")
+    parser.add_argument("--salias-client", type=Path, required=True)
     parser.add_argument("--alternate-salias-client", type=Path, default=None,
                         help="interleave this client with --salias-client on successive measured rounds")
     parser.add_argument("--salias-arm", action="append", default=[], metavar="LABEL=PATH",
@@ -227,10 +227,10 @@ def main():
             any(p < 16 or p > 1024 for p in args.payloads) or args.cooldown < 0.25):
         parser.error("unsafe or unsupported matrix parameters")
     check_resource_limits()
-    if "aeron" in args.engines and (args.aeron_build is None or args.aeron_client is None):
-        parser.error("--aeron-build and --aeron-client are required for Aeron cases")
-    if args.aeron_build is not None and not (args.aeron_build / "binaries/aeronmd").is_file():
-        parser.error("--aeron-build must contain binaries/aeronmd")
+    if "aeron" in args.engines and (args.aeron_driver is None or args.aeron_client is None):
+        parser.error("--aeron-driver and --aeron-client are required for Aeron cases")
+    if args.aeron_driver is not None and not args.aeron_driver.is_file():
+        parser.error("--aeron-driver must point to aeronmd")
     if args.aeron_client is not None and not args.aeron_client.is_file():
         parser.error("--aeron-client must be a file")
     args.output.mkdir(parents=True, exist_ok=True)

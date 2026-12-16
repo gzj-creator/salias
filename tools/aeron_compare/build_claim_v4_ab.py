@@ -1,22 +1,19 @@
 #!/usr/bin/env python3
-"""Build a same-client v3.0.0 versus working-tree v4 claim A/B pair.
-
-Both executables compile the current benchmark client. The baseline executable
-uses v3.0.0 product headers and the pinned v3.0.0 implementation, while the
-candidate uses the working-tree product. Only the extract call differs, so a
-throughput or latency difference is not caused by a different benchmark loop.
-"""
-
+"""Reproduce the v3/v4 claim comparison with both source revisions pinned."""
 import argparse
 import hashlib
 import json
 from pathlib import Path
-import shlex
+import sys
 import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from archived_client import compile_client  # noqa: E402
+
 BASELINE_TAG = "v3.0.0"
+CANDIDATE_TAG = "v4.0.0"
 CLIENT_PATH = "tools/aeron_compare/salias_ipc_compare.cpp"
 BASELINE_CLIENT_SHA256 = (
     "6a23a77598c6e980f7b6625eb2471cc42a26917469dc77fc51ab9d5b767bab1e"
@@ -76,44 +73,6 @@ def verify_client_api(text, api):
     return actual
 
 
-def write_extracted_product(directory, header, implementation):
-    """Materialize v3.0.0 public headers and implementation for a baseline build."""
-    include = directory / "include"
-    for path, data in header.items():
-        # Keep v3 public headers under the same names the sources include.
-        target = include / path.split("src/salias/include/", 1)[1]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    source_dir = directory / "src"
-    source_dir.mkdir(parents=True, exist_ok=True)
-    for path, data in implementation.items():
-        target = source_dir / path.split("src/", 1)[1]
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-
-
-def baseline_sources():
-    """Return v3.0.0 public headers and non-claim implementation members."""
-    header_paths = subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", BASELINE_TAG, "src/salias/include"],
-        cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True,
-    ).stdout.splitlines()
-    implementation_paths = [
-        "src/salias/src/channel.cpp",
-        "src/core/flow/consumer.cpp",
-        "src/core/flow/producer.cpp",
-        "src/core/ring/magic_ring.cpp",
-        "src/core/platform/mapping.cpp",
-    ] + subprocess.run(
-        ["git", "ls-tree", "-r", "--name-only", BASELINE_TAG, "src/core"],
-        cwd=ROOT, stdout=subprocess.PIPE, check=True, text=True,
-    ).stdout.splitlines()
-    return (
-        {path: git_bytes(BASELINE_TAG, path) for path in header_paths},
-        {path: git_bytes(BASELINE_TAG, path) for path in implementation_paths},
-    )
-
-
 def extract_client(text, api):
     """Return one client with exactly one claim API shape."""
     if api == "v3":
@@ -139,66 +98,24 @@ def extract_client(text, api):
 
 
 def build_variant(output, api):
-    """Compile one API arm and return its manifest."""
     directory = output / api
     directory.mkdir(parents=True, exist_ok=True)
-    client_source = extract_client(
-        (ROOT / CLIENT_PATH).read_text(), api
-    )
+    client_source = extract_client(git_bytes(CANDIDATE_TAG, CLIENT_PATH).decode(), api)
     client = directory / "client.cpp"
     client.write_text(client_source)
     binary = directory / "client"
-
-    include_args = []
-    product_sources = [ROOT / "src/salias/src/channel.cpp",
-                       ROOT / "src/core/flow/consumer.cpp",
-                       ROOT / "src/core/flow/producer.cpp",
-                       ROOT / "src/core/ring/magic_ring.cpp",
-                       ROOT / "src/core/platform/mapping.cpp"]
-    if api == "v3":
-        headers, sources = baseline_sources()
-        product_dir = directory / "product"
-        write_extracted_product(product_dir, headers, sources)
-        # v3 core headers come from the pinned baseline, not the current worktree.
-        include_args = [
-            "-I", str(product_dir / "include"),
-            "-I", str(product_dir / "src"),
-        ]
-        product_sources = [
-            product_dir / "src" / path.split("src/", 1)[1]
-            for path in sources if path.endswith(".cpp")
-        ]
-        implementation_identity = {
-            path: digest(data) for path, data in sources.items()
-        }
-    else:
-        include_args = ["-I", str(ROOT / "src/salias/include"), "-I", str(ROOT / "src")]
-        implementation_identity = {
-            str(path.relative_to(ROOT)): digest(path.read_bytes())
-            for path in product_sources
-        }
-
-    command = [
-        "c++", "-std=c++23", "-O3", "-g", "-DNDEBUG", "-march=native", "-flto=1",
-        *include_args,
-        "-I", str(ROOT / "tools/aeron_compare"),
-        str(client), *map(str, product_sources),
-        "-pthread", "-lrt", "-ldl", "-o", str(binary),
-    ]
-    subprocess.run(command, cwd=ROOT, check=True)
-    manifest = {
+    tag = BASELINE_TAG if api == "v3" else CANDIDATE_TAG
+    revision = compile_client(tag, client, binary)
+    return {
         "api": api,
         "client": str(binary),
         "client_sha256": digest(binary.read_bytes()),
         "client_source_sha256": digest(client.read_bytes()),
-        # Both variants are generated from the same working-tree client template;
-        # only the claim submission calls differ.
-        "client_source_identity": f"{CLIENT_PATH}#{api}",
+        "client_source_identity": f"git:{CANDIDATE_TAG}:{CLIENT_PATH}#{api}",
         "submission_sites": client_api_counts(client_source),
-        "implementation_sha256": implementation_identity,
-        "compile_command": shlex.join(command),
+        "implementation_commit": revision,
+        "compiler": subprocess.check_output(["mcpp", "--version"], text=True).strip(),
     }
-    return manifest
 
 
 def build(args):
@@ -211,15 +128,12 @@ def build(args):
         raise ValueError(
             f"v3.0.0 benchmark source is {source_sha}, expected {BASELINE_CLIENT_SHA256}"
         )
-    # The v3 variant is generated from the current client template by replacing
-    # the two submission calls. It intentionally need not equal the historical
-    # v3.0.0 client, which lacks later diagnostic options. The baseline product
-    # sources are still pinned to BASELINE_TAG.
-    template_sha = digest((ROOT / CLIENT_PATH).read_bytes())
+    template_sha = digest(git_bytes(CANDIDATE_TAG, CLIENT_PATH))
     manifest = {
         "protocol": PROTOCOL,
         "baseline": f"git:{BASELINE_TAG}",
         "client_template_identity": CLIENT_PATH,
+        "client_template_tag": CANDIDATE_TAG,
         "client_template_sha256": template_sha,
         "baseline_client_source_identity": f"git:{BASELINE_TAG}:{CLIENT_PATH}",
         "baseline_client_source_sha256": source_sha,

@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <thread>
 
-#include "../quote.hpp"
+#include "example/quote.hpp"
 
 namespace {
 

@@ -16,8 +16,8 @@
 #include <cstdint>
 #include <iostream>
 
-#include "../common.hpp"
-#include "../quote.hpp"
+#include "example/common.hpp"
+#include "example/quote.hpp"
 
 int main() {
   // 模板参数：每个 producer ring 64 KiB，保留水位 90%。
@@ -30,9 +30,9 @@ int main() {
   config.num_consumers = 1;
 
   auto channel = salias_demo::unwrap(Latest::create(config), "create");
-  auto publisher = channel.publisher();
+  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher");
   // 默认订阅策略是 DropOldest；换成 SubscriptionPolicy::Reliable 会施加背压。
-  auto subscriber = channel.subscriber(salias::SubscriptionPolicy::DropOldest);
+  auto subscriber = salias_demo::unwrap(channel.subscriber(), "subscriber");
 
   // 单条约 32 B，64 KiB 的 90% 水位大约只能保留一千多条；发送 3000 条必然发生淘汰。
   constexpr std::uint32_t kSent = 3000;

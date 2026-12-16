@@ -8,6 +8,8 @@ import os
 from pathlib import Path
 import statistics
 import subprocess
+import shutil
+import sys
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -19,7 +21,6 @@ def digest(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline-source", type=Path, required=True)
-    parser.add_argument("--baseline-core", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     output = args.output.resolve()
@@ -27,24 +28,24 @@ def main():
     source = ROOT / "tools/hft_acceptance/registration_cost.cpp"
     manifest = {"probe_sha256": digest(source), "builds": {}, "runs": []}
     binaries = {}
-    for version, root, core in (
-            ("baseline", args.baseline_source.resolve(), args.baseline_core.resolve()),
-            ("candidate", ROOT, ROOT / "build/release/src/core/libsalias_core.a")):
-        binary = output / version
-        command = ["c++", "-std=c++23", "-O3", "-DNDEBUG", "-Wall", "-Wextra", "-Wpedantic",
-                   "-I", str(root / "src/salias/include"), "-I", str(root / "src"),
-                   str(source), str(core), "-pthread", "-lrt", "-o", str(binary)]
+    for version, root in (("baseline", args.baseline_source.resolve()), ("candidate", ROOT)):
+        if digest(source) != digest(root / source.relative_to(ROOT)):
+            raise RuntimeError("registration_cost.cpp must be identical for both runs")
+        command = [sys.executable, str(ROOT / "tools/mcpp/bin_dir.py"), str(root),
+                   "--features", "ipc", "--strict"]
         with (output / f"{version}.build.log").open("w") as log:
-            subprocess.run(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=True)
+            bins = Path(subprocess.check_output(command, text=True, stderr=log).strip())
+        binary = output / version
+        shutil.copy2(bins / "salias_registration_cost", binary)
         manifest["builds"][version] = {
             "command": command, "binary_sha256": digest(binary),
-            "core_sha256": digest(core),
+            "core_sha256": digest(bins / "libsalias.a"),
             "source_inputs": {str(path): digest(path) for path in
                               sorted((root / "src").rglob("*.cpp")) +
                               sorted((root / "src").rglob("*.hpp"))},
         }
         binaries[version] = binary
-    manifest["compiler"] = subprocess.check_output(["c++", "--version"], text=True)
+    manifest["compiler"] = subprocess.check_output(["mcpp", "--version"], text=True)
     # Alternate direction between groups; keep setup and release outside timing.
     for group in range(6):
         for arm in ("BSA" if group % 2 == 0 else "ASB"):

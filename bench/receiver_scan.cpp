@@ -1,16 +1,20 @@
-#include <salias/salias.hpp>
+#include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include "salias/salias.hpp"
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
-#include <unistd.h>
+
+#include "core/frame/codec.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -21,12 +25,15 @@ struct Payload {
   std::uint64_t padding[7]{};
 };
 
-template <salias::Mode M, bool Batch>
+template <salias::Mode M, salias::Profile P, bool Batch>
 double measure(std::uint32_t producers, bool sparse) {
   salias::Config config;
   config.name = "receiver-scan-" + std::to_string(::getpid());
   config.capacity = 1u << 20;
   config.num_producers = producers;
+  config.profile = P;
+  // 两种协议预填相同条数，窗口须能容纳全部预填帧。
+  config.publication_window = kMessages * salias::frame::frame_len(sizeof(Payload));
   auto created = salias::Channel<M>::create(config);
   if (!created) {
     std::cerr << "channel creation failed" << std::endl;
@@ -34,10 +41,11 @@ double measure(std::uint32_t producers, bool sparse) {
   }
   auto channel = std::move(created).value();
   std::vector<salias::Publisher<M>> publishers;
+  publishers.reserve(producers);
   for (std::uint32_t p = 0; p < producers; ++p) {
-    publishers.push_back(channel.publisher());
+    publishers.push_back(channel.publisher().value());
   }
-  auto subscriber = channel.subscriber();
+  auto subscriber = channel.subscriber().value();
   const std::uint64_t active = sparse ? 1 : producers;
   const std::uint64_t total = active * kMessages;
   std::chrono::nanoseconds elapsed{};
@@ -49,8 +57,8 @@ double measure(std::uint32_t producers, bool sparse) {
         if (sparse && p + 1 != producers) {
           continue;
         }
-        auto result = publishers[p].offer(std::as_bytes(std::span{&payload, 1}));
-        if (!result || !*result) {
+        auto result = publishers[p].send(std::as_bytes(std::span{&payload, 1}));
+        if (!result) {
           std::cerr << "prefill failed" << std::endl;
           std::exit(2);
         }
@@ -76,7 +84,7 @@ double measure(std::uint32_t producers, bool sparse) {
     const auto start = Clock::now();
     while (received < total) {
       if constexpr (Batch) {
-        const auto count = subscriber.poll(256, check);
+        const auto count = subscriber.template poll<32, 256>(check);
         if (count == 0) {
           std::cerr << "batch receive stalled" << std::endl;
           std::exit(3);
@@ -102,35 +110,58 @@ double measure(std::uint32_t producers, bool sparse) {
   return static_cast<double>(elapsed.count()) / static_cast<double>(total * kRounds);
 }
 
-template <salias::Mode M, bool Batch>
+template <salias::Mode M, salias::Profile P, bool Batch>
 void report(const char* mode, std::uint32_t producers, bool sparse, int reps) {
-  (void)measure<M, Batch>(producers, sparse);
+  (void)measure<M, P, Batch>(producers, sparse);
   std::vector<double> samples;
   for (int rep = 0; rep < reps; ++rep) {
-    samples.push_back(measure<M, Batch>(producers, sparse));
+    samples.push_back(measure<M, P, Batch>(producers, sparse));
   }
   std::sort(samples.begin(), samples.end());
-  std::cout << "RESULT mode=" << mode << " producers=" << producers
-            << " sparse=" << sparse << " batch=" << Batch
-            << " median_ns=" << samples[samples.size() / 2]
-            << " min_ns=" << samples.front() << " max_ns=" << samples.back() << std::endl;
+  std::cout << "RESULT mode=" << mode << " producers=" << producers << " sparse=" << sparse
+            << " batch=" << Batch
+            << " profile=" << (P == salias::Profile::LowLatency ? "low-latency" : "throughput")
+            << " median_ns=" << samples[samples.size() / 2] << " min_ns=" << samples.front()
+            << " max_ns=" << samples.back() << std::endl;
 }
-}  // namespace
-
-int main(int argc, char** argv) {
-  const int reps = argc > 1 ? std::stoi(argv[1]) : 7;
-  if (reps < 1 || reps > 100) {
-    return 1;
-  }
+template <salias::Profile P>
+void run(int reps) {
   for (const auto producers : {1u, 3u, 8u}) {
     for (const bool sparse : {false, true}) {
       if (sparse && producers == 1) {
         continue;
       }
-      report<salias::Mode::FifoMpsc, false>("fifo", producers, sparse, reps);
-      report<salias::Mode::OrderedMpsc, false>("ordered", producers, sparse, reps);
-      report<salias::Mode::FifoMpsc, true>("fifo", producers, sparse, reps);
-      report<salias::Mode::OrderedMpsc, true>("ordered", producers, sparse, reps);
+      report<salias::Mode::FifoMpsc, P, false>("fifo", producers, sparse, reps);
+      report<salias::Mode::OrderedMpsc, P, false>("ordered", producers, sparse, reps);
+      report<salias::Mode::FifoMpsc, P, true>("fifo", producers, sparse, reps);
+      report<salias::Mode::OrderedMpsc, P, true>("ordered", producers, sparse, reps);
     }
+  }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  int reps = 7;
+  std::string_view profile = "throughput";
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
+    if (arg == "--profile" && i + 1 < argc) {
+      profile = argv[++i];
+    } else {
+      const auto end = arg.data() + arg.size();
+      const auto parsed = std::from_chars(arg.data(), end, reps);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || reps < 1 || reps > 100) {
+        std::cerr << "usage: salias_receiver_scan [reps] [--profile throughput|low-latency]\n";
+        return 1;
+      }
+    }
+  }
+  if (profile == "low-latency") {
+    run<salias::Profile::LowLatency>(reps);
+  } else if (profile == "throughput") {
+    run<salias::Profile::Throughput>(reps);
+  } else {
+    std::cerr << "invalid --profile\n";
+    return 1;
   }
 }

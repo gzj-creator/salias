@@ -16,6 +16,31 @@ are released.
 
 ## [Unreleased]
 
+## [v7.0.0] - 2026-12-16
+
+### Breaking changes
+
+- 通用 Channel 和 LatestMpmcChannel 的共享内存控制段由 v15 升至 v16，增加发布协议字段并使用发布槽占用位图。混连返回 `VersionMismatch`。请排空消息、停止旧进程，统一重编并重建通道。FixedChannel 控制段仍为 v1，本地端点和接口需要重编。
+- 发布端、订阅端统一返回 `Result`，移除 `try_subscriber` 和 10 个按模式展开的端点别名。用 `send`、`send_for`、`send_batch`、`send_batch_for` 替代 `offer` 系列。单条发送与提交返回 `Result<void>`，类型化发送要求准确的消息类型。
+- 轮询统一为 `poll(handler)` 或 `poll<Chunk, MaxMessages>(handler)`，删除运行时上限和回调上下文签名。移除重复的模式、水位和固定槽配置。固定槽只有多个参与者的一侧传索引。丢旧检查和跳读仅在 Latest 提供。
+- 构建、测试、打包、示例和 IPC 对照统一使用 mcpp。移除旧构建文件、安装导出和独立构建脚本。测试迁至 `tests/`，下游和模块检查位于 `checks/`。
+
+### Added
+
+- 通用可靠通道新增 `Profile::Throughput` 和 `Profile::LowLatency`。创建端选择，连接端自动采用。默认按提交尾位置批读，低延迟按原子帧头读取，默认在途窗口最多 8 KiB。两种默认轮询上限分别为 32 和 8。
+- 增加 `try_publish` 同步填写与自动提交、类型化轮询、有效窗口查询和发布槽耗尽错误 `NoPublisherSlots`。手动预留仍可延后提交。
+
+### Changed and fixed
+
+- FIFO 在同一环内批量推进读位置，Ordered 按全局序号跨环取消息。按块归还空间，复读慢订阅者进度以减少短暂背压期间的进程探测。乱序提交改用环内完成标记，缺口补齐后才交付连续前缀。
+- 正常提交后回收发布槽，接替者沿用现有进度。固定槽直接持有端点游标，校验预留归属，避免回调期间嵌套读取提前归还槽位。
+- 校验映射文件长度、大页参数和类型化窗口。修复创建失败时的清理、同名通道重建和 fork 后子进程误清理创建者资源的问题。
+
+### Verification and docs
+
+- 增加协议与窗口、端点交接、乱序提交、批次、回绕、映射和接口删除测试。新增独立消费、压力场景、四拓扑逐字节校验与版本对照。
+- [接口与协议迁移](doc/migration/channel-api-convergence.md) · [性能与局限](doc/v7-integration.md) · [实测数据](doc/benchmarks/2026-12-16/README.md)。
+
 ## [v6.2.1] - 2026-11-29
 
 ### Added

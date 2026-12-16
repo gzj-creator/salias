@@ -1,0 +1,37 @@
+# Linux IPC 对照单独构建，salias 库和单元测试不引入 Aeron。
+[package]
+name = "aeron-ipc"
+version = "1.52.0"
+standard = "c++23"
+platforms = ["linux"]
+
+[build]
+c_standard = "c11"
+include_dirs = ["."]
+cflags = [
+    "-include", "aeron_config.h", "-D_DEFAULT_SOURCE", "-D_FILE_OFFSET_BITS=64",
+    "-DHAVE_DEV_URANDOM", "-DHAVE_FALLOCATE", "-DHAVE_POSIX_FALLOCATE", "-DHAVE_POSIX_MEMALIGN",
+    "-DHAVE_EPOLL", "-DHAVE_POLL", "-DHAVE_RECVMMSG", "-DHAVE_SENDMMSG", "-DHAVE_STRUCT_MMSGHDR",
+    "-DDISABLE_BOUNDS_CHECKS", "-march=native",
+]
+cxxflags = ["-DDISABLE_BOUNDS_CHECKS", "-march=native"]
+ldflags = ["-pthread", "-ldl", "-lrt", "-lm", "-rdynamic"]
+
+[profile.release]
+opt = 3
+
+[targets.aeronmd]
+kind = "bin"
+main = "driver.c"
+
+[targets.aeron_ipc_compare]
+kind = "bin"
+main = "../aeron_ipc_compare.cpp"
+
+[targets.aeron_final_publisher]
+kind = "bin"
+main = "../../final_bench/aeron_publisher.cpp"
+
+[targets.aeron_final_subscriber]
+kind = "bin"
+main = "../../final_bench/aeron_subscriber.cpp"

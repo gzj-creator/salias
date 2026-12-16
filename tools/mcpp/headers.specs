@@ -1,0 +1,4 @@
+%rename cc1plus orig_cc1plus
+
+*cc1plus:
+%(orig_cc1plus) -fno-modules

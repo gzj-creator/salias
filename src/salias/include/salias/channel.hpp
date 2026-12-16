@@ -3,7 +3,7 @@
  * @brief salias 公共 API 的具名 IPC 通道句柄。
  * @details 位于 L7 公共外观层，Channel 是用户访问整个 IPC 栈的入口。
  *          create() 负责创建并拥有共享内存段（经 L0 平台层 mmap/memfd_create/huge page），
- *          初始化 L1 ring 与 L3 flow 状态；connect() 作为对端连接已有通道，
+ *          初始化环形缓冲和流控状态；connect() 作为对端连接已有通道，
  *          在映射环形区前校验共享元数据版本一致性。Channel 持有共享状态的
  *          std::shared_ptr<ChannelState>，多个 Channel 句柄可共享同一底层通道；
  *          引用计数归零时释放共享资源。模板参数 M 选择通道协议（FIFO/Ordered、
@@ -51,7 +51,7 @@ class Channel<M, RawPayloadSchema> {
    * @retval Error::PlatformFail 平台层（mmap/memfd_create）失败。
    * @retval Error::BadConfig 配置非法（name 为空或容量不合法）。
    * @retval Error::OutOfMemory 创建通道状态时动态内存分配失败。
-   * @note 模板参数 M 决定通道协议，Config::mode 会被外观层覆盖为 M。
+   * @note 模板参数 M 决定排序与拓扑，Config::profile 选择提交协议。
    *       创建成功后该进程成为通道 owner，负责初始化共享元数据。
    */
   static Result<Channel> create(const Config& config)
@@ -79,12 +79,17 @@ class Channel<M, RawPayloadSchema> {
   /// @brief 拷贝赋值通道句柄并共享底层通道状态。
   Channel& operator=(const Channel&) = default;
 
-  /**
-   * @brief 创建绑定到当前通道的发布端。
-   * @return 绑定该通道共享状态的 Publisher<M>。
-   * @note 返回值按值传递并持有 endpoint 的 shared_ptr；分配失败时可能抛出 std::bad_alloc。
-   */
-  Publisher<M> publisher();
+  /// 独占一个发布槽。耗尽返回 NoPublisherSlots，分配失败返回 OutOfMemory。
+  /// 端点副本共享进度，须串行使用。全部预留都已提交时，最后一个副本析构后归还槽位。
+  [[nodiscard]] Result<Publisher<M>> publisher() noexcept;
+
+  /// 从注册时的预留尾开始接收。耗尽返回 NoSubscriberSlots，分配失败返回 OutOfMemory。
+  /// 同一端点及其副本须串行使用，最后一个副本析构时注销。
+  [[nodiscard]] Result<Subscriber<M>> subscriber() noexcept
+    requires(M != Mode::LatestMpmc)
+  {
+    return subscribe(SubscriptionPolicy::Reliable);
+  }
 
   /**
    * @brief 返回当前仍存活的已注册订阅者数量。
@@ -96,37 +101,18 @@ class Channel<M, RawPayloadSchema> {
 
   /// @return 共享通道中每个 producer ring 的字节容量。
   std::size_t capacity() const noexcept;
-  /// @return LatestMpmc 通道的编译配置水位比例；其他模式返回 0。
-  std::uint32_t high_watermark_percent() const noexcept;
+  /// @return 创建者指定的发布协议。连接方自动采用同一协议。
+  [[nodiscard]] Profile profile() const noexcept;
 
-  /**
-   * @brief 创建绑定到当前通道的订阅端。
-   * @return 绑定该通道共享状态的 Subscriber<M>；LatestMpmc 默认 DropOldest，其他模式默认
-   * Reliable。
-   * @note 分配失败时可能抛出 std::bad_alloc；槽位耗尽时返回无效端点。
-   */
-  Subscriber<M> subscriber();
-
-  /**
-   * @brief 按指定交付策略创建订阅端。
-   * @note DropOldest 仅支持 LatestMpmc；其他模式传入该策略返回无效端点。
-   */
-  Subscriber<M> subscriber(SubscriptionPolicy policy);
-
-  /**
-   * @brief 尝试创建绑定到当前通道的订阅端。
-   * @return 成功返回 Subscriber；订阅槽耗尽返回 NoSubscriberSlots，分配失败返回 OutOfMemory。
-   */
-  Result<Subscriber<M>> try_subscriber();
-
-  /**
-   * @brief 按指定交付策略尝试创建订阅端。
-   * @retval Error::BadConfig 当前模式不支持指定策略。
-   */
-  Result<Subscriber<M>> try_subscriber(SubscriptionPolicy policy);
+  /// @return 每个发布环的有效在途字节上限。已移出的句柄返回 0。
+  [[nodiscard]] std::size_t publication_window() const noexcept;
 
  private:
-  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema);
+  Result<Subscriber<M>> subscribe(SubscriptionPolicy policy) noexcept;
+  std::uint32_t high_watermark_percent() const noexcept;
+
+  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema,
+                                            std::size_t capacity, std::uint32_t watermark);
   static Result<Channel> connect_with_schema(std::string_view name,
                                              detail::SchemaDescriptor schema);
 
@@ -147,24 +133,17 @@ class Channel<M, Schema> {
  public:
   using T = typename Schema::message_type;
 
+  /// 按 Schema 绑定消息布局。窗口放不下一条普通帧时返回 BadConfig。
   static Result<Channel> create(const Config& config)
     requires(M != Mode::LatestMpmc)
   {
-    auto raw = create_with_schema(config);
-    if (!raw) {
-      return std::unexpected(raw.error());
-    }
-    return Channel(std::move(*raw));
+    return create_with_schema(config, config.capacity, 0);
   }
 
   static Result<Channel> connect(std::string_view name)
     requires(M != Mode::LatestMpmc)
   {
-    auto raw = connect_with_schema(name);
-    if (!raw) {
-      return std::unexpected(raw.error());
-    }
-    return Channel(std::move(*raw));
+    return connect_with_schema(name);
   }
 
   Channel(Channel&&) noexcept = default;
@@ -172,44 +151,45 @@ class Channel<M, Schema> {
   Channel(const Channel&) = default;
   Channel& operator=(const Channel&) = default;
 
-  Publisher<M, Schema> publisher() { return Publisher<M, Schema>(channel_.publisher()); }
+  /// 与变长通道相同的独占发布槽，写入长度由 Schema 决定。
+  [[nodiscard]] Result<Publisher<M, Schema>> publisher() noexcept {
+    auto raw = channel_.publisher();
+    if (!raw) return std::unexpected(raw.error());
+    return Publisher<M, Schema>(std::move(*raw));
+  }
+
+  /// 订阅本类型的消息。只返回本地值，不要求手动释放。
+  [[nodiscard]] Result<Subscriber<M, Schema>> subscriber() noexcept
+    requires(M != Mode::LatestMpmc)
+  {
+    return subscribe(SubscriptionPolicy::Reliable);
+  }
 
   std::uint32_t connected_consumer_count() const noexcept {
     return channel_.connected_consumer_count();
   }
 
   std::size_t capacity() const noexcept { return channel_.capacity(); }
+  [[nodiscard]] Profile profile() const noexcept { return channel_.profile(); }
+  [[nodiscard]] std::size_t publication_window() const noexcept {
+    return channel_.publication_window();
+  }
 
+ private:
   std::uint32_t high_watermark_percent() const noexcept {
     return channel_.high_watermark_percent();
   }
 
-  Subscriber<M, Schema> subscriber() { return Subscriber<M, Schema>(channel_.subscriber()); }
-
-  Subscriber<M, Schema> subscriber(SubscriptionPolicy policy) {
-    return Subscriber<M, Schema>(channel_.subscriber(policy));
-  }
-
-  Result<Subscriber<M, Schema>> try_subscriber() {
-    auto raw = channel_.try_subscriber();
-    if (!raw) {
-      return std::unexpected(raw.error());
-    }
+  Result<Subscriber<M, Schema>> subscribe(SubscriptionPolicy policy) noexcept {
+    auto raw = channel_.subscribe(policy);
+    if (!raw) return std::unexpected(raw.error());
     return Subscriber<M, Schema>(std::move(*raw));
   }
 
-  Result<Subscriber<M, Schema>> try_subscriber(SubscriptionPolicy policy) {
-    auto raw = channel_.try_subscriber(policy);
-    if (!raw) {
-      return std::unexpected(raw.error());
-    }
-    return Subscriber<M, Schema>(std::move(*raw));
-  }
-
- private:
-  static Result<Channel> create_with_schema(const Config& config) {
+  static Result<Channel> create_with_schema(const Config& config, std::size_t capacity,
+                                            std::uint32_t watermark) {
     auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
-        config, detail::schema_descriptor<Schema>());
+        config, detail::schema_descriptor<Schema>(), capacity, watermark);
     if (!raw) {
       return std::unexpected(raw.error());
     }

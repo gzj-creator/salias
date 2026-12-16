@@ -24,7 +24,7 @@
 #include <vector>
 
 #include "salias/salias.hpp"
-#include "../aeron_compare/latency_histogram.hpp"
+#include "tools/aeron_compare/latency_histogram.hpp"
 
 namespace {
 namespace lat = salias::tools::latency;
@@ -216,7 +216,7 @@ void produce(const Options& o, const std::string& name, unsigned id, Shared& s) 
   auto connected = salias::Channel<M>::connect(name);
   if (!connected) throw std::runtime_error("publisher connect failed");
   auto channel = std::move(connected).value();
-  auto publisher = channel.publisher();
+  auto publisher = channel.publisher().value();
   auto& stats = s.publishers[id];
   ready(s);
   stats.resources.begin();
@@ -252,7 +252,7 @@ void produce(const Options& o, const std::string& name, unsigned id, Shared& s) 
           std::memcpy(payload.data() + word * 8, &value, sizeof(value));
         }
         const auto commit_start = diagnostic ? now_ns() : 0;
-        publisher.commit(std::move(claim));
+        if (!publisher.commit(std::move(claim))) throw std::runtime_error("commit failed");
         if (diagnostic) stats.commit_call.record(now_ns() - commit_start);
         if (sample || bp_start) now = now_ns();
         if (sample) {
@@ -304,7 +304,7 @@ void consume(const Options& o, const std::string& name, unsigned id, Shared& s) 
   auto connected = salias::Channel<M>::connect(name);
   if (!connected) throw std::runtime_error("subscriber connect failed");
   auto channel = std::move(connected).value();
-  auto subscriber = channel.subscriber();  // Reliable FIFO only.
+  auto subscriber = channel.subscriber().value();  // Reliable FIFO only.
   auto& stats = s.subscribers[id];
   ready(s);
   stats.resources.begin();
@@ -345,7 +345,7 @@ void consume(const Options& o, const std::string& name, unsigned id, Shared& s) 
     }
   };
   while (!s.stop.load(std::memory_order_relaxed)) {
-    static_cast<void>(subscriber.poll(64, handler));
+    static_cast<void>(subscriber.template poll<32, 64>(handler));
     stats.received.store(count, std::memory_order_relaxed);
     const auto now = now_ns();
     if (now >= end && !cutoff_recorded) {
@@ -464,7 +464,6 @@ bool run(const Options& o) {
   const std::string name = "salias-hft-accept-" + std::to_string(getpid());
   salias::Config config;
   config.name = name;
-  config.mode = M;
   config.capacity = 4 * 1024 * 1024;
   config.publication_window = 128 * 1024;
   config.num_producers = 2;

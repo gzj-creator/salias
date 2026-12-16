@@ -1,56 +1,27 @@
-# Channel API 冻结基线
+# v7.0.0 公共接口基线
 
-日期：2026-11-29（Asia/Shanghai）
+2026-12-16。从 `v6.2.1` 的提交 `b4ed95d` 整合，状态为 `v7_unified_endpoints`。
+[接口清单](channel-api-manifest.json)记录 20 个核心名称、34 个已删除名称，
+兼容别名和 extras 均为 0。[模块](../../src/salias.cppm)导出同一组 20 个核心名称。
 
-本文件记录 `v6.2.1` 的 Channel API 兼容基线。后续版本以该 tag 中的冻结记录为比较依据。
+[冻结记录](channel-api-freeze.json)涵盖 39 个文件，包括核心和公共头、模块接口、清单及
+mcpp 包配置。聚合 SHA-256 为
+`583c9368b0126807e9f94ce026f5f5d98962a0f4470dcad99667abc2ce97f33a`。
+`basis_commit` 记录生成时的父提交，发布树以对应标签中的文件摘要为准。
 
-机器可读冻结记录为 [channel-api-freeze.json](channel-api-freeze.json)，当前状态是
-`v6_extras_removed_released`，发布 tag 为 `v6.2.1`。API 语义基线来自 Phase 2 提交
-`4e4789a7c890f8c42d1c418a0eb043d8d1ab3912` 及 v6.0.0 发布态更新；v6.2.0 仅因包版本元数据变化
-重新冻结，公开 API 面未变化。文件哈希覆盖 42 个文件，聚合 SHA-256 为
-`871a0e0560b8e687741b2cc55bc0ed2abfac935337f0e5fae27248d4e1fc9790`。
+通用与 Latest 控制段为 v16，固定控制段仍为 v1。协议版本独立于业务 schema 版本。
+[迁移表](../migration/channel-api-convergence.md)列出已移除入口、签名变化和重建顺序。
 
-v6.2.1 的第一次重新冻结（代码简化工作流 W1）只因版本元数据切换为 6.2.1，公开 API 符号、
-module 导出与 wire 协议没有变化。
-
-代码简化工作流 W3 的重新冻结原因是删除只由测试使用的进程内引擎（`hybrid_mpsc.hpp`、`hybrid_control.hpp`）并新增 `hybrid_detail.hpp`，公开 API 符号、module 导出与 wire 协议没有变化。
-
-代码简化工作流 W4 的重新冻结原因是删除 `core/flow/` 层与 `core/ring/atomic_cell.hpp`，并新增 `core/channel/message.hpp`（`salias::Message` 的定义位置由 flow 改为 channel，类型由别名改为 `struct`），公开 API 符号、module 导出与 wire 协议 v15 没有变化。
-
-代码简化工作流 W5 的重新冻结记录了 `PublishClaim` 删除两个未使用的私有成员函数后的行号变化，以及共享引擎构造期读取的调整。
-
-发布时以重构提交 `eb69355` 为基础重新生成冻结记录，覆盖的 42 个文件均与 W5 的冻结记录匹配。
-
-## 冻结范围
-
-- 逐 symbol 的 [公开 API 清单](channel-api-manifest.json)：30 core、0 compat、0 extras、23 removed。
-- `src/salias/include/salias/**/*.hpp` 与安装到 `salias/core` 的 `src/core/**/*.hpp`。
-- 核心 C++23 module interface；导出 29 个符号，extras module 导出为 0 且接口文件已删除。
-- CMake target、install component、package config 和 `mcpp.toml` 导出面。
-- 当前共享内存 wire protocol 版本 15；本冻结不修改协议。
-
-## 校验与更新
-
-`tools/check_channel_api.py` 在 manifest/module/文档检查之后校验冻结文件集合、逐文件 SHA-256、
-聚合 digest、API/module 计数和 wire version。该检查已是
-`salias_channel_api_documentation_check` CTest 的一部分。
-
-只有经过评审的公开 API、安装/module 边界变更，或发版导致包版本元数据变化时，才允许重新生成。
-仅因版本元数据重新生成时，必须保持 symbol、安装面和 module 面不变，并记录该边界：
+## 复核
 
 ```bash
-python3 tools/check_channel_api.py --compiler /usr/bin/c++ --write-freeze
-python3 tools/check_channel_api.py --compiler /usr/bin/c++
+python3 tools/check_channel_api.py
+mcpp test --strict
+python3 tools/check_mcpp.py
+bash checks/package.sh
 ```
 
-重新生成前必须确认 manifest 状态、迁移表、removed 契约和安装/module 消费均已同步；不能把
-无关的头文件整理或未审阅的导出变化静默纳入基线。
-
-## 发布边界
-
-- `v6.2.1` 的发布提交包含发布说明和最终冻结文件。[发布说明](../release_note.md#v621---2026-11-29)。
-- Phase 0 的仓库外使用证据仍未采集，对应审计复选框继续保持未完成，不能用本冻结基线推断外部使用情况。
-- `v6.0.0` 的 Release、ASan/UBSan、TSan、安装、mcpp、shared-path、二进制与短时 benchmark 发布门禁
-  均已完成；`v6.2.0` 作为示例/文档版本完成 Release CTest、ASan/UBSan 示例测试和 API/freeze 复核。
-  仓库外使用证据仍是独立阻塞项，不影响本次由负责人批准的源码删除。
-- 后续任何公开 API 或安装/module 边界变化都必须另立版本并重新评审、重新冻结。
+检查器核对声明位置、模块导出、包版本、协议、迁移说明和各文件哈希。
+它先确认伞头可编译，再用 41 项负向编译验证已删除的类型和头文件不可用。
+审核接口变更并更新清单与迁移文档后，才用 `python3 tools/check_channel_api.py --write-freeze`
+生成新记录，随后再运行一次普通检查。

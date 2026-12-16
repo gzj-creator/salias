@@ -23,7 +23,7 @@ enum class Error {
   NotFound,         ///< 找不到指定名称的通道（connect 时通道尚未创建）。
   VersionMismatch,  ///< 共享元数据版本不匹配，创建者与连接者协议版本不一致。
   BackPressured,  ///< 生产者遭遇背压：环形缓冲或字节/消息数流控窗口已满。
-  MessageTooLarge,  ///< 单条消息负载超过环容量限制。
+  MessageTooLarge,  ///< 对齐后的单帧超过有效窗口或保留容量。
   Lagged,  ///< LatestMpmc 的 DropOldest 订阅端观测到丢旧，已推进到可读窗口。
   PlatformFail,       ///< 平台层失败（mmap/memfd_create/huge page 等系统调用出错）。
   BadConfig,          ///< 配置非法（name 为空、容量或端点数量不合法等）。
@@ -32,6 +32,7 @@ enum class Error {
   // 10/11 在 v6.0.0 随 LatestByKey 永久移除；保留空洞以维持既有枚举值稳定。
   PayloadSizeMismatch = 12,  ///< 类型化接收时 payload 大小与 sizeof(T) 不一致。
   SchemaMismatch = 13,       ///< 连接端的消息 schema 与共享通道 schema 不一致。
+  NoPublisherSlots = 14,     ///< 所有发布槽均已占用。
 };
 
 // 公共 API 使用的显式结果类型；保留 salias::Result<T> 名称，底层采用 C++23 std::expected。

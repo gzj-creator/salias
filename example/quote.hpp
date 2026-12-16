@@ -18,7 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <salias/salias.hpp>
+#include "salias/salias.hpp"
 #include <string>
 #include <string_view>
 #include <utility>
@@ -63,7 +63,7 @@ T unwrap(salias::Result<T> result, const char* stage) {
   return std::move(*result);
 }
 
-/// @brief 检查通道操作是否成功；适用于 `Result<void>` 和返回布尔值的发送接口。
+/// @brief 检查通道操作是否成功。
 template <class T>
 void check(salias::Result<T> result, const char* stage) {
   if (!result) {

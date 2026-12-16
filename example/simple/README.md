@@ -6,7 +6,7 @@ TTL、恢复和跨 producer 全局有序；代价是每帧需要变长 frame 扫
 
 | 示例 | 场景 | 关键语义 |
 |---|---|---|
-| `fifo_mpsc.cpp` | 多个 producer 写、单个 consumer 读 | FIFO 按提交顺序交付，不保证跨 producer 全局顺序 |
+| `fifo_mpsc.cpp` | 多个 producer 写、单个 consumer 读 | 同一写者按预留顺序交付，不保证跨 producer 全局顺序 |
 | `ordered_mpsc.cpp` | 多个 producer 的事件必须按全局顺序消费 | 分配全局序号，consumer 等待更早序号 |
 | `fifo_mpsc_subscriber.cpp` + `fifo_mpsc_publisher.cpp` | 两个进程通过具名共享内存通信 | 一端 `create()`、另一端 `connect()`，支持变长文本 |
 | `fifo_mpmc.cpp` | 一份消息同时送给多个订阅者 | 每个订阅者独立 cursor，fanout 不是竞争消费 |
@@ -34,7 +34,7 @@ Ordered 由 `ordered_mpsc.cpp` 和 `ordered_mpmc.cpp` 分别覆盖单 consumer �
 ## FIFO MPSC：提交顺序不等于全局顺序
 
 ```bash
-./build/release/example/salias_example_simple_fifo_mpsc
+mcpp run --release --features examples salias_example_simple_fifo_mpsc
 ```
 
 producer 0 先 claim 但暂不 commit，producer 1 随后提交，因此 consumer 先收到 producer 1 的消息。
@@ -46,7 +46,7 @@ FIFO received ready producers: 2, 1
 ## Ordered MPSC：跨 producer 全局顺序
 
 ```bash
-./build/release/example/salias_example_simple_ordered_mpsc
+mcpp run --release --features examples salias_example_simple_ordered_mpsc
 ```
 
 全局序号更晚的消息先 commit，consumer 仍会等待更早的序号，最终按 1、2 交付。
@@ -59,19 +59,19 @@ Ordered received global sequence: 1, 2
 
 ## 跨进程 FIFO MPSC
 
-先启动订阅端创建具名通道，再启动发布端连接：
+在仓库根目录打开两个终端。先在终端一启动订阅端，等打印 `ready` 后再在终端二启动发布端。
 
 ```bash
-./build/release/example/salias_example_simple_fifo_mpsc_subscriber --name demo-mpsc --count 3
-./build/release/example/salias_example_simple_fifo_mpsc_publisher --name demo-mpsc --count 3 --message hello
+mcpp run --release --features examples salias_example_simple_fifo_mpsc_subscriber -- --name demo-mpsc --count 3 --profile low-latency
+mcpp run --release --features examples salias_example_simple_fifo_mpsc_publisher -- --name demo-mpsc --count 3 --message hello
 ```
 
-两端 `--name` 必须一致。订阅端未就绪时发布端会重试连接，直到超时。
+两端 `--name` 必须一致。只有创建者设置 `--profile`，省略时为 `throughput`。订阅端未就绪时发布端会重试连接，直到超时。
 
 ## MPMC：多个订阅者各收全量
 
 ```bash
-./build/release/example/salias_example_simple_fifo_mpmc
+mcpp run --release --features examples salias_example_simple_fifo_mpmc
 ```
 
 两个 `subscriber()` 各自持有独立 cursor，策略端和审计端都收到全部消息。需要跨 producer 全局
@@ -80,7 +80,7 @@ Ordered received global sequence: 1, 2
 ## OrderedMpmc：全局全序加多订阅者 fanout
 
 ```bash
-./build/release/example/salias_example_simple_ordered_mpmc
+mcpp run --release --features examples salias_example_simple_ordered_mpmc
 ```
 
 producer 1 的全局序号更晚但先 commit，两个订阅者仍会等待 producer 0 后按相同顺序交付。
@@ -89,7 +89,7 @@ producer 1 的全局序号更晚但先 commit，两个订阅者仍会等待 prod
 ## Latest：只保留最新窗口
 
 ```bash
-./build/release/example/salias_example_simple_latest_mpmc
+mcpp run --release --features examples salias_example_simple_latest_mpmc
 ```
 
 示例发送 3000 条、读取最新窗口，输出保留条数、最后一条序号和淘汰计数。默认 `DropOldest`

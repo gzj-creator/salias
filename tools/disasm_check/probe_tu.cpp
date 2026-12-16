@@ -33,11 +33,11 @@
 #include <type_traits>
 #include <utility>
 
-#include "core/ring/fast_mpmc_ring.hpp"
-#include "core/ring/fast_mpsc_ring.hpp"
-#include "core/ring/fast_ring_layout.hpp"
-#include "core/ring/fast_spmc_ring.hpp"
-#include "core/ring/fast_spsc_ring.hpp"
+#include "salias/detail/ring/fast_mpmc_ring.hpp"
+#include "salias/detail/ring/fast_mpsc_ring.hpp"
+#include "salias/detail/ring/fast_ring_layout.hpp"
+#include "salias/detail/ring/fast_spmc_ring.hpp"
+#include "salias/detail/ring/fast_spsc_ring.hpp"
 #include "salias/config.hpp"
 #include "salias/detail/poll_buffer.hpp"
 #include "salias/error.hpp"
@@ -46,13 +46,8 @@
 #include "salias/publisher.hpp"
 #include "salias/subscriber.hpp"
 
-#if __has_include("core/channel/hybrid_detail.hpp")
 #include "core/channel/hybrid_detail.hpp"
 static_assert(sizeof(salias::channel::BatchClaim) > 0);
-#else
-#include "core/channel/hybrid_mpsc.hpp"
-static_assert(sizeof(salias::flow::BatchClaim) > 0);
-#endif
 
 // Mach-O 目标文件中 __text 起点的临时标号 ltmp0 与第一个函数同址，objdump -d 只显示 ltmp0。
 // 让这个空函数占据起点，避免某个冻结函数在反汇编里以 ltmp0 出现。
@@ -194,7 +189,7 @@ template class salias::ring::FastMpmcRing<256, 1024, 2, 2>::Consumer;
                                          disasm_probe::Payload64Schema>;                       \
   template std::size_t                                                                         \
   salias::FixedSubscriber<disasm_probe::channel::Ring, disasm_probe::Payload64Schema>::poll<  \
-      disasm_probe::FixedPollHandler>(std::uint32_t, disasm_probe::FixedPollHandler&&) noexcept
+      32, 64, disasm_probe::FixedPollHandler>(disasm_probe::FixedPollHandler&&) noexcept
 
 DISASM_PROBE_FIXED_TOPOLOGY(FixedSpsc);
 DISASM_PROBE_FIXED_TOPOLOGY(FixedMpsc);
@@ -210,9 +205,9 @@ DISASM_PROBE_FIXED_TOPOLOGY(FixedMpmc);
 
 // 宏体使用反斜杠续行，续行行尾不得追加 // 注释。
 #define DISASM_PROBE_CHANNEL_MODE(mode)                                                        \
-  template salias::Result<bool> salias::Publisher<salias::Mode::mode>::send<                   \
+  template salias::Result<void> salias::Publisher<salias::Mode::mode>::send<                   \
       disasm_probe::Payload64>(const disasm_probe::Payload64&) noexcept;                      \
-  template salias::Result<bool> salias::Publisher<salias::Mode::mode>::send_for<               \
+  template salias::Result<void> salias::Publisher<salias::Mode::mode>::send_for<               \
       disasm_probe::Payload64>(const disasm_probe::Payload64&, std::chrono::nanoseconds)       \
       noexcept;                                                                                \
   template salias::Result<std::optional<disasm_probe::Payload64>>                              \
@@ -223,13 +218,13 @@ DISASM_PROBE_FIXED_TOPOLOGY(FixedMpmc);
   salias::Subscriber<salias::Mode::mode>::copy_received<disasm_probe::Payload64>(              \
       const salias::Message&) noexcept;                                                        \
   template std::size_t salias::Subscriber<salias::Mode::mode>::poll<                           \
-      disasm_probe::RawPollHandler>(std::uint32_t, disasm_probe::RawPollHandler&&) noexcept;  \
+      32, 64, disasm_probe::RawPollHandler>(disasm_probe::RawPollHandler&&) noexcept;  \
   template class salias::PublishClaim<salias::Mode::mode, disasm_probe::Payload64Schema>;     \
   template class salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>;        \
-  template salias::Result<bool>                                                                \
+  template salias::Result<void>                                                                \
   salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>::send<                  \
       const disasm_probe::Payload64&>(const disasm_probe::Payload64&) noexcept;               \
-  template salias::Result<bool>                                                                \
+  template salias::Result<void>                                                                \
   salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>::send_for<              \
       const disasm_probe::Payload64&>(const disasm_probe::Payload64&,                         \
                                       std::chrono::nanoseconds) noexcept;                      \
@@ -251,7 +246,7 @@ template std::span<const std::byte> salias::detail::as_bytes<disasm_probe::Paylo
     const disasm_probe::Payload64&) noexcept;
 template disasm_probe::Payload64 salias::detail::copy_from_bytes<disasm_probe::Payload64>(
     std::span<const std::byte>) noexcept;
-// Subscriber::poll<Handler> 与 channel.cpp 的函数指针 poll 都用 kChunk = 32。
+// 默认吞吐轮询使用 32 个描述符。
 template class salias::detail::PollMessageBuffer<32>;
 
 // ---------------------------------------------------------------------------------------------

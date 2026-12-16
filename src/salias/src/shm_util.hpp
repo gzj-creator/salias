@@ -16,6 +16,22 @@
 
 namespace salias::shm_detail {
 
+// 所有具名通道采用同一套 ASCII 规则，不受进程 locale 影响。
+inline bool valid_name(std::string_view name) noexcept {
+  if (name.empty() || name.size() > 128) {
+    return false;
+  }
+  for (const unsigned char character : name) {
+    if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
+        (character >= '0' && character <= '9') || character == '-' || character == '_' ||
+        character == '.') {
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
 inline std::uint64_t name_hash(std::string_view name) noexcept {
   constexpr std::uint64_t offset_basis = 14695981039346656037ull;
   constexpr std::uint64_t prime = 1099511628211ull;

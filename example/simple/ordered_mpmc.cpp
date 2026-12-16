@@ -18,7 +18,7 @@
 #include <cstring>
 #include <thread>
 
-#include "../quote.hpp"
+#include "example/quote.hpp"
 
 namespace {
 
@@ -55,10 +55,10 @@ int main() {
   config.num_consumers = 2;
 
   auto channel = salias_demo::unwrap(Channel::create(config), "create");
-  auto first = channel.publisher();
-  auto second = channel.publisher();
-  auto strategy = channel.subscriber();
-  auto audit = channel.subscriber();
+  auto first = salias_demo::unwrap(channel.publisher(), "publisher");
+  auto second = salias_demo::unwrap(channel.publisher(), "publisher");
+  auto strategy = salias_demo::unwrap(channel.subscriber(), "subscriber");
+  auto audit = salias_demo::unwrap(channel.subscriber(), "subscriber");
 
   // claim 顺序决定全局序号：first 是 1，second 是 2。
   auto first_claim = salias_demo::unwrap(first.try_claim(), "first.try_claim");
@@ -69,8 +69,8 @@ int main() {
   std::memcpy(second_claim.payload().data(), &second_quote, sizeof(second_quote));
 
   // 全局序号更晚的消息先 commit；Ordered consumer 仍需等待 first_claim。
-  second.commit(std::move(second_claim));
-  first.commit(std::move(first_claim));
+  salias_demo::check(second.commit(std::move(second_claim)), "commit");
+  salias_demo::check(first.commit(std::move(first_claim)), "commit");
 
   consume(strategy, "ordered-mpmc strategy");
   consume(audit, "ordered-mpmc audit");

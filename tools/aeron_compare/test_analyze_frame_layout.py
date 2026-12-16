@@ -171,7 +171,7 @@ class FrameLayoutTest(unittest.TestCase):
     def test_changed_ring_or_double_mapping_fails_closed(self):
         read_text = Path.read_text
         for filename, old, new in (
-                ("magic_ring.cpp", "return {base_ + (pos & mask()), len};", "return {};"),
+                ("magic_ring.hpp", "return {mapping_.as_ptr() + (pos & (capacity() - 1)), len};", "return {};"),
                 ("mapping.cpp", "::mmap(base + size, size,", "::mmap(base + size, size / 2,")):
             def changed(path, *args, **kwargs):
                 text = read_text(path, *args, **kwargs)

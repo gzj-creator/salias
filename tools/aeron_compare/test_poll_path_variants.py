@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验证轮询实验的改写范围和协议护栏。"""
+"""复核历史轮询数据的文件、计数和采样范围。"""
 
 import copy
 from contextlib import redirect_stdout
@@ -10,61 +10,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from build_poll_path_variants import transform
 from export_poll_path_evidence import export
-
-ROOT = Path(__file__).resolve().parents[2]
-
-
-class PollPathTests(unittest.TestCase):
-    def test_control_is_byte_identical(self):
-        original = (ROOT / "src/core/channel/shared_hybrid_mpsc.hpp").read_text()
-        self.assertEqual(original, transform(original, "control"))
-
-    def test_only_batch_poll_changes_and_guards_survive(self):
-        original = (ROOT / "src/core/channel/shared_hybrid_mpsc.hpp").read_text()
-        start = original.index("    std::uint32_t try_recv_run(flow::Message* out,")
-        end = original.index("    flow::Message recv() noexcept", start)
-        for variant in ("deferred-progress", "branch-scan", "combined"):
-            with self.subTest(variant=variant):
-                changed = transform(original, variant)
-                self.assertEqual(changed[:start], original[:start])
-                self.assertTrue(changed.endswith(original[end:]))
-                self.assertEqual(changed.count("memory_order_acquire"), original.count("memory_order_acquire"))
-                self.assertEqual(changed.count("has_consumer(consumer_id_, registration_token_)"),
-                                 original.count("has_consumer(consumer_id_, registration_token_)"))
-
-    def test_pending_snapshot_is_after_visible_check_before_any_advance(self):
-        text = transform((ROOT / "src/core/channel/shared_hybrid_mpsc.hpp").read_text(), "deferred-progress")
-        text = text[text.index("    std::uint32_t try_recv_run(flow::Message* out,"):]
-        self.assertLess(text.index("memory_order_acquire"), text.index("!has_pending_progress()"))
-        self.assertLess(text.index("!has_pending_progress()"), text.index("channel_->try_read_from_ring"))
-
-    def test_branch_scan_matches_round_robin(self):
-        for count in range(1, 65):
-            for start in range(count):
-                cursor = start
-                actual = []
-                for _ in range(count):
-                    actual.append(cursor)
-                    cursor = 0 if cursor + 1 == count else cursor + 1
-                self.assertEqual(actual, [(start + offset) % count for offset in range(count)])
-
-    def test_layout_keeps_shared_definitions_and_atomic_orders(self):
-        original = (ROOT / "src/core/channel/shared_hybrid_mpsc.hpp").read_text()
-        start = original.index("  class Rx {")
-        for variant in ("cursor-pack", "layout-cached", "cached-registration"):
-            changed = transform(original, variant)
-            self.assertEqual(original[:start], changed[:start])
-            self.assertEqual(changed.count("memory_order_seq_cst"), original.count("memory_order_seq_cst"))
-            self.assertIn("!channel_->has_consumer(consumer_id_, registration_token_)", changed)
-            if variant != "cursor-pack":
-                self.assertIn("consumer_id_ >= channel_->consumer_count()", changed)
-                self.assertIn(".load(std::memory_order_acquire) == registration_token_", changed)
-            if variant != "cached-registration":
-                self.assertIn("cursors_[producer_id].visible", changed)
-                self.assertNotIn("read_positions_[", changed)
-                self.assertNotIn("flushed_positions_[", changed)
 
 
 class PollEvidenceTests(unittest.TestCase):

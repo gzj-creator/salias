@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: example_smoke.sh FIFO_MPSC_SUB FIFO_MPSC_PUB" >&2
-  exit 2
-fi
-
-MPSC_SUBSCRIBER="$1"
-MPSC_PUBLISHER="$2"
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BIN="$(python3 "$ROOT_DIR/tools/mcpp/bin_dir.py" . --features examples)"
+MPSC_SUBSCRIBER="$BIN/salias_example_simple_fifo_mpsc_subscriber"
+MPSC_PUBLISHER="$BIN/salias_example_simple_fifo_mpsc_publisher"
+for name in simple_fifo_mpsc simple_ordered_mpsc simple_fifo_mpmc simple_ordered_mpmc \
+            simple_latest_mpmc concurrency_spsc concurrency_mpsc concurrency_spmc concurrency_mpmc; do
+  "$BIN/salias_example_$name"
+done
 
 TMP_DIR="$(mktemp -d)"
 PIDS=()
@@ -15,6 +16,9 @@ PIDS=()
 cleanup() {
   for pid in "${PIDS[@]:-}"; do
     kill "${pid}" 2>/dev/null || true
+  done
+  for pid in "${PIDS[@]:-}"; do
+    wait "${pid}" 2>/dev/null || true
   done
   rm -rf "${TMP_DIR}"
 }
@@ -39,15 +43,20 @@ wait_for_log() {
 }
 
 run_mpsc() {
-  local name="salias-example-mpsc-$$"
-  local log="${TMP_DIR}/mpsc-subscriber.log"
-  "${MPSC_SUBSCRIBER}" --name "${name}" --count 3 >"${log}" 2>&1 &
+  local profile="$1" expected_window="$2"
+  local name="salias-example-mpsc-$$-${profile}"
+  local log="${TMP_DIR}/mpsc-${profile}.log"
+  local args=(--name "${name}" --count 37)
+  "${MPSC_SUBSCRIBER}" "${args[@]}" --profile "$profile" >"${log}" 2>&1 &
   local sub_pid=$!
   PIDS+=("${sub_pid}")
   wait_for_log "${log}" "ready" "${sub_pid}"
-  "${MPSC_PUBLISHER}" --name "${name}" --count 3 --message mpsc-smoke
+  "${MPSC_PUBLISHER}" "${args[@]}" --message mpsc-smoke | grep "window=${expected_window}$"
   wait "${sub_pid}"
-  grep -q "mpsc-smoke #2" "${log}"
+  PIDS=()
+  grep -q "window=${expected_window}$" "${log}"
+  grep -q 'received\[37\]: mpsc-smoke #36$' "${log}"
 }
 
-run_mpsc
+run_mpsc low-latency 8192
+run_mpsc throughput 1048576

@@ -25,14 +25,15 @@
 #include <span>
 #include <string_view>
 
-#include "../tools/aeron_compare/latency_histogram.hpp"
-#include "../tools/aeron_compare/latency_pacing.hpp"
+#include "tools/aeron_compare/latency_histogram.hpp"
+#include "tools/aeron_compare/latency_pacing.hpp"
 #include "core/platform/monotonic_clock.hpp"
-#include "core/ring/fast_mpmc_ring.hpp"
-#include "core/ring/fast_mpsc_ring.hpp"
-#include "core/ring/fast_spmc_ring.hpp"
-#include "core/ring/fast_spsc_ring.hpp"
+#include "salias/detail/ring/fast_mpmc_ring.hpp"
+#include "salias/detail/ring/fast_mpsc_ring.hpp"
+#include "salias/detail/ring/fast_spmc_ring.hpp"
+#include "salias/detail/ring/fast_spsc_ring.hpp"
 #include "core/wait/cpu_relax.hpp"
+#include "tools/number_option.hpp"
 
 namespace {
 
@@ -134,28 +135,16 @@ bool parse_options(int argc, char** argv, Options& options) {
       }
     } else if (argument == "--rate") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.rate = std::strtoull(text, nullptr, 10);
+      if (!text || !salias::tools::try_parse_number(text, options.rate)) return false;
     } else if (argument == "--seconds") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.seconds = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 10));
+      if (!text || !salias::tools::try_parse_number(text, options.seconds)) return false;
     } else if (argument == "--sample-rate") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.sample_rate = std::strtoull(text, nullptr, 10);
+      if (!text || !salias::tools::try_parse_number(text, options.sample_rate)) return false;
     } else if (argument == "--payload") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.payload = std::strtoull(text, nullptr, 10);
+      if (!text || !salias::tools::try_parse_number(text, options.payload)) return false;
     } else if (argument == "--verify") {
       const char* text = value();
       if (text == nullptr) {
@@ -173,16 +162,10 @@ bool parse_options(int argc, char** argv, Options& options) {
       }
     } else if (argument == "--cpu-base") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.cpu_base = static_cast<int>(std::strtol(text, nullptr, 10));
+      if (!text || !salias::tools::try_parse_number(text, options.cpu_base)) return false;
     } else if (argument == "--cpu-stride") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.cpu_stride = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 10));
+      if (!text || !salias::tools::try_parse_number(text, options.cpu_stride)) return false;
     } else if (argument == "--help" || argument == "-h") {
       usage();
       std::exit(0);
@@ -190,7 +173,9 @@ bool parse_options(int argc, char** argv, Options& options) {
       return false;
     }
   }
-  return options.rate > 0 && options.seconds > 0 && options.sample_rate > 0 &&
+  return options.cpu_base >= -1 && options.cpu_base < CPU_SETSIZE &&
+         options.cpu_stride < CPU_SETSIZE && options.rate > 0 && options.rate <= 1'000'000'000 &&
+         options.seconds > 0 && options.sample_rate > 0 &&
          (options.payload == 64 || options.payload == 256) && options.cpu_stride > 0;
 }
 
@@ -298,11 +283,20 @@ auto make_consumer(Ring& ring, std::size_t consumer_index) noexcept {
 template <class Ring, std::size_t ProducerCount, std::size_t ConsumerCount>
 int run_case(const Options& options, std::string_view topology_name) {
   using Error = salias::ring::FastRingError;
+  if (options.cpu_base >= 0 &&
+      options.cpu_base + (ProducerCount + ConsumerCount - 1) * options.cpu_stride >= CPU_SETSIZE) {
+    std::cerr << "worker CPU exceeds CPU_SETSIZE\n";
+    return 2;
+  }
+  if (options.rate % ProducerCount != 0 || options.rate / ProducerCount * options.seconds > UINT32_MAX) {
+    std::cerr << "rate must split evenly and producer sequence must fit in 32 bits\n";
+    return 2;
+  }
   const std::uint64_t per_producer_rate = options.rate / ProducerCount;
   const std::uint64_t messages_per_producer = per_producer_rate * options.seconds;
   const std::uint64_t total_messages = messages_per_producer * ProducerCount;
   const std::uint64_t expected_samples_per_consumer =
-      ((messages_per_producer + options.sample_rate - 1) / options.sample_rate) * ProducerCount;
+      (1 + (messages_per_producer - 1) / options.sample_rate) * ProducerCount;
 
   void* ring_mapping = ::mmap(nullptr, Ring::required_storage_size(), PROT_READ | PROT_WRITE,
                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -404,7 +398,8 @@ int run_case(const Options& options, std::string_view topology_name) {
           }
           const auto* words = reinterpret_cast<const std::uint64_t*>(read->data());
           const auto producer = static_cast<std::uint32_t>(words[1]);
-          if (producer >= ProducerCount ||
+          if (producer >= ProducerCount || expected[producer] >= messages_per_producer ||
+              (words[0] != 0) != (expected[producer] % options.sample_rate == 0) ||
               !validate_payload<Ring::payload_size()>(*read, producer, expected[producer],
                                                       options.verify == VerifyMode::Full)) {
             fail_child(*state, 25);
@@ -584,7 +579,7 @@ int run_case(const Options& options, std::string_view topology_name) {
             << " origin=" << (options.origin == Origin::Attempt ? "attempt" : "planned")
             << " published=" << total_messages << " delivered_per_consumer=" << total_messages
             << " delivered=" << total_messages * ConsumerCount
-            << " verified=" << total_messages * ConsumerCount
+            << " verified=" << (options.verify == VerifyMode::None ? 0 : total_messages * ConsumerCount)
             << " samples_per_consumer=" << expected_samples_per_consumer << " seconds=" << seconds
             << " publish_msg_per_sec=" << publish_rate << " delivery_msg_per_sec=" << delivery_rate
             << " delivery_mib_per_sec=" << mib_per_second

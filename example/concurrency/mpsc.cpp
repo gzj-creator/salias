@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <thread>
 
-#include "../quote.hpp"
+#include "example/quote.hpp"
 
 int main() {
   using Channel =
@@ -26,7 +26,7 @@ int main() {
   // 固定拓扑的 producer 数量由模板参数决定；索引就是 producer lane 编号。
   auto first = salias_demo::unwrap(channel.publisher(0), "publisher(0)");
   auto second = salias_demo::unwrap(channel.publisher(1), "publisher(1)");
-  auto subscriber = salias_demo::unwrap(channel.subscriber(0), "subscriber(0)");
+  auto subscriber = salias_demo::unwrap(channel.subscriber(), "subscriber()");
 
   constexpr std::uint32_t kPerProducer = 3;
   for (std::uint32_t i = 0; i < kPerProducer; ++i) {

@@ -96,6 +96,21 @@ class TopologySuiteTests(unittest.TestCase):
             ["salias", "aeron", "aeron", "salias"] * 2,
         )
 
+    def test_rotating_scenarios_keep_abba_for_each_pair(self):
+        cells = [(topology, "throughput", size, "claim")
+                 for topology in runner.TOPOLOGIES for size in (64, 256)]
+        orders = {cell: [] for cell in cells}
+        for rd in range(1, 9):
+            pairs = list(runner.round_pairs(cells, rd, 0))
+            self.assertEqual(pairs[0][0], cells[rd % len(cells)])
+            for cell, engines in pairs:
+                self.assertEqual(set(engines), {"salias", "aeron"})
+                orders[cell].append(engines[0])
+        for index, cell in enumerate(cells):
+            self.assertEqual(orders[cell],
+                             [runner.engine_order(rd, index)[0] for rd in range(1, 9)])
+            self.assertEqual(orders[cell].count("salias"), 4)
+
     def test_group_count_and_rounds_are_retained_in_summary(self):
         rows = [
             latency_row("salias", 300, group=0),

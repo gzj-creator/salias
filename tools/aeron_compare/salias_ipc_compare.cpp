@@ -26,14 +26,20 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
+#include <utility>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
 
-#include "latency_histogram.hpp"
-#include "latency_pacing.hpp"
+#include "tools/number_option.hpp"
+#include "tools/poll_options.hpp"
+#include "tools/profile_options.hpp"
+#include "tools/aeron_compare/latency_histogram.hpp"
+#include "tools/aeron_compare/latency_pacing.hpp"
+#include "tools/aeron_compare/poll_deadline.hpp"
 #include "salias/salias.hpp"
 
 // ============================================================================
@@ -71,17 +77,19 @@ namespace latency = salias::tools::latency;
  *   后的子进程通过写时复制直接继承。
  */
 struct Options {
-  std::string scenario = "fifo";  ///< 场景名：fifo（先入先出）或 ordered（保序）
+  std::string scenario = "fifo";  ///< fifo / ordered / fixed
   std::string page = "normal";            ///< 内存页类型：normal / huge2m / huge1g
   std::uint64_t messages = 200'000;       ///< 每个 producer 发布的消息总数
   std::uint32_t producers = 4;            ///< producer 数量
   std::uint32_t consumers = 1;            ///< consumer 数量
   std::size_t payload = 64;               ///< 单条消息 payload 字节数
-  std::size_t capacity = 1u << 22;        ///< ring 容量（slot 数），默认 4M
+  std::size_t capacity = 1u << 22;        ///< 通用通道每环容量（字节）
   std::size_t batch_size = 1;  ///< 批量发布每批消息数，1 表示逐条 claim
   std::size_t publication_window = 0;     ///< 流控窗口大小，0 表示使用引擎默认值
   bool capacity_set = false;              ///< 标记 capacity 是否由用户显式指定
-  std::uint32_t poll_limit = 64;          ///< consumer 单次 poll 最多处理的消息数
+  std::string profile = "throughput";
+  std::uint32_t poll_chunk = 0;
+  std::uint32_t poll_limit = 0;          ///< consumer 单次 poll 最多处理的消息数
   std::string name;                       ///< 具名 channel 的唯一标识
   int cpu_base = -1;                      ///< CPU 亲和性起始核号，-1 表示不绑定
   std::uint32_t cpu_stride = 1;           ///< 相邻 worker 间的 CPU 核号间隔
@@ -90,9 +98,8 @@ struct Options {
   std::string latency_origin = "claim";  ///< claim / attempt / planned.
   std::string verify = "none";  ///< none 只核计数；full 校验全部 payload、顺序和重复。
   std::string diagnostic = "off";  ///< off / counters / timed；仅供单发布者吞吐诊断。
-  std::string publish_path = "claim";  ///< claim / offer；实验回退路径，默认 claim。
+  std::string publish_path;  ///< claim / callback / send。
   bool producers_set = false;             ///< 标记 producers 是否由用户显式指定
-  bool consumers_set = false;             ///< 标记 consumers 是否由用户显式指定
 };
 
 /// timed 模式每 1000 个成功消息采样一次，把 steady_clock 读取开销摊薄到可忽略。
@@ -138,6 +145,7 @@ static_assert(sizeof(DiagnosticCounters) % 64 == 0);
  *   各 worker 独占写入，父进程在 waitpid 回收全部子进程后读取。
  */
 struct alignas(64) SharedRunState {
+  std::array<std::uint64_t, kMaxWorkers> end_ns{};
   std::uint64_t start_ns = 0;
   std::uint32_t ready = 0;  ///< 已就绪的 worker 计数，由各子进程 fetch_add 自增
   /// ready 的填充，使其独占一个 cache line，避免与 start 伪共享。
@@ -195,37 +203,41 @@ Options parse_options(int argc, char** argv) {
     if (arg == "--scenario") {
       options.scenario = require_value("--scenario");
     } else if (arg == "--messages") {
-      options.messages = std::stoull(require_value("--messages"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.messages);
     } else if (arg == "--producers") {
-      options.producers = static_cast<std::uint32_t>(std::stoul(require_value("--producers")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.producers);
       options.producers_set = true;
     } else if (arg == "--consumers") {
-      options.consumers = static_cast<std::uint32_t>(std::stoul(require_value("--consumers")));
-      options.consumers_set = true;
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.consumers);
     } else if (arg == "--payload") {
-      options.payload = static_cast<std::size_t>(std::stoull(require_value("--payload")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.payload);
     } else if (arg == "--capacity") {
-      options.capacity = static_cast<std::size_t>(std::stoull(require_value("--capacity")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.capacity);
       options.capacity_set = true;
     } else if (arg == "--batch-size") {
-      options.batch_size = static_cast<std::size_t>(std::stoull(require_value("--batch-size")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.batch_size);
     } else if (arg == "--publication-window") {
-      options.publication_window =
-          static_cast<std::size_t>(std::stoull(require_value("--publication-window")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.publication_window);
+    } else if (arg == "--profile") {
+      options.profile = require_value("--profile");
+    } else if (arg == "--poll-chunk") {
+      salias::tools::parse_number(arg, require_value("--poll-chunk"), options.poll_chunk);
+      if (!options.poll_chunk) throw std::invalid_argument("poll-chunk must be positive");
     } else if (arg == "--poll-limit") {
-      options.poll_limit = static_cast<std::uint32_t>(std::stoul(require_value("--poll-limit")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.poll_limit);
+      if (!options.poll_limit) throw std::invalid_argument("poll-limit must be positive");
     } else if (arg == "--page") {
       options.page = require_value("--page");
     } else if (arg == "--name") {
       options.name = require_value("--name");
     } else if (arg == "--cpu-base") {
-      options.cpu_base = std::stoi(require_value("--cpu-base"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.cpu_base);
     } else if (arg == "--cpu-stride") {
-      options.cpu_stride = static_cast<std::uint32_t>(std::stoul(require_value("--cpu-stride")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.cpu_stride);
     } else if (arg == "--latency-sample-rate") {
-      options.latency_sample_rate = std::stoull(require_value("--latency-sample-rate"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.latency_sample_rate);
     } else if (arg == "--rate") {
-      options.rate = std::stoull(require_value("--rate"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.rate);
     } else if (arg == "--latency-origin") {
       options.latency_origin = require_value("--latency-origin");
     } else if (arg == "--verify") {
@@ -235,16 +247,16 @@ Options parse_options(int argc, char** argv) {
     } else if (arg == "--publish-path") {
       options.publish_path = require_value("--publish-path");
     } else if (arg == "--help") {
-      std::cout << "usage: salias_ipc_compare --scenario fifo|ordered "
+      std::cout << "usage: salias_ipc_compare --scenario fifo|ordered|fixed "
                    "[--messages N] [--producers N] [--consumers N] [--payload N] "
                    "[--capacity N] [--batch-size N] [--poll-limit N] "
-                   "[--publication-window N] "
+                   "[--profile throughput|low-latency] [--poll-chunk N] [--publication-window N] "
                    "[--page normal|huge2m|huge1g] "
                    "[--name NAME] [--cpu-base N] [--cpu-stride N] "
                    "[--latency-sample-rate N] [--rate N] "
                    "[--latency-origin claim|attempt|planned] "
                    "[--verify none|full] "
-                   "[--diagnostic off|counters|timed] [--publish-path claim|offer]\n";
+                   "[--diagnostic off|counters|timed] [--publish-path claim|callback|send]\n";
       std::exit(0);
     } else {
       std::cerr << "unknown argument: " << arg << '\n';
@@ -252,16 +264,23 @@ Options parse_options(int argc, char** argv) {
     }
   }
 
-  if (options.scenario == "fifo" || options.scenario == "ordered") {
-    if (!options.producers_set) {
-      options.producers = 4;
+  if (options.scenario == "fixed") {
+    if (!options.producers_set) options.producers = 1;
+    if (options.publish_path.empty()) options.publish_path = "callback";
+    if (options.producers > 2 || options.consumers > 2 ||
+        (options.payload != 64 && options.payload != 256) || options.capacity_set ||
+        options.publication_window || options.profile != "throughput" ||
+        options.publish_path != "callback" || options.batch_size != 1 ||
+        (options.poll_limit && options.poll_limit != 64) ||
+        (options.poll_chunk && options.poll_chunk != 32)) {
+      throw std::invalid_argument("fixed: 1/2 producers and consumers, 64/256 B, "
+                                  "callback and poll<32,64>, static capacity");
     }
-    if (!options.consumers_set) {
-      options.consumers = 1;
-    }
+    options.capacity = options.producers == 1 ? (1u << 20) : (1u << 18);
+  } else if (options.scenario == "fifo" || options.scenario == "ordered") {
+    if (options.publish_path.empty()) options.publish_path = "claim";
   } else {
-    std::cerr << "unknown scenario: " << options.scenario << '\n';
-    std::exit(2);
+    throw std::invalid_argument("unknown scenario: " + options.scenario);
   }
 
   if (options.page != "normal" && options.page != "huge2m" && options.page != "huge1g") {
@@ -273,12 +292,23 @@ Options parse_options(int argc, char** argv) {
     std::exit(2);
   }
   // huge1g 页要求容量按 1 GiB 对齐，未显式指定 capacity 时取整为 1 GiB。
-  if (!options.capacity_set && options.page == "huge1g") {
+  if (options.scenario != "fixed" && !options.capacity_set && options.page == "huge1g") {
     options.capacity = kHuge1GiB;
   }
 
-  if (options.producers == 0 || options.consumers == 0 ||
-      options.producers + options.consumers > kMaxWorkers || options.payload == 0 ||
+  const bool low_latency = salias::tools::parse_profile(options.profile) == salias::Profile::LowLatency;
+  if (!options.poll_limit) options.poll_limit = low_latency ? 8 : 64;
+  if (!options.poll_chunk) options.poll_chunk = low_latency ? 8 : 32;
+  salias::tools::dispatch_poll(options.poll_limit, options.poll_chunk,
+                               []<std::uint32_t, std::uint32_t>() {});
+  const auto workers = static_cast<std::uint64_t>(options.producers) + options.consumers;
+  if (options.cpu_base < -1 || options.producers == 0 || options.producers > 16 ||
+      options.consumers == 0 || options.consumers > 8 ||
+      workers > kMaxWorkers ||
+      options.messages == 0 || options.messages >= (std::uint64_t{1} << 48) ||
+      options.payload < 8 || options.payload > UINT32_MAX ||
+      options.batch_size > std::numeric_limits<std::size_t>::max() / options.payload ||
+      (options.cpu_base >= 0 && options.cpu_base + (workers - 1) * options.cpu_stride >= CPU_SETSIZE) ||
       options.batch_size == 0 || options.poll_limit == 0 || options.cpu_stride == 0) {
     std::cerr << "invalid producers/consumers/payload/batch-size/poll-limit/cpu-stride\n";
     std::exit(2);
@@ -287,13 +317,14 @@ Options parse_options(int argc, char** argv) {
     std::cerr << "full verification requires payload >= 16 and divisible by 8 bytes\n";
     std::exit(2);
   }
-  if (options.publish_path != "claim" && options.publish_path != "offer") {
+  if (options.publish_path != "claim" && options.publish_path != "send" &&
+      options.publish_path != "callback") {
     std::cerr << "unknown publish path: " << options.publish_path << '\n';
     std::exit(2);
   }
-  if (options.publish_path == "offer" &&
+  if (options.publish_path != "claim" &&
       (options.batch_size != 1 || options.diagnostic != "off")) {
-    std::cerr << "offer path requires batch1 and diagnostic off\n";
+    std::cerr << "send and callback require batch1 and diagnostic off\n";
     std::exit(2);
   }
   if ((options.diagnostic != "off" && options.diagnostic != "counters" &&
@@ -389,11 +420,7 @@ salias::Config make_named_config(const Options& options) {
   config.num_producers = options.producers;
   config.num_consumers = options.consumers;
   config.publication_window = options.publication_window;
-  if (options.scenario == "fifo") {
-    config.mode = options.consumers == 1 ? salias::Mode::FifoMpsc : salias::Mode::FifoMpmc;
-  } else {
-    config.mode = options.consumers == 1 ? salias::Mode::OrderedMpsc : salias::Mode::OrderedMpmc;
-  }
+  config.profile = salias::tools::parse_profile(options.profile);
   return config;
 }
 
@@ -542,31 +569,28 @@ void ready_and_wait_for_start(SharedRunState& state) noexcept {
 }
 
 /**
- * @brief 通过 offer 路径发布一条消息，用于 claim 包装层的配对诊断。
- * @details offer 路径仅复用 benchmark 的 payload 写入语义；背压时与 claim 路径
+ * @brief 通过 send 路径发布一条消息，用于 claim 包装层的配对诊断。
+ * @details send 路径仅复用 benchmark 的 payload 写入语义；背压时与 claim 路径
  *   一样 yield 重试。该路径不改变产品默认 API。
  */
 template <salias::Mode M>
-bool offer_until_committed(salias::Publisher<M>& publisher, std::size_t payload_len,
+bool send_until_committed(salias::Publisher<M>& publisher, std::size_t payload_len,
                            std::uint32_t producer_index, std::uint64_t sequence,
                            std::uint64_t send_time_ns,
-                           bool latency_enabled, SharedRunState& state,
-                           std::vector<std::byte>& storage) noexcept {
-  if (storage.size() < payload_len) {
-    storage.resize(payload_len);
-  }
+                           bool latency_enabled, bool full, SharedRunState& state,
+                           std::vector<std::byte>& storage) {
   write_payload(std::span<std::byte>(storage.data(), payload_len), producer_index, sequence,
-                send_time_ns, latency_enabled, false);
+                send_time_ns, latency_enabled, full);
   for (;;) {
     if (has_failed(state)) {
       return false;
     }
-    auto offered = publisher.offer(
+    auto offered = publisher.send(
         std::span<const std::byte>(storage.data(), payload_len));
-    if (offered && offered.value()) {
+    if (offered) {
       return true;
     }
-    if (offered || offered.error() != salias::Error::BackPressured) {
+    if (offered.error() != salias::Error::BackPressured) {
       mark_failed(state);
       return false;
     }
@@ -621,7 +645,7 @@ bool claim_once_timed(salias::Publisher<M>& publisher, std::size_t payload_len,
           sampled ? (origin_ns != 0 ? origin_ns : latency::monotonic_now_ns()) : 0;
       write_payload(claim.payload(), producer_index, sequence, send_time_ns,
                     options.latency_sample_rate != 0, options.verify == "full");
-      publisher.commit(std::move(claim));
+      if (!publisher.commit(std::move(claim))) { mark_failed(state); return false; }
       return true;
     }
     if (claim_result.error() != salias::Error::BackPressured) {
@@ -634,16 +658,13 @@ bool claim_once_timed(salias::Publisher<M>& publisher, std::size_t payload_len,
 
 /**
  * @brief 逐条 claim-写-commit；L0 实例保持与原始发布循环相同的代码形状。
- * @details LayoutControl 仅用于让对照实例与 L0 实例具有不同的代码布局，
- *   便于把“插桩结构/代码布局”与 claim 语义本身分开评估；它不改变发布行为。
  */
-template <salias::Mode M, bool Diagnostic = false, bool Timed = false,
-          bool LayoutControl = false>
+template <bool Diagnostic, bool Timed, salias::Mode M>
 bool claim_until_committed(salias::Publisher<M>& publisher, std::size_t payload_len,
                            std::uint32_t producer_index, std::uint64_t sequence,
                            const Options& options,
                            SharedRunState& state, std::uint64_t planned_ns) noexcept {
-  if constexpr (!Diagnostic && !LayoutControl) {
+  if constexpr (!Diagnostic) {
     // L0 保留原 benchmark 的静态发布方法签名和循环结构，避免诊断实参影响调用点布局。
     return claim_once_timed<M, false>(publisher, payload_len, producer_index, sequence, options, state,
                                       planned_ns);
@@ -696,7 +717,7 @@ bool claim_until_committed(salias::Publisher<M>& publisher, std::size_t payload_
             sampled ? (origin_ns != 0 ? origin_ns : latency::monotonic_now_ns()) : 0;
         write_payload(claim.payload(), producer_index, sequence, send_time_ns,
                       options.latency_sample_rate != 0, options.verify == "full");
-        publisher.commit(std::move(claim));
+        if (!publisher.commit(std::move(claim))) { mark_failed(state); return false; }
         return true;
       }
       if (claim_result.error() != salias::Error::BackPressured) {
@@ -715,7 +736,7 @@ bool claim_until_committed(salias::Publisher<M>& publisher, std::size_t payload_
 }
 
 /**
- * @brief 批量 offer_batch 发布，直到本 producer 的全部消息发布完毕或失败。
+ * @brief 批量 send_batch 发布，直到本 producer 的全部消息发布完毕或失败。
  * @tparam M salias 模式枚举。
  * @param publisher 生产者句柄。
  * @param options 全局配置。
@@ -723,12 +744,12 @@ bool claim_until_committed(salias::Publisher<M>& publisher, std::size_t payload_
  * @param state 共享态。
  * @return 全部消息发布成功返回 true；失败返回 false。
  * @details 批量路径预分配一整批 payload 连续缓冲，逐条填充后再一次性
- *   offer，摊薄每条消息的发布开销。尾部不足一批时取剩余消息数。
+ *   send，摊薄每条消息的发布开销。尾部不足一批时取剩余消息数。
  *   背压同样 yield 退避重试。
  */
 template <salias::Mode M>
-bool offer_batch_until_committed(salias::Publisher<M>& publisher, const Options& options,
-                                 std::uint32_t producer_index, SharedRunState& state) noexcept {
+bool send_batch_until_committed(salias::Publisher<M>& publisher, const Options& options,
+                                 std::uint32_t producer_index, SharedRunState& state) {
   // 预分配连续的批量 payload 缓冲与指向各消息的 span 数组。
   std::vector<std::byte> payload_storage(options.batch_size * options.payload);
   std::vector<std::span<const std::byte>> payloads(options.batch_size);
@@ -755,7 +776,7 @@ bool offer_batch_until_committed(salias::Publisher<M>& publisher, const Options&
           options.verify == "full");
     }
 
-    auto offered = publisher.offer_batch(
+    auto offered = publisher.send_batch(
         std::span<const std::span<const std::byte>>(payloads.data(), requested));
     if (offered) {
       const std::size_t count = offered.value();
@@ -772,28 +793,27 @@ bool offer_batch_until_committed(salias::Publisher<M>& publisher, const Options&
   return true;
 }
 
-/**
- * @brief consumer 子进程主逻辑：连接、订阅、轮询消费、采集延迟并退出。
- * @tparam M salias 模式枚举。
- * @param options 全局配置。
- * @param consumer_index 本 consumer 下标，用于写入共享态对应槽位。
- * @param state 共享态。
- * @note 标记 [[noreturn]]：本函数始终以 _exit 终止，不返回到 fork 点。
- *   延迟测量：从 payload 前 8 字节读时间戳，与接收时刻做差得单程延迟。
- *   设 60 秒超时，超时或失败均标记失败并退出。退出码区分错误来源。
- */
-template <salias::Mode M, bool Diagnostic = false>
+// 同一套进程、计时、校验和轮询上限覆盖两个公开数据面。类型选择在建表前完成。
+template <class C>
+concept Fixed = requires { C::capacity_slots(); };
+
+template <class C, bool Diagnostic = false>
 [[noreturn]] void run_consumer_child(const Options& options, std::uint32_t consumer_index,
                                      SharedRunState& state) noexcept {
   try {
     pin_worker_if_requested(options, consumer_index);
-    auto connected = salias::Channel<M>::connect(options.name);
+    auto connected = C::connect(options.name);
     if (!connected) {
       mark_failed(state);
       _exit(20);
     }
-    auto channel = std::move(connected).value();
-    auto subscriber = channel.subscriber();
+    auto subscriber = [&] {
+      if constexpr (requires { connected->subscriber(consumer_index); }) {
+        return connected->subscriber(consumer_index).value();
+      } else {
+        return connected->subscriber().value();
+      }
+    }();
     ready_and_wait_for_start(state);
     if (has_failed(state)) {
       _exit(21);
@@ -808,18 +828,25 @@ template <salias::Mode M, bool Diagnostic = false>
     std::array<std::uint64_t, kMaxWorkers> expected_sequences{};
     auto* const latency_buckets = state.latency_buckets[consumer_index].data();
     /// poll 回调：全文模式逐字节校验；启用采样时从 payload 提取时间戳计算延迟。
-    auto handler = [&](const salias::Message& message) noexcept {
-      if (options.verify == "full") {
+    // 在循环外解析校验方式。两端的每条消息都只执行数据校验。
+    const bool full = options.verify == "full";
+    auto handler = [&] [[gnu::always_inline]] (const auto& message) noexcept {
+      const auto payload = [&] {
+        if constexpr (Fixed<C>) return std::as_bytes(std::span{message});
+        else return message.payload;
+      }();
+      if (full) {
         const std::uint64_t marker = [&]() {
           std::uint64_t value = 0;
-          if (message.payload.size() >= 16) {
-            std::memcpy(&value, message.payload.data() + 8, sizeof(value));
+          if (payload.size() >= 16) {
+            std::memcpy(&value, payload.data() + 8, sizeof(value));
           }
           return value;
         }();
         const auto producer = static_cast<std::uint32_t>(marker >> 48);
-        if (producer >= options.producers ||
-            !validate_full_payload(message.payload, producer, expected_sequences[producer],
+        if (producer >= options.producers || payload.size() != options.payload ||
+            expected_sequences[producer] >= options.messages ||
+            !validate_full_payload(payload, producer, expected_sequences[producer],
                                    options.latency_sample_rate)) {
           mark_failed(state);
           _exit(24);
@@ -834,11 +861,11 @@ template <salias::Mode M, bool Diagnostic = false>
       }
 #endif
       // 关闭采样或 payload 过短无法读取时间戳，跳过延迟统计。
-      if (options.latency_sample_rate == 0 || message.payload.size() < sizeof(std::uint64_t)) {
+      if (options.latency_sample_rate == 0 || payload.size() < sizeof(std::uint64_t)) {
         return;
       }
       std::uint64_t send_time_ns = 0;
-      std::memcpy(&send_time_ns, message.payload.data(), sizeof(send_time_ns));
+      std::memcpy(&send_time_ns, payload.data(), sizeof(send_time_ns));
       // send_time_ns==0 表示该消息不在采样序列上，跳过。
       if (send_time_ns == 0) {
         return;
@@ -853,37 +880,45 @@ template <salias::Mode M, bool Diagnostic = false>
       ++sample_count;
       max_latency_ns = std::max(max_latency_ns, elapsed_ns);
     };
-    // 60 秒硬超时，防止 consumer 卡死导致基准永不结束。
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
-    while (consumed < expected) {
-      if (has_failed(state) || std::chrono::steady_clock::now() > deadline) {
-        mark_failed(state);
-        _exit(22);
-      }
-      // poll_limit 限制单次 poll 处理上限，平衡延迟与吞吐。
-      const auto poll_result = subscriber.poll(options.poll_limit, handler);
-      static_cast<void>(poll_result);
-#if INSTRUMENTATION_LEVEL >= 1
-      if constexpr (Diagnostic && instrumentation::kCountSuccess) {
-        if (poll_result > 0) {
-          ++state.diagnostic.poll_success[consumer_index];
+    // 每 4096 次轮询检查 60 秒超时，防止 consumer 卡死导致基准永不结束。
+    salias::tools::PollDeadline<> deadline(std::chrono::seconds(60));
+    auto drain = [&]<std::uint32_t Chunk, std::uint32_t Limit>() {
+      while (consumed < expected) {
+        if (has_failed(state) || deadline.expired()) {
+          mark_failed(state);
+          _exit(22);
         }
-      }
+        // poll_limit 限制单次 poll 处理上限，平衡延迟与吞吐。
+        const auto poll_result = subscriber.template poll<Chunk, Limit>(handler);
+        static_cast<void>(poll_result);
+#if INSTRUMENTATION_LEVEL >= 1
+        if constexpr (Diagnostic && instrumentation::kCountSuccess) {
+          if (poll_result > 0) {
+            ++state.diagnostic.poll_success[consumer_index];
+          }
+        }
 #endif
 #if INSTRUMENTATION_LEVEL >= 3
-      if constexpr (Diagnostic && instrumentation::kCountPollDetail) {
-        if (poll_result == 0) {
-          ++state.diagnostic.poll_empty[consumer_index];
+        if constexpr (Diagnostic && instrumentation::kCountPollDetail) {
+          if (poll_result == 0) {
+            ++state.diagnostic.poll_empty[consumer_index];
+          }
         }
-      }
 #endif
+      }
+    };
+    if constexpr (Fixed<C>) {
+      drain.template operator()<32, 64>();
+    } else {
+      salias::tools::dispatch_poll(options.poll_limit, options.poll_chunk, drain);
     }
-    // 以 release 语义发布本 consumer 的消费计数，供父进程 acquire 读取核验。
-    std::atomic_ref<std::uint64_t>(state.consumed[consumer_index])
-        .store(consumed, std::memory_order_release);
+    state.end_ns[consumer_index] = latency::monotonic_now_ns();
     state.latency_samples[consumer_index] = sample_count;
     state.latency_max_ns[consumer_index] = max_latency_ns;
     state.verified_messages[consumer_index] = verified;
+    // 以 release 语义发布本 consumer 的消费计数，供父进程 acquire 读取核验。
+    std::atomic_ref<std::uint64_t>(state.consumed[consumer_index])
+        .store(consumed, std::memory_order_release);
     _exit(0);
   } catch (...) {
     mark_failed(state);
@@ -891,64 +926,86 @@ template <salias::Mode M, bool Diagnostic = false>
   }
 }
 
-/**
- * @brief producer 子进程主逻辑：连接 channel、订阅、发令后发布全部消息。
- * @tparam M salias 模式枚举。
- * @param options 全局配置。
- * @param producer_index 本 producer 下标（worker 下标从 consumers 之后开始排）。
- * @param state 共享态。
- * @note [[noreturn]]：始终以 _exit 终止。batch_size==1 走逐条 claim 路径，
- *   否则走批量 offer_batch 路径。退出码区分错误来源。
- */
-template <salias::Mode M, bool Diagnostic = false, bool Timed = false>
-[[noreturn]] void run_producer_child(const Options& options, std::uint32_t producer_index,
-                                     SharedRunState& state) noexcept {
+// 使用 try_publish 填充预留区。固定通道从 schema 取得消息长度。
+template <class C, class Publisher>
+bool publish_callback(Publisher& publisher, const Options& options, SharedRunState& state,
+                      std::uint32_t producer, std::uint64_t sequence,
+                      std::uint64_t planned_ns) noexcept {
+  const bool sampled = should_sample(options, sequence);
+  const auto origin = !sampled || options.latency_origin == "claim" ? 0 :
+      options.latency_origin == "planned" ? planned_ns : latency::monotonic_now_ns();
+  auto write = [&](std::span<std::byte> out) noexcept {
+    const auto stamp = sampled ? (origin ? origin : latency::monotonic_now_ns()) : 0;
+    write_payload(out, producer, sequence, stamp, options.latency_sample_rate != 0,
+                  options.verify == "full");
+  };
+  while (!has_failed(state)) {
+    auto result = [&] {
+      if constexpr (Fixed<C>) return publisher.try_publish(write);
+      else return publisher.try_publish(options.payload, write);
+    }();
+    if (result) return true;
+    if (result.error() != salias::Error::BackPressured) {
+      mark_failed(state);
+      return false;
+    }
+    std::this_thread::yield();
+  }
+  return false;
+}
+
+template <class C, bool Diagnostic = false, bool Timed = false>
+[[noreturn]] void run_producer_child(const Options& options, std::uint32_t index,
+                                    SharedRunState& state) noexcept {
   try {
-    // producer 的 worker 下标排在所有 consumer 之后，保证 CPU 亲和性不冲突。
-    pin_worker_if_requested(options, options.consumers + producer_index);
-    auto connected = salias::Channel<M>::connect(options.name);
-    if (!connected) {
+    pin_worker_if_requested(options, options.consumers + index);
+    auto channel = C::connect(options.name);
+    if (!channel) {
       mark_failed(state);
       _exit(30);
     }
-    auto channel = std::move(connected).value();
-    auto publisher = channel.publisher();
+    auto publisher = [&] {
+      if constexpr (requires { channel->publisher(index); }) {
+        return channel->publisher(index).value();
+      } else {
+        return channel->publisher().value();
+      }
+    }();
+    std::vector<std::byte> storage;
+    if (options.publish_path == "send") storage.resize(options.payload);
     ready_and_wait_for_start(state);
-    if (has_failed(state)) {
-      _exit(31);
-    }
+    if (has_failed(state)) _exit(31);
 
-    if (options.batch_size == 1) {
-      std::vector<std::byte> storage;
+    auto stream = [&](auto publish) {
       for (std::uint64_t i = 0; i < options.messages; ++i) {
-        const auto planned_ns = options.rate == 0 ? 0 : latency::planned_arrival_ns(
-            state.start_ns, i, options.rate, producer_index, options.producers);
-        if (options.rate != 0) {
-          latency::wait_for_arrival(planned_ns);
-        }
-        const bool claim_path = options.publish_path == "claim";
-        if (claim_path) {
-          if (!claim_until_committed<M, Diagnostic, Timed>(
-                  publisher, options.payload, producer_index, i, options, state, planned_ns)) {
-            _exit(32);
-          }
-        } else {
-          const bool sampled = should_sample(options, i);
-          const std::uint64_t send_time_ns =
-              sampled ? (options.latency_origin == "planned" ? planned_ns
-                                                              : latency::monotonic_now_ns())
-                      : 0;
-          if (!offer_until_committed<M>(publisher, options.payload, producer_index, i,
-                                        send_time_ns,
-                                        options.latency_sample_rate != 0, state, storage)) {
-            _exit(32);
-          }
-        }
+        const auto plan = options.rate == 0 ? 0 : latency::planned_arrival_ns(
+            state.start_ns, i, options.rate, index, options.producers);
+        if (options.rate != 0) latency::wait_for_arrival(plan);
+        if (!publish(i, plan)) _exit(32);
       }
+    };
+    auto callback = [&](auto i, auto plan) {
+      return publish_callback<C>(publisher, options, state, index, i, plan);
+    };
+    if constexpr (Fixed<C>) {
+      stream(callback);
+    } else if (options.batch_size != 1) {
+      if (!send_batch_until_committed(publisher, options, index, state)) _exit(32);
+    } else if (options.publish_path == "claim") {
+      stream([&](auto i, auto plan) {
+        return claim_until_committed<Diagnostic, Timed>(
+            publisher, options.payload, index, i, options, state, plan);
+      });
+    } else if (options.publish_path == "callback") {
+      stream(callback);
     } else {
-      if (!offer_batch_until_committed<M>(publisher, options, producer_index, state)) {
-        _exit(32);
-      }
+      stream([&](auto i, auto plan) {
+        const auto stamp = !should_sample(options, i) ? 0 :
+            options.latency_origin == "planned" ? plan : latency::monotonic_now_ns();
+        return send_until_committed(publisher, options.payload, index, i, stamp,
+                                    options.latency_sample_rate != 0, options.verify == "full",
+                                    state, storage);
+      });
     }
     _exit(0);
   } catch (...) {
@@ -957,57 +1014,29 @@ template <salias::Mode M, bool Diagnostic = false, bool Timed = false>
   }
 }
 
-/**
- * @brief fork 出一个 consumer 子进程并运行其主逻辑。
- * @tparam M salias 模式枚举。
- * @param options 全局配置。
- * @param consumer_index consumer 下标。
- * @param state 共享态。
- * @return 子进程 PID（父进程视角）；子进程内不会返回。
- * @throw std::runtime_error fork 失败时抛出。
- */
-template <salias::Mode M>
-pid_t fork_consumer(const Options& options, std::uint32_t consumer_index, SharedRunState& state) {
+template <class C>
+pid_t fork_consumer(const Options& options, std::uint32_t index, SharedRunState& state) {
   const pid_t pid = ::fork();
-  if (pid < 0) {
-    throw std::runtime_error("fork consumer failed");
-  }
+  if (pid < 0) throw std::runtime_error("fork consumer failed");
   if (pid == 0) {
-    if constexpr (instrumentation::kEnabled) {
-      if (options.diagnostic != "off") {
-        run_consumer_child<M, true>(options, consumer_index, state);
-      }
+    if constexpr (instrumentation::kEnabled && !Fixed<C>) {
+      if (options.diagnostic != "off") run_consumer_child<C, true>(options, index, state);
     }
-    run_consumer_child<M>(options, consumer_index, state);
+    run_consumer_child<C>(options, index, state);
   }
   return pid;
 }
 
-/**
- * @brief fork 出一个 producer 子进程并运行其主逻辑。
- * @tparam M salias 模式枚举。
- * @param options 全局配置。
- * @param producer_index producer 下标。
- * @param state 共享态。
- * @return 子进程 PID（父进程视角）；子进程内不会返回。
- * @throw std::runtime_error fork 失败时抛出。
- */
-template <salias::Mode M>
-pid_t fork_producer(const Options& options, std::uint32_t producer_index, SharedRunState& state) {
+template <class C>
+pid_t fork_producer(const Options& options, std::uint32_t index, SharedRunState& state) {
   const pid_t pid = ::fork();
-  if (pid < 0) {
-    throw std::runtime_error("fork producer failed");
-  }
+  if (pid < 0) throw std::runtime_error("fork producer failed");
   if (pid == 0) {
-    if constexpr (instrumentation::kEnabled) {
-      if (options.diagnostic == "timed") {
-        run_producer_child<M, true, true>(options, producer_index, state);
-      }
-      if (options.diagnostic == "counters") {
-        run_producer_child<M, true>(options, producer_index, state);
-      }
+    if constexpr (instrumentation::kEnabled && !Fixed<C>) {
+      if (options.diagnostic == "timed") run_producer_child<C, true, true>(options, index, state);
+      if (options.diagnostic == "counters") run_producer_child<C, true>(options, index, state);
     }
-    run_producer_child<M>(options, producer_index, state);
+    run_producer_child<C>(options, index, state);
   }
   return pid;
 }
@@ -1018,16 +1047,7 @@ pid_t fork_producer(const Options& options, std::uint32_t producer_index, Shared
  *   以指定名称设计（designated initializers）构造，字段顺序无关。
  */
 struct Result {
-  /**
-   * @brief 延迟统计摘要：分位数与最大值（纳秒）。
-   */
-  struct LatencySummary {
-    std::uint64_t samples = 0;  ///< 采样样本数
-    std::uint64_t p50_ns = 0;   ///< 中位数延迟（纳秒）
-    std::uint64_t p99_ns = 0;   ///< P99 延迟（纳秒）
-    std::uint64_t p999_ns = 0;  ///< P99.9 延迟（纳秒）
-    std::uint64_t max_ns = 0;   ///< 观测到的最大延迟（纳秒）
-  };
+  using LatencySummary = latency::Summary;
 
   std::uint32_t producers = 0;                  ///< 本次运行的 producer 数
   std::uint32_t consumers = 0;                  ///< 本次运行的 consumer 数
@@ -1035,6 +1055,7 @@ struct Result {
   std::uint64_t delivered = 0;                  ///< 实际投递消息总数
   std::uint64_t verified = 0;                   ///< 全文校验通过的消息总数
   std::size_t payload = 0;                      ///< 单条 payload 字节数
+  std::size_t window = 0;
   std::size_t capacity = 0;                     ///< ring 容量
   std::uint32_t poll_limit = 0;                 ///< consumer 单次 poll 上限
   double seconds = 0.0;                         ///< 基准运行耗时（秒）
@@ -1043,43 +1064,20 @@ struct Result {
   DiagnosticCounters diagnostic{};
 };
 
-/**
- * @brief 由直方图桶与样本数计算延迟分位数摘要。
- * @param buckets 直方图桶数组首地址。
- * @param samples 总样本数。
- * @param max_ns 观测到的最大延迟（纳秒）。
- * @return 包含 p50/p99/p999/max 的 LatencySummary。
- */
-Result::LatencySummary summarize_latency(const std::uint64_t* buckets, std::uint64_t samples,
-                                         std::uint64_t max_ns) noexcept {
-  return Result::LatencySummary{
-      .samples = samples,
-      .p50_ns = latency::percentile(buckets, samples, 50, 100),
-      .p99_ns = latency::percentile(buckets, samples, 99, 100),
-      .p999_ns = latency::percentile(buckets, samples, 999, 1000),
-      .max_ns = max_ns,
-  };
-}
-
-/**
- * @brief 类型化基准运行主体：创建 channel、fork 子进程、发令、回收结果。
- * @tparam M salias 模式枚举，决定 channel 与 publisher/subscriber 的具体实现。
- * @param options 全局配置。
- * @return 本次运行的 Result（吞吐与延迟统计）。
- * @throw std::runtime_error 创建失败、子进程失败、投递量不匹配等异常。
- * @details 流程：父进程作为 channel owner 创建具名 IPC，再 fork 出全部
- *   consumer 与 producer 子进程。所有子进程就绪后，父进程记录起始时间并以
- *   release 语义写入 start=1 发令。waitpid 等待全部子进程退出后记录结束
- *   时间，回收各 consumer 的消费计数与延迟直方图。异常路径向存活子进程
- *   发 SIGTERM 并回收僵尸，最后重新抛出异常。
- */
-template <salias::Mode M>
+// 所有参与者就绪后统一发令，以最晚一名订阅者完成接收为终点。
+template <class C>
 Result run_case_typed(const Options& options) {
-  auto owner_result = salias::Channel<M>::create(make_named_config(options));
+  auto owner_result = [&] {
+    if constexpr (Fixed<C>) return C::create(options.name, huge_page_for(options.page));
+    else return C::create(make_named_config(options));
+  }();
   if (!owner_result) {
     throw std::runtime_error("failed to create named salias IPC channel");
   }
-  auto owner = std::move(owner_result).value();
+  const auto window = [&]() -> std::size_t {
+    if constexpr (Fixed<C>) return C::payload_size() * C::capacity_slots();
+    else return owner_result->publication_window();
+  }();
   SharedRunState& state = create_shared_state();
 
   std::vector<pid_t> children;
@@ -1087,40 +1085,43 @@ Result run_case_typed(const Options& options) {
   try {
     // 先 fork 全部 consumer 再 fork producer，consumer 先就绪避免发布丢失。
     for (std::uint32_t consumer = 0; consumer < options.consumers; ++consumer) {
-      children.push_back(fork_consumer<M>(options, consumer, state));
+      children.push_back(fork_consumer<C>(options, consumer, state));
     }
     for (std::uint32_t producer = 0; producer < options.producers; ++producer) {
-      children.push_back(fork_producer<M>(options, producer, state));
+      children.push_back(fork_producer<C>(options, producer, state));
     }
 
     // 等待全部子进程就绪（ready == producer+consumer 总数），再统一发令。
+    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const std::uint32_t expected_ready = options.producers + options.consumers;
     while (std::atomic_ref<std::uint32_t>(state.ready).load(std::memory_order_acquire) !=
            expected_ready) {
-      if (has_failed(state)) {
+      if (has_failed(state) || std::chrono::steady_clock::now() >= ready_deadline) {
         throw std::runtime_error("child failed before benchmark start");
       }
       std::this_thread::yield();
     }
 
     // 所有子进程就绪，记录起始时刻后发令。
-    const auto begin = std::chrono::steady_clock::now();
-    state.start_ns = latency::monotonic_now_ns() + (options.rate == 0 ? 0 : 10'000'000);
+    const auto begin = latency::monotonic_now_ns();
+    if (!begin) throw std::runtime_error("cannot read start time");
+    state.start_ns = begin + (options.rate == 0 ? 0 : 10'000'000);
     // release：发布 start=1，子进程 acquire 看到后立即开始压测。
     std::atomic_ref<std::uint32_t>(state.start).store(1, std::memory_order_release);
 
     // 阻塞等待全部子进程退出，任一非正常退出则标记全局失败。
-    for (const pid_t child : children) {
+    for (auto& child : children) {
       int status = 0;
       if (::waitpid(child, &status, 0) != child) {
         mark_failed(state);
         throw std::runtime_error("waitpid failed");
       }
+      child = -1;
       if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         mark_failed(state);
       }
     }
-    const auto end = std::chrono::steady_clock::now();
+    std::uint64_t end = 0;
 
     if (has_failed(state)) {
       throw std::runtime_error("salias IPC child failed");
@@ -1144,6 +1145,8 @@ Result run_case_typed(const Options& options) {
       if (value != expected_per_consumer) {
         throw std::runtime_error("salias IPC delivery mismatch");
       }
+      if (state.end_ns[consumer] <= begin) throw std::runtime_error("invalid delivery time");
+      end = std::max(end, state.end_ns[consumer]);
       delivered += value;
       const std::uint64_t verified_value = state.verified_messages[consumer];
       if (options.verify == "full" && verified_value != expected_per_consumer) {
@@ -1151,9 +1154,12 @@ Result run_case_typed(const Options& options) {
       }
       verified += verified_value;
       const std::uint64_t samples = state.latency_samples[consumer];
+      const auto stride = options.latency_sample_rate;
+      const auto target = stride ? (1 + (options.messages - 1) / stride) * options.producers : 0;
+      if (samples != target) throw std::runtime_error("latency sample count mismatch");
       const std::uint64_t max_ns = state.latency_max_ns[consumer];
       consumer_latency.push_back(
-          summarize_latency(state.latency_buckets[consumer].data(), samples, max_ns));
+          latency::summarize(state.latency_buckets[consumer].data(), samples, max_ns));
       // 将各 consumer 的直方图合并到聚合桶，用于计算整体延迟分位。
       latency::merge(aggregate_buckets.data(), state.latency_buckets[consumer].data());
       aggregate_samples += samples;
@@ -1161,7 +1167,7 @@ Result run_case_typed(const Options& options) {
     }
 
     const Result::LatencySummary aggregate_latency =
-        summarize_latency(aggregate_buckets.data(), aggregate_samples, aggregate_max_ns);
+        latency::summarize(aggregate_buckets.data(), aggregate_samples, aggregate_max_ns);
 
     const DiagnosticCounters diagnostic = state.diagnostic;
     destroy_shared_state(state);
@@ -1171,9 +1177,10 @@ Result run_case_typed(const Options& options) {
                   .delivered = delivered,
                   .verified = verified,
                   .payload = options.payload,
+                  .window = window,
                   .capacity = options.capacity,
                   .poll_limit = options.poll_limit,
-                  .seconds = std::chrono::duration<double>(end - begin).count(),
+                  .seconds = static_cast<double>(end - begin) / 1'000'000'000.0,
                   .consumer_latency = std::move(consumer_latency),
                   .aggregate_latency = aggregate_latency,
                   .diagnostic = diagnostic};
@@ -1181,6 +1188,7 @@ Result run_case_typed(const Options& options) {
     // 异常路径：标记失败，向存活子进程发 SIGTERM 并回收，避免僵尸进程。
     mark_failed(state);
     for (const pid_t child : children) {
+      if (child <= 0) continue;
       static_cast<void>(::kill(child, SIGTERM));
       int status = 0;
       static_cast<void>(::waitpid(child, &status, 0));
@@ -1190,20 +1198,35 @@ Result run_case_typed(const Options& options) {
   }
 }
 
-/**
- * @brief 根据场景与消费者数选择对应的模板实例运行基准。
- * @param options 全局配置。
- * @return 对应模式的基准 Result。
- * @details 映射规则：fifo 场景下单 consumer 用 FifoMpsc，多 consumer 用 FifoMpmc；
- *   ordered 场景同理对应 OrderedMpsc / OrderedMpmc。
- */
-Result run_case(const Options& options) {
-  if (options.scenario == "fifo") {
-    return options.consumers == 1 ? run_case_typed<salias::Mode::FifoMpsc>(options)
-                                  : run_case_typed<salias::Mode::FifoMpmc>(options);
+// 与 Fast Ring 独立测试使用相同的有效负载预算和拓扑。
+template <std::size_t Bytes>
+Result fixed_case(const Options& options) {
+  using Body = std::array<std::uint64_t, Bytes / sizeof(std::uint64_t)>;
+  using Schema = salias::Schema<Body, 0x53414C4941530000ull + Bytes, 1>;
+  using T = salias::FixedTopology;
+  constexpr auto one = (1u << 20) / Bytes;
+  constexpr auto two = (1u << 18) / Bytes;
+  if (options.producers == 1) {
+    return options.consumers == 1
+               ? run_case_typed<salias::FixedChannel<T::Spsc, Schema, one>>(options)
+               : run_case_typed<salias::FixedChannel<T::Spmc, Schema, one>>(options);
   }
-  return options.consumers == 1 ? run_case_typed<salias::Mode::OrderedMpsc>(options)
-                                : run_case_typed<salias::Mode::OrderedMpmc>(options);
+  return options.consumers == 1
+             ? run_case_typed<salias::FixedChannel<T::Mpsc, Schema, two>>(options)
+             : run_case_typed<salias::FixedChannel<T::Mpmc, Schema, two>>(options);
+}
+
+Result run_case(const Options& options) {
+  using enum salias::Mode;
+  if (options.scenario == "fixed") {
+    return options.payload == 64 ? fixed_case<64>(options) : fixed_case<256>(options);
+  }
+  if (options.scenario == "fifo") {
+    return options.consumers == 1 ? run_case_typed<salias::Channel<FifoMpsc>>(options)
+                                  : run_case_typed<salias::Channel<FifoMpmc>>(options);
+  }
+  return options.consumers == 1 ? run_case_typed<salias::Channel<OrderedMpsc>>(options)
+                                : run_case_typed<salias::Channel<OrderedMpmc>>(options);
 }
 
 /**
@@ -1234,7 +1257,9 @@ void print_result(const Options& options, const Result& result) {
             << " payload=" << result.payload << " capacity=" << result.capacity
             << " batch_size=" << options.batch_size
             << " publish_path=" << options.publish_path
-            << " publication_window=" << options.publication_window
+            << " profile=" << (options.scenario == "fixed" ? "fixed" : options.profile) << " poll_chunk=" << options.poll_chunk
+            << " requested_window=" << options.publication_window
+            << " publication_window=" << result.window
             << " poll_limit=" << result.poll_limit
             << " published=" << result.published << " delivered=" << result.delivered
             << " verification=" << options.verify << " verified=" << result.verified
@@ -1314,12 +1339,15 @@ void print_result(const Options& options, const Result& result) {
  * @brief 程序入口：解析参数、运行基准、输出结果。
  * @param argc 参数个数。
  * @param argv 参数数组。
- * @return 0 成功，1 出错（异常信息输出到 stderr）。
+ * @return 0 成功，1 运行出错，2 参数非法。
  */
 int main(int argc, char** argv) {
   try {
     const Options options = parse_options(argc, argv);
     print_result(options, run_case(options));
+  } catch (const std::invalid_argument& error) {
+    std::cerr << "ERROR " << error.what() << '\n';
+    return 2;
   } catch (const std::exception& error) {
     std::cerr << "ERROR " << error.what() << '\n';
     return 1;

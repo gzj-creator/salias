@@ -1,0 +1,11 @@
+[package]
+name = "salias-consumer"
+version = "0.1.0"
+standard = "c++23"
+
+[dependencies]
+salias = { path = "../.." }
+
+[targets.salias_consumer]
+kind = "bin"
+main = "main.cpp"

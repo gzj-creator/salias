@@ -23,6 +23,7 @@
 #include <linux/memfd.h>
 #endif
 #include <sys/mman.h>
+#include <sys/stat.h>
 #if defined(__linux__)
 #include <sys/syscall.h>
 #endif
@@ -111,7 +112,7 @@ int huge_memfd_flag(HugePage huge) noexcept {
 // 显式大页请求要求 ring 容量按所选大页大小对齐。
 bool is_valid_huge_size(std::size_t size, HugePage huge) noexcept {
   const std::size_t page_size = huge_page_size(huge);
-  return page_size == 0 || size % page_size == 0;
+  return huge == HugePage::None || (page_size != 0 && size % page_size == 0);
 }
 
 // 向上对齐虚拟地址；alignment 必须是 2 的幂。
@@ -261,13 +262,13 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
   }
 
   if (self_check) {
-    // 安全性：两个别名都已映射为可写，并指向 fd offset 0。
-    // 分别触碰 byte 0 是就地运行时检查，用于确认两段虚拟地址共享同一后端页。
-    const std::byte original = base[0];
-    // 写入魔数 0x5A 到第一段，随后读取第二段对应位置，若一致则证明共享物理页。
-    base[0] = std::byte{0x5A};
-    const bool aliases_same_physical_page = base[size] == std::byte{0x5A};
-    base[0] = original;
+    // 两个不同的虚拟地址指向同一物理字节。强制执行这几次访问，否则 LTO
+    // 可能把恢复原值之前的测试写入当作无效存储删除。此时尚未向其他线程开放。
+    volatile auto* probe = base;
+    const auto original = probe[0];
+    probe[0] = std::byte{0x5A};
+    const bool aliases_same_physical_page = probe[size] == std::byte{0x5A};
+    probe[0] = original;
     if (!aliases_same_physical_page) {
       static_cast<void>(::munmap(base, mapped_len));
       close_if_open(fd);
@@ -319,6 +320,12 @@ Mapping::CreateResult Mapping::map_shared_fd(int fd, const MapOptions& options) 
   }
   if (options.numa_node >= 0) {
     return std::unexpected(PlatformError::NumaUnavailable);
+  }
+
+  // mmap 允许映射超过文件末尾的区域。访问整页缺口会导致 SIGBUS。
+  struct stat info{};
+  if (::fstat(fd, &info) != 0 || info.st_size < static_cast<off_t>(options.size)) {
+    return std::unexpected(PlatformError::InvalidSize);
   }
 
   // dup 复制 fd，使 Mapping 持有独立描述符，原始 fd 不受影响。

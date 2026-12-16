@@ -1,15 +1,14 @@
 /**
  * @file src/core/channel/hybrid_detail.hpp
  * @brief hybrid MPSC 共享引擎使用的消息序枚举 Order 与无状态工具函数集 hybrid_detail。
- * @details 由已删除的进程内引擎（hybrid_mpsc.hpp、hybrid_control.hpp）逐字迁出，
- *          函数体与枚举体未作修改。SharedHybridMpscChannel 经本头文件获得 Order 与 hybrid_detail。
  */
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
+#include <memory>
 
 #include "core/frame/codec.hpp"
 #include "core/frame/header.hpp"
@@ -174,56 +173,40 @@ inline std::uint64_t load_expiry_plain(const ring::MagicRing& ring,
   return expiry;
 }
 
-/// @brief 一段已提交但尚未并入连续水位的字节区间 [start, end)。
-struct CommitSpan {
-  std::uint64_t start = 0;
-  std::uint64_t end = 0;
-};
+// 帧头总是 8 B 对齐，原子访问只使用双映射的第一段。创建者先构造初始
+// 停止标记，此后发布者在尚未开放的空间构造下一标记，再 release 提交首帧。
+using AtomicHeader = std::atomic_ref<std::uint64_t>;
+static_assert(AtomicHeader::is_always_lock_free);
+static_assert(frame::kFrameAlign % AtomicHeader::required_alignment == 0);
 
-/**
- * @brief 记录一个乱序提交区间，保持按 start 升序且相邻区间合并。
- * @note 热路径(按 claim 顺序 commit)不会调用。容量不足时扩容；分配失败会
- *       因为调用方是 noexcept 而终止，与建表路径的分配失败策略一致。
- */
-inline void note_pending_commit(std::vector<CommitSpan>& pending, std::uint64_t start,
-                                std::uint64_t end) noexcept {
-  if (end <= start) {
-    return;
-  }
-  std::size_t index = 0;
-  while (index < pending.size() && pending[index].start < start) {
-    ++index;
-  }
-  if (index < pending.size() && pending[index].start == start) {
-    if (end > pending[index].end) {
-      pending[index].end = end;
-    }
-    return;
-  }
-  if (index > 0 && pending[index - 1].end == start) {
-    pending[index - 1].end = end;
-    if (index < pending.size() && pending[index].start == pending[index - 1].end) {
-      pending[index - 1].end = pending[index].end;
-      pending.erase(pending.begin() + static_cast<std::ptrdiff_t>(index));
-    }
-    return;
-  }
-  if (index < pending.size() && pending[index].start == end) {
-    pending[index].start = start;
-    return;
-  }
-  if (pending.size() == pending.capacity()) {
-    pending.reserve(pending.capacity() == 0 ? 8 : pending.capacity() * 2);
-  }
-  pending.insert(pending.begin() + static_cast<std::ptrdiff_t>(index), CommitSpan{start, end});
+inline std::uint64_t* header_at(ring::MagicRing& ring, std::uint64_t position) noexcept {
+  return reinterpret_cast<std::uint64_t*>(ring.slice_mut(position, frame::kHeaderSize).data());
 }
 
-/// @brief 把水位吞掉所有紧挨着 end 的已提交区间，返回新的连续末端。
-inline std::uint64_t consume_pending_contiguous(std::vector<CommitSpan>& pending,
-                                                std::uint64_t end) noexcept {
-  while (!pending.empty() && pending.front().start == end) {
-    end = pending.front().end;
-    pending.erase(pending.begin());
+inline void initialize_stop(ring::MagicRing& ring, std::uint64_t position) noexcept {
+  std::construct_at(header_at(ring, position), std::uint64_t{0});
+}
+
+// 只清除缺口后的预留。最早缺口处可能已有订阅者正在原子轮询。
+inline void prepare_reservation(ring::MagicRing& ring, std::uint64_t start,
+                                std::uint64_t published) noexcept {
+  if (start != published) [[unlikely]] {
+    initialize_stop(ring, start);
+  }
+}
+
+// 同一环只有一个写者。乱序提交直接记在环内，补齐缺口时每个隐藏帧至多扫描
+// 一次。TTL 的附加 8 字节也属于该帧，不能把截止时间误读为下一帧头。
+inline std::uint64_t committed_prefix_end(const ring::MagicRing& ring, std::uint64_t end,
+                                          std::uint64_t reserved) noexcept {
+  while (end < reserved) [[unlikely]] {
+    const auto word = load_header_plain(ring, end);
+    const auto meta = static_cast<std::uint32_t>(word >> 32u);
+    if (!(meta & frame::FLAG_COMMITTED)) break;
+    const auto size = frame::frame_len(static_cast<std::uint32_t>(word),
+                                       (meta & frame::FLAG_HAS_EXPIRY) != 0);
+    if (size > reserved - end) break;
+    end += size;
   }
   return end;
 }

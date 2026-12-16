@@ -3,7 +3,7 @@
 > 上层文档：`3-layered-architecture-overview.md`
 > 一句话职责：把 Linux 双映射共享内存与大页映射封装成 C++23 RAII 抽象。
 
-**技术栈**：C++23 / CMake / Linux。namespace `salias::platform`，目录 `core/platform/`。
+**技术栈**：C++23 / mcpp。命名空间 `salias::platform`，目录 `src/core/platform/`。本文主要介绍 Linux 路径。
 
 ---
 

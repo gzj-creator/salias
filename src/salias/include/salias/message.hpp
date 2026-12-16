@@ -1,7 +1,7 @@
 /**
  * @file src/salias/include/salias/message.hpp
- * @brief salias 公共 API 中的消息类型别名。
- * @details 位于 L7 公共外观层，salias::Message 的定义位于 core/channel/message.hpp。
+ * @brief 消息借用视图与类型化通道的 Schema。
+ * @details 位于 L7 公共外观层，salias::Message 的定义位于 salias/detail/channel/message.hpp。
  *          Message 是已接收消息的零拷贝借用视图，其 payload 指针指向所属 Channel
  *          的 ring 内存；该内存在消费者 release 或被覆盖前保持有效。进程间共享，
  *          线程安全语义由上层协议（MPSC/MPMC）保证。
@@ -22,12 +22,12 @@
 #include <type_traits>
 #include <utility>
 
-#include "core/channel/message.hpp"
+#include "salias/detail/channel/message.hpp"
 
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
 
-/// @brief Marker schema used by the legacy variable-length byte channel API.
+/// 变长字节通道的默认类型标记。
 struct RawPayloadSchema final {};
 
 namespace detail {

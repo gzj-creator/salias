@@ -148,19 +148,8 @@ Aeron 是一套高性能消息传输系统，支持三种介质（media）：
 
 ---
 
-## 六、技术栈决策（已定）
+## 当前实现
 
-| 项 | 选择 | 理由 |
-|----|------|------|
-| 语言 | **C++23** | 低延迟中间件/HFT/交易所领域主流；Aeron 有 C++ 客户端可对标复用；招聘与团队现成。关键武器：`std::atomic_ref`（直接对共享内存原子操作，无需手写裸原子）、`alignas` + `std::hardware_destructive_interference_size`（精确缓存行布局）、`std::span`（连续视图）、concepts（模板约束）、`std::expected`（显式错误返回）。 |
-| 构建/依赖 | **CMake + vcpkg** | CMake 跨平台主力，vcpkg 管第三方依赖，IDE 友好，CI 成熟。 |
-| 平台 | **只做 Linux** | 砍掉跨平台，L0 大幅瘦身：`memfd_create` + `ftruncate` + 双 `mmap`（`MAP_FIXED`）实现 magic ring、`MAP_HUGETLB` 大页、`mbind`/libnuma NUMA 绑定、`FUTEX_WAIT/WAKE` 跨进程等待。不做 macOS/Windows。 |
-| 并发模型 | **核心不用协程** | 低延迟目标与协程让出相悖。等待走可插拔 wait strategy（spin/pause/yield/backoff/futex）。仅 L7 提供可选 async 适配层（默认关）。 |
-| 正确性验证 | TSan/ASan/UBSan + 自建并发交错测试 | C++ 无 loom/miri 这类 Rust 专属工具；用 sanitizer + 压力测试 + 形式化推理补位。 |
-
-> 性能上 C++ 与 Rust 峰值打平（同为 AOT、无 GC、同 LLVM 量级），选 C++ 的决定因素是生态同源与团队，不是性能。
-
----
-
-> 本文记录项目初期的 Aeron 分析与优化方向。已落地的架构、热路径、帧头、批量和流控窗口优化，以及
-> 最终实测效果，见 `13-optimization-retrospective.md`。
+以上为项目初期的分析。v7 使用 C++23 和 mcpp，库支持 Linux 与 macOS，Aeron 对照在 Linux 上运行。
+已实现的通道和同步机制见[架构总览](3-layered-architecture-overview.md)，
+实测结果和限制见[性能对照](v7-integration.md)。

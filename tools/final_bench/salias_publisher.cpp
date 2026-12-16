@@ -7,18 +7,25 @@
 #include <string>
 #include <vector>
 
+#include "core/frame/codec.hpp"
 #include "salias/salias.hpp"
 #include "tools/final_bench/worker_common.hpp"
+#include "tools/profile_options.hpp"
 
 namespace {
 
-template <salias::Mode M>
+template <class Channel>
 int run(const salias::final_bench::Options& options) {
   using namespace salias::final_bench;
-  auto connected = salias::Channel<M>::connect(options.name);
+  auto connected = Channel::connect(options.name);
   if (!connected) return 10;
   auto channel = std::move(connected).value();
+  if (options.index >= options.producers ||
+      channel.publication_window() < salias::frame::frame_len(kPayloadSize)) {
+    return 10;
+  }
   auto publisher = channel.publisher();
+  if (!publisher) return 10;
   touch_file(options.coordination_dir / ("publisher-" + std::to_string(options.index) + ".ready"));
   wait_for_file(options.coordination_dir / "start");
 
@@ -32,10 +39,10 @@ int run(const salias::final_bench::Options& options) {
   if (options.aligned && options.batch_size == 1) {
     while (published < options.messages) {
       ++attempts;
-      auto claimed = publisher.try_claim(kPayloadSize);
+      auto claimed = publisher->try_claim(kPayloadSize);
       if (claimed) {
         write_payload(claimed->payload(), options.index, published);
-        publisher.commit(std::move(*claimed));
+        if (!publisher->commit(std::move(*claimed))) return 13;
         ++published;
         consecutive_retries = 0;
       } else if (claimed.error() == salias::Error::BackPressured) {
@@ -52,8 +59,8 @@ int run(const salias::final_bench::Options& options) {
     while (published < options.messages) {
       write_payload(payload, options.index, published);
       ++attempts;
-      auto offered = publisher.offer(payload);
-      if (offered && offered.value()) {
+      auto offered = publisher->send(payload);
+      if (offered) {
         ++published;
         consecutive_retries = 0;
       } else if (!offered && offered.error() == salias::Error::BackPressured) {
@@ -76,7 +83,7 @@ int run(const salias::final_bench::Options& options) {
         payloads[i] = storage[i];
       }
       ++attempts;
-      auto offered = publisher.offer_batch(std::span(payloads.data(), count));
+      auto offered = publisher->send_batch(std::span(payloads.data(), count));
       if (offered && offered.value() > 0) {
         published += offered.value();
         consecutive_retries = 0;
@@ -92,24 +99,13 @@ int run(const salias::final_bench::Options& options) {
   }
 
   const std::uint64_t end_ns = monotonic_now_ns();
-  write_result(options.coordination_dir / ("publisher-" + std::to_string(options.index) + ".result"),
-               "role=publisher index=", options.index, " start_ns=", start_ns,
-               " end_ns=", end_ns, " published=", published, " attempts=", attempts,
-               " backpressured=", backpressured,
-               " max_consecutive_retries=", max_consecutive_retries);
+  write_result(
+      options.coordination_dir / ("publisher-" + std::to_string(options.index) + ".result"),
+      "role=publisher index=", options.index, " start_ns=", start_ns, " end_ns=", end_ns,
+      " profile=", options.profile, " window=", channel.publication_window(),
+      " published=", published, " attempts=", attempts, " backpressured=", backpressured,
+      " max_consecutive_retries=", max_consecutive_retries);
   return 0;
-}
-
-int dispatch(const salias::final_bench::Options& options) {
-  const bool fanout = options.consumers > 1;
-  if (options.mode == "fifo") {
-    return fanout ? run<salias::Mode::FifoMpmc>(options) : run<salias::Mode::FifoMpsc>(options);
-  }
-  if (options.mode == "ordered") {
-    return fanout ? run<salias::Mode::OrderedMpmc>(options)
-                  : run<salias::Mode::OrderedMpsc>(options);
-  }
-  return 2;
 }
 
 }  // namespace
@@ -118,7 +114,8 @@ int main(int argc, char** argv) {
   try {
     auto options = salias::final_bench::parse_options(argc, argv);
     salias::final_bench::pin_cpu(options.cpu);
-    return dispatch(options);
+    return salias::tools::dispatch_channel(options.mode, options.consumers,
+                                           [&]<class Channel>() { return run<Channel>(options); });
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

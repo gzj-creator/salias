@@ -242,3 +242,21 @@ salias 首个发版版本。它是一个 Linux-only 的 C++23 低延迟具名 IP
 - 使用公开 API 的下游可用新版头文件重新编译原有调用。直接引用已移除内部头文件的代码需要调整 include。共享内存协议为 v15。[API 冻结记录](api/channel-api-freeze.md)。
 - Linux 的 Release CTest 30/30 和 ASan/UBSan CTest 29/29 通过，覆盖新增的共享内存和控制段测试。mcpp 离线 Release 构建及两项导入测试通过。发布提交复核了版本一致性和 42 个冻结文件。[验收摘要](benchmarks/2026-11-28-v6.2.1-simplification/README.md)。
 - 发布范围截至 W7 的布局断言和控制段默认值测试。两处泄漏修复、跨版本互连复核与正式 ABBA 性能验收待完成。
+
+## v7.0.0 - 2026-12-16
+
+- 版本级别为主版本（major），基线为 `v6.2.1`。
+- Git 提交消息为 `feat: 发布 v7.0.0，统一收发接口并升级共享内存协议至 v16`。
+- 对应的 git tag 为 `v7.0.0`。
+
+### 接口和部署变化
+
+- 通用 Channel 和 LatestMpmcChannel 的控制段从 v15 升到 v16，记录发布协议和发布槽占用位图。新旧进程混连返回 `VersionMismatch`。先停止写入并排空消息，统一重编参与进程、停止旧通道并重建。FixedChannel 控制段保持 v1，应用仍需按新签名重编。
+- 统一使用 `publisher()`、`subscriber()` 和 `send` 系列。取得端点时检查 `Result`，单条发送和提交返回 `Result<void>`。使用 `poll(handler)` 或 `poll<Chunk, MaxMessages>(handler)`。移除原有运行时轮询签名、`offer` 系列、`try_subscriber`、重复配置和端点别名。固定槽仅在有多个参与者的一侧传索引。
+- 库、测试、示例、打包和 Aeron 对照只使用 mcpp。头文件和模块提供同一组 20 个核心名称。详见[迁移表](migration/channel-api-convergence.md)。
+
+### 性能与可靠性
+
+- 通用可靠通道默认按提交尾位置批读，`Profile::LowLatency` 可改为直接检查原子帧头，默认在途窗口最多 8 KiB。新增同步填写并提交的 `try_publish`，保留手动预留、全序、TTL、动态订阅、Latest 和固定槽四拓扑。
+- 优化批量读取与背压复查。乱序提交使用环内完成标记。修复发布槽交接、固定槽回调期间嵌套读取、映射长度及跨进程清理问题。
+- Linux 下开发、Release、ASan/UBSan、TSan 各通过 29 个测试程序。已验证 v6.2.1 和 v7 双向连接行为、独立下游、打包、示例及 IPC 对照。公开 FixedChannel 在本机 8 组吞吐对照中有 7 组中位数高于 Aeron，通用 FIFO 为 2 组。虚拟机读钟开销过大，本版未给出单条延迟 P99。见[实测报告](v7-integration.md)。

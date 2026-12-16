@@ -48,7 +48,9 @@ def main():
         args.output.write_text(json.dumps(report, indent=2) + chr(10))
         print(version, result.stdout, flush=True)
     def key(row):
-        return tuple((name, row[name]) for name in ["case", "mode", "producers",
+        if args.kind == "receiver":
+            row.setdefault("profile", "throughput")
+        return tuple((name, row[name]) for name in ["case", "mode", "profile", "producers",
                                                   "sparse", "batch"] if name in row)
     keys = [key(row) for row in report["runs"][0]["rows"]]
     if any([key(row) for row in run["rows"]] != keys for run in report["runs"]):

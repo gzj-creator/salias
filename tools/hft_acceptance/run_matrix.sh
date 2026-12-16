@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 set -uo pipefail
 cd "$(dirname "$0")/../.."
-out=${1:-build/benchmarks/hft-acceptance/$(date +%Y%m%d-%H%M%S)}
+out=${1:-target/benchmarks/hft-acceptance/$(date +%Y%m%d-%H%M%S)}
 seconds=${2:-225}
 mkdir -p "$out"
-bin=${3:-build/release/tools/hft_acceptance/acceptance}
+bin=${3:-}
+if [[ -z "$bin" ]]; then
+  dir=$(python3 tools/mcpp/bin_dir.py . --strict --features ipc) || exit 1
+  bin="$dir/salias_hft_acceptance"
+fi
 [[ -x "$bin" && "$seconds" =~ ^[1-9][0-9]*$ && ! -e "$out/run-state.txt" ]] || exit 2
 sha256sum "$bin" tools/hft_acceptance/acceptance.cpp > "$out/input-sha256.txt"
 status=0

@@ -1,37 +1,168 @@
 [package]
 name = "salias"
 namespace = "gzj-creator"
-version = "6.2.1"
-description = "Shared-memory IPC channels"
+version = "7.0.0"
+description = "C++23 shared-memory IPC with reliable, fixed-slot and latest channels"
 standard = "c++23"
 platforms = ["linux", "macos"]
-
-[toolchain]
-default = "llvm@22.1.8"
 
 [lib]
 path = "src/salias.cppm"
 
 [build]
-sources = ["src/salias.cppm", "src/salias/src/channel.cpp",
-           "src/core/platform/mapping.cpp",
-           "src/core/ring/magic_ring.cpp"]
-include_dirs = ["src", "src/salias/include"]
-cxxflags = ["-Wall", "-Wextra", "-Wpedantic"]
+# 与检查器共用同一份 C++ 运行库，避免静态与动态运行库同时进入测试进程。
+static_stdlib = false
+sources = ["src/salias.cppm", "src/**/*.cpp"]
+include_dirs = ["src/salias/include", "src"]
+cxxflags = ["-Wall", "-Wextra", "-Wpedantic", "-Werror"]
 ldflags = ["-pthread"]
 
 [targets.salias]
 kind = "lib"
 
+[features]
+examples = []
+benchmarks = []
+ipc = []
+
 [features.mcpp-tests]
-sources = ["test/mcpp/header_probe.cpp"]
+sources = ["checks/modules/header_probe.cpp"]
 
 [targets.test_mcpp_import]
 kind = "bin"
-main = "test/mcpp/import.cpp"
+main = "checks/modules/import.cpp"
 required_features = ["mcpp-tests"]
 
 [targets.test_mcpp_core_import]
 kind = "bin"
-main = "test/mcpp/core_import.cpp"
+main = "checks/modules/core_import.cpp"
 required_features = ["mcpp-tests"]
+
+[targets.salias_example_concurrency_mpmc]
+kind = "bin"
+main = "example/concurrency/mpmc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_concurrency_mpsc]
+kind = "bin"
+main = "example/concurrency/mpsc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_concurrency_spmc]
+kind = "bin"
+main = "example/concurrency/spmc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_concurrency_spsc]
+kind = "bin"
+main = "example/concurrency/spsc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_fifo_mpmc]
+kind = "bin"
+main = "example/simple/fifo_mpmc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_fifo_mpsc]
+kind = "bin"
+main = "example/simple/fifo_mpsc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_fifo_mpsc_publisher]
+kind = "bin"
+main = "example/simple/fifo_mpsc_publisher.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_fifo_mpsc_subscriber]
+kind = "bin"
+main = "example/simple/fifo_mpsc_subscriber.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_latest_mpmc]
+kind = "bin"
+main = "example/simple/latest_mpmc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_ordered_mpmc]
+kind = "bin"
+main = "example/simple/ordered_mpmc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_simple_ordered_mpsc]
+kind = "bin"
+main = "example/simple/ordered_mpsc.cpp"
+required_features = ["examples"]
+
+[targets.salias_bench_channel_stress]
+kind = "bin"
+main = "bench/channel_stress.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_hotpath_ab]
+kind = "bin"
+main = "bench/hotpath_ab.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_receiver_scan]
+kind = "bin"
+main = "bench/receiver_scan.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_final_publisher]
+kind = "bin"
+main = "tools/final_bench/salias_publisher.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_final_subscriber]
+kind = "bin"
+main = "tools/final_bench/salias_subscriber.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_ipc_compare]
+kind = "bin"
+main = "tools/aeron_compare/salias_ipc_compare.cpp"
+required_features = ["ipc"]
+
+[targets.salias_fast_ring_compare]
+kind = "bin"
+main = "bench/fast_ring_compare.cpp"
+required_features = ["ipc"]
+
+[targets.salias_fast_ring_latency]
+kind = "bin"
+main = "bench/fast_ring_latency.cpp"
+required_features = ["ipc"]
+
+[targets.salias_fixed_channel_poll_compare]
+kind = "bin"
+main = "bench/fixed_channel_poll_compare.cpp"
+required_features = ["ipc"]
+
+[targets.salias_hft_acceptance]
+kind = "bin"
+main = "tools/hft_acceptance/acceptance.cpp"
+required_features = ["ipc"]
+
+[targets.salias_registration_cost]
+kind = "bin"
+main = "tools/hft_acceptance/registration_cost.cpp"
+required_features = ["ipc"]
+
+[dev-dependencies]
+compat.gtest = { version = "1.17.0", features = ["main"] }
+
+[profile.release]
+opt = 3
+cxxflags = ["-DNDEBUG", "-march=native"]
+
+[profile.asan]
+opt = 1
+debug = true
+cxxflags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
+ldflags = ["-fsanitize=address,undefined"]
+
+[profile.tsan]
+opt = 1
+debug = true
+cxxflags = ["-fsanitize=thread", "-fno-omit-frame-pointer"]
+ldflags = ["-fsanitize=thread"]

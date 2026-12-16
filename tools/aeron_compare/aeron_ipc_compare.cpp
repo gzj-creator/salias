@@ -30,8 +30,10 @@
 #include "Aeron.h"
 #include "concurrent/BusySpinIdleStrategy.h"
 #include "concurrent/logbuffer/BufferClaim.h"
+#include "../number_option.hpp"
 #include "latency_histogram.hpp"
 #include "latency_pacing.hpp"
+#include "poll_deadline.hpp"
 
 namespace {
 /// 匿名命名空间，集中放置本 benchmark 程序的内部类型与工具函数，限制文件内可见。
@@ -44,6 +46,8 @@ namespace latency = salias::tools::latency;
 struct Options {
   std::string scenario = "spsc";  ///< 场景名：spsc / mpsc / spmc / mpmc。
   std::string dir;                ///< Aeron media driver 的工作目录（aeronDir）。
+  std::string ordering = "fifo";  ///< FIFO 每个发布者独占一个会话，全序共用一个会话。
+  std::int32_t publication_window = 0;
   std::uint64_t messages = 1'000'000;  ///< 每个 producer 要发布的消息总数。
   std::uint32_t producers = 1;  ///< producer 进程数（由场景默认值填充）。
   std::uint32_t consumers = 1;  ///< consumer 进程数（由场景默认值填充）。
@@ -69,6 +73,9 @@ struct Options {
  * 多 consumer 并发累加时产生伪共享（false sharing）。
  */
 struct SharedRunState {
+  std::array<std::int64_t, kMaxWorkers> initial_windows{};
+  std::array<std::int32_t, kMaxWorkers> sessions{};
+  std::array<std::uint64_t, kMaxWorkers> end_ns{};
   std::uint64_t start_ns = 0;
   std::atomic<std::uint32_t> ready{0};  ///< 已就绪的 worker 计数，加到总数后父进程发令。
   std::atomic<std::uint32_t> start{0};  ///< 发令标志，置 1 后所有 worker 同时开始收发。
@@ -102,39 +109,43 @@ Options parse_options(int argc, char** argv) {
 
     if (arg == "--scenario") {
       options.scenario = require_value("--scenario");
+    } else if (arg == "--ordering") {
+      options.ordering = require_value("--ordering");
+    } else if (arg == "--publication-window") {
+      salias::tools::parse_number(arg, require_value("--publication-window"), options.publication_window);
     } else if (arg == "--dir") {
       options.dir = require_value("--dir");
     } else if (arg == "--messages") {
-      options.messages = std::stoull(require_value("--messages"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.messages);
     } else if (arg == "--producers") {
-      options.producers = static_cast<std::uint32_t>(std::stoul(require_value("--producers")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.producers);
       options.producers_set = true;
     } else if (arg == "--consumers") {
-      options.consumers = static_cast<std::uint32_t>(std::stoul(require_value("--consumers")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.consumers);
       options.consumers_set = true;
     } else if (arg == "--payload") {
-      options.payload = static_cast<std::int32_t>(std::stol(require_value("--payload")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.payload);
     } else if (arg == "--stream") {
-      options.stream_id = static_cast<std::int32_t>(std::stol(require_value("--stream")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.stream_id);
     } else if (arg == "--fragment-limit") {
-      options.fragment_limit =
-          static_cast<std::int32_t>(std::stol(require_value("--fragment-limit")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.fragment_limit);
     } else if (arg == "--term-length") {
-      options.term_length = static_cast<std::int32_t>(std::stol(require_value("--term-length")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.term_length);
     } else if (arg == "--cpu-base") {
-      options.cpu_base = std::stoi(require_value("--cpu-base"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.cpu_base);
     } else if (arg == "--cpu-stride") {
-      options.cpu_stride = static_cast<std::uint32_t>(std::stoul(require_value("--cpu-stride")));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.cpu_stride);
     } else if (arg == "--latency-sample-rate") {
-      options.latency_sample_rate = std::stoull(require_value("--latency-sample-rate"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.latency_sample_rate);
     } else if (arg == "--rate") {
-      options.rate = std::stoull(require_value("--rate"));
+      salias::tools::parse_number(arg, require_value(arg.c_str()), options.rate);
     } else if (arg == "--latency-origin") {
       options.latency_origin = require_value("--latency-origin");
     } else if (arg == "--verify") {
       options.verify = require_value("--verify");
     } else if (arg == "--help") {
       std::cout << "usage: aeron_ipc_compare --dir DIR --scenario spsc|mpsc|spmc|mpmc "
+                   "[--ordering fifo|ordered] [--publication-window N] "
                    "[--messages N] [--producers N] [--consumers N] [--payload N] "
                    "[--fragment-limit N] [--term-length N] [--cpu-base N] [--cpu-stride N] "
                    "[--latency-sample-rate N] [--rate N] "
@@ -292,22 +303,12 @@ std::shared_ptr<aeron::Subscription> find_subscription(aeron::Aeron& aeron, std:
   return nullptr;
 }
 
-/**
- * @brief 在 10s 超时内轮询获取异步 addExclusivePublication 返回的 Publication 句柄。
- * @param aeron Aeron 客户端实例。
- * @param id addExclusivePublication 返回的注册 id。
- * @param state 共享状态，期间检测到失败则提前返回。
- * @return 获取到的 ExclusivePublication；超时或失败返回 nullptr。
- */
-std::shared_ptr<aeron::ExclusivePublication> find_publication(aeron::Aeron& aeron, std::int64_t id,
-                                                              SharedRunState& state) {
+/// 等待异步注册完成。调用方在进入发送循环之前选定共享或独占发布。
+template <class Find>
+auto find_publication(Find find, SharedRunState& state) -> decltype(find()) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (has_failed(state)) {
-      return nullptr;
-    }
-    auto publication = aeron.findExclusivePublication(id);
-    if (publication) {
+  while (!has_failed(state) && std::chrono::steady_clock::now() < deadline) {
+    if (auto publication = find()) {
       return publication;
     }
     std::this_thread::yield();
@@ -331,7 +332,7 @@ bool wait_subscription_connected(const std::shared_ptr<aeron::Subscription>& sub
       return false;
     }
     if (subscription && subscription->isConnected() &&
-        subscription->imageCount() >= static_cast<int>(expected_images)) {
+        subscription->imageCount() == static_cast<int>(expected_images)) {
       return true;
     }
     std::this_thread::yield();
@@ -340,20 +341,21 @@ bool wait_subscription_connected(const std::shared_ptr<aeron::Subscription>& sub
 }
 
 /**
- * @brief 等待 ExclusivePublication 连接就绪。
+ * @brief 等待发布端连接就绪。
  * @param publication 发布句柄。
  * @param state 共享状态，期间检测到失败则提前返回。
  * @retval true 已连接。
  * @retval false 超时或检测到失败。
  */
-bool wait_publication_connected(const std::shared_ptr<aeron::ExclusivePublication>& publication,
+template <class Publication>
+bool wait_publication_connected(const std::shared_ptr<Publication>& publication,
                                 SharedRunState& state) {
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < deadline) {
     if (has_failed(state)) {
       return false;
     }
-    if (publication && publication->isConnected()) {
+    if (publication && publication->isConnected() && publication->availableWindow() > 0) {
       return true;
     }
     std::this_thread::yield();
@@ -368,43 +370,19 @@ bool wait_publication_connected(const std::shared_ptr<aeron::ExclusivePublicatio
  * 的延迟摘要以及全体消费者聚合后的延迟摘要，供 print_result 机器可读输出。
  */
 struct Result {
-  /// 单个 consumer（或聚合）的延迟摘要。
-  struct LatencySummary {
-    std::uint64_t samples = 0;  ///< 采样数。
-    std::uint64_t p50_ns = 0;   ///< 中位数延迟（纳秒）。
-    std::uint64_t p99_ns = 0;   ///< p99 延迟（纳秒）。
-    std::uint64_t p999_ns = 0;  ///< p99.9 延迟（纳秒）。
-    std::uint64_t max_ns = 0;   ///< 观测到的最大延迟（纳秒）。
-  };
+  using LatencySummary = latency::Summary;
 
   std::uint32_t producers = 0;  ///< 本次场景的 producer 进程数。
   std::uint32_t consumers = 0;  ///< 本次场景的 consumer 进程数。
   std::uint64_t published = 0;  ///< 总发布消息数 = producers * messages。
   std::uint64_t delivered = 0;  ///< 总投递消息数（应为 producers*messages*consumers 投递口径）。
   std::uint64_t verified = 0;   ///< 全文校验通过的消息总数。
+  std::int64_t publication_window = 0;
   std::int32_t payload = 0;     ///< 单条消息 payload 字节数。
   double seconds = 0.0;         ///< 正式收发阶段总耗时（秒）。
   std::vector<LatencySummary> consumer_latency;  ///< 各 consumer 的延迟摘要。
   LatencySummary aggregate_latency;  ///< 全体 consumer 聚合后的延迟摘要。
 };
-
-/**
- * @brief 由直方图桶数据汇总出延迟摘要（p50/p99/p999/max）。
- * @param buckets 已采样的桶数组。
- * @param samples 样本总数。
- * @param max_ns 观测到的最大延迟。
- * @return 填充好的 LatencySummary。
- */
-Result::LatencySummary summarize_latency(const std::uint64_t* buckets, std::uint64_t samples,
-                                         std::uint64_t max_ns) noexcept {
-  return Result::LatencySummary{
-      samples,
-      latency::percentile(buckets, samples, 50, 100),
-      latency::percentile(buckets, samples, 99, 100),
-      latency::percentile(buckets, samples, 999, 1000),
-      max_ns,
-  };
-}
 
 /// 填充全文校验模式：16 B 头之后由 producer/sequence 生成确定性 word 序列。
 void fill_full_payload(aeron::concurrent::AtomicBuffer& buffer, aeron::util::index_t offset,
@@ -472,7 +450,8 @@ bool validate_full_payload(aeron::concurrent::AtomicBuffer& buffer,
     const std::string channel = ipc_channel(options);
     const auto id = aeron.addSubscription(channel, options.stream_id);
     auto subscription = find_subscription(aeron, id, state);
-    if (!subscription || !wait_subscription_connected(subscription, options.producers, state)) {
+    const auto images = options.ordering == "ordered" ? 1u : options.producers;
+    if (!subscription || !wait_subscription_connected(subscription, images, state)) {
       mark_failed(state);
       _exit(20);  // 退出码 20：订阅创建/连接失败。
     }
@@ -490,16 +469,18 @@ bool validate_full_payload(aeron::concurrent::AtomicBuffer& buffer,
     auto* const latency_buckets = state.latency_buckets[consumer_index].data();
     aeron::concurrent::BusySpinIdleStrategy idle;
     // poll 回调：全文模式逐 word 校验；开启采样时再计算单向延迟。
-    auto handler = [&](aeron::concurrent::AtomicBuffer& buffer, aeron::util::index_t offset,
+    // 在循环外解析校验方式。两端的每条消息都只执行数据校验。
+    const bool full = options.verify == "full";
+    auto handler = [&] [[gnu::always_inline]] (aeron::concurrent::AtomicBuffer& buffer, aeron::util::index_t offset,
                        aeron::util::index_t length, aeron::Header&) {
-      if (options.verify == "full") {
+      if (full) {
         if (length < 16) {
           mark_failed(state);
           _exit(24);
         }
         const auto marker = static_cast<std::uint64_t>(buffer.getInt64(offset + 8));
         const auto producer = static_cast<std::uint32_t>(marker >> 48);
-        if (producer >= options.producers ||
+        if (producer >= options.producers || expected_sequences[producer] >= options.messages ||
             !validate_full_payload(buffer, offset, length, options, producer,
                                    expected_sequences[producer])) {
           mark_failed(state);
@@ -526,19 +507,20 @@ bool validate_full_payload(aeron::concurrent::AtomicBuffer& buffer,
       ++sample_count;
       max_latency_ns = std::max(max_latency_ns, elapsed_ns);
     };
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+    salias::tools::PollDeadline<> deadline(std::chrono::seconds(60));
     while (consumed < expected) {
-      if (has_failed(state) || std::chrono::steady_clock::now() > deadline) {
+      if (has_failed(state) || deadline.expired()) {
         mark_failed(state);
         _exit(22);  // 退出码 22：消费超时或全局失败。
       }
       const int fragments = subscription->poll(handler, options.fragment_limit);
       idle.idle(fragments);  // BusySpin：无 fragment 时自旋，CPU 占满换最低延迟。
     }
-    state.consumed[consumer_index].store(consumed, std::memory_order_release);  // 发布最终计数。
+    state.end_ns[consumer_index] = latency::monotonic_now_ns();
     state.latency_samples[consumer_index] = sample_count;
     state.latency_max_ns[consumer_index] = max_latency_ns;
     state.verified_messages[consumer_index] = verified;
+    state.consumed[consumer_index].store(consumed, std::memory_order_release);  // 发布最终计数。
     _exit(0);  // 正常退出。
   } catch (...) {
     mark_failed(state);
@@ -553,7 +535,7 @@ bool validate_full_payload(aeron::concurrent::AtomicBuffer& buffer,
  * @param state 跨进程共享运行状态。
  * @note [[noreturn]]：函数内以 _exit 退出。
  * @details 流程：绑定 CPU（下标从 consumers 之后排起）-> 创建 Aeron 客户端 ->
- * 独占发布 -> 等连接 -> 等发令 -> 循环 tryClaim/填充/commit 发布消息。tryClaim 是
+ * 按排序语义选择发布端 -> 等连接 -> 等发令 -> 循环 tryClaim/填充/commit 发布消息。tryClaim 是
  * 零拷贝路径：先 claim 一块 buffer，写入 payload 后 commit 对消费者可见。当 channel
  * 满时 position 返回负值，自旋重试。
  */
@@ -565,61 +547,82 @@ bool validate_full_payload(aeron::concurrent::AtomicBuffer& buffer,
     context.aeronDir(options.dir);
     aeron::Aeron aeron(context);
 
-    const std::string channel = ipc_channel(options);
-    const auto id = aeron.addExclusivePublication(channel, options.stream_id);
-    auto publication = find_publication(aeron, id, state);
-    if (!publication || !wait_publication_connected(publication, state)) {
-      mark_failed(state);
-      _exit(30);  // 退出码 30：发布创建/连接失败。
+    auto channel = ipc_channel(options);
+    if (options.publication_window) {
+      channel += options.term_length > 0 ? "|pub-wnd=" : "?pub-wnd=";
+      channel += std::to_string(options.publication_window);
     }
-    if (!ready_and_wait_for_start(state)) {
-      _exit(31);  // 退出码 31：等待发令期间检测到失败。
-    }
+    auto send = [&](const auto& publication) {
+      if (!publication || !wait_publication_connected(publication, state) ||
+          options.payload > publication->maxPayloadLength()) {
+        mark_failed(state);
+        _exit(30);  // 退出码 30：发布创建/连接失败。
+      }
+      // 全部发布者均在计时屏障前，此时还没有消息，实际可用字节应等于请求的窗口。
+      const auto window = publication->availableWindow();
+      if (publication->position() != 0 ||
+          (options.publication_window != 0 && window != options.publication_window)) {
+        mark_failed(state);
+        _exit(30);
+      }
+      state.initial_windows[producer_index] = window;
+      state.sessions[producer_index] = publication->sessionId();
+      if (!ready_and_wait_for_start(state)) {
+        _exit(31);  // 退出码 31：等待发令期间检测到失败。
+      }
 
-    aeron::concurrent::BusySpinIdleStrategy idle;
-    aeron::concurrent::logbuffer::BufferClaim claim;
-    for (std::uint64_t i = 0; i < options.messages; ++i) {
-      const auto planned_ns = options.rate == 0 ? 0 : latency::planned_arrival_ns(
-          state.start_ns, i, options.rate, producer_index, options.producers);
-      if (options.rate != 0) {
-        latency::wait_for_arrival(planned_ns);
-      }
-      const bool sampled =
-          options.latency_sample_rate != 0 && i % options.latency_sample_rate == 0;
-      const std::uint64_t origin_ns = !sampled || options.latency_origin == "claim" ? 0 :
-          options.latency_origin == "planned" ? planned_ns : latency::monotonic_now_ns();
-      idle.reset();
-      for (;;) {
-        if (has_failed(state)) {
-          _exit(32);  // 退出码 32：发布期间全局失败。
+      aeron::concurrent::BusySpinIdleStrategy idle;
+      aeron::concurrent::logbuffer::BufferClaim claim;
+      for (std::uint64_t i = 0; i < options.messages; ++i) {
+        const auto planned_ns = options.rate == 0 ? 0 : latency::planned_arrival_ns(
+            state.start_ns, i, options.rate, producer_index, options.producers);
+        if (options.rate != 0) {
+          latency::wait_for_arrival(planned_ns);
         }
-        // tryClaim 零拷贝预留 payload 字节，成功返回正数 position，失败返回负错误码。
-        const auto position = publication->tryClaim(options.payload, claim);
-        if (position > 0) {
-          // marker 高 16 位编码 producer_index，低 48 位编码序号 i，便于多 producer 去重。
-          const std::int64_t marker =
-              static_cast<std::int64_t>((static_cast<std::uint64_t>(producer_index) << 48) | i);
-          const std::uint64_t send_time_ns =
-              sampled ? (origin_ns != 0 ? origin_ns : latency::monotonic_now_ns()) : 0;
-          if (options.verify == "full") {
-            fill_full_payload(claim.buffer(), claim.offset(), options, producer_index, i,
-                              send_time_ns);
-          } else if (options.latency_sample_rate != 0) {
-            // 仅采样帧写入真实发送时间；非采样帧写 0，consumer 据此跳过。
-            claim.buffer().putInt64(claim.offset(), static_cast<std::int64_t>(send_time_ns));
-            claim.buffer().putInt64(claim.offset() + 8, marker);
-          } else {
-            claim.buffer().putInt64(claim.offset(), marker);
+        const bool sampled =
+            options.latency_sample_rate != 0 && i % options.latency_sample_rate == 0;
+        const std::uint64_t origin_ns = !sampled || options.latency_origin == "claim" ? 0 :
+            options.latency_origin == "planned" ? planned_ns : latency::monotonic_now_ns();
+        idle.reset();
+        for (;;) {
+          if (has_failed(state)) {
+            _exit(32);  // 退出码 32：发布期间全局失败。
           }
-          claim.commit();  // commit 后消费者才可见，保证发布语义。
-          break;
+          // tryClaim 零拷贝预留 payload 字节，成功返回正数 position，失败返回负错误码。
+          const auto position = publication->tryClaim(options.payload, claim);
+          if (position > 0) {
+            // marker 高 16 位编码 producer_index，低 48 位编码序号 i，便于多 producer 去重。
+            const std::int64_t marker =
+                static_cast<std::int64_t>((static_cast<std::uint64_t>(producer_index) << 48) | i);
+            const std::uint64_t send_time_ns =
+                sampled ? (origin_ns != 0 ? origin_ns : latency::monotonic_now_ns()) : 0;
+            if (options.verify == "full") {
+              fill_full_payload(claim.buffer(), claim.offset(), options, producer_index, i,
+                                send_time_ns);
+            } else if (options.latency_sample_rate != 0) {
+              // 仅采样帧写入真实发送时间；非采样帧写 0，consumer 据此跳过。
+              claim.buffer().putInt64(claim.offset(), static_cast<std::int64_t>(send_time_ns));
+              claim.buffer().putInt64(claim.offset() + 8, marker);
+            } else {
+              claim.buffer().putInt64(claim.offset(), marker);
+            }
+            claim.commit();  // commit 后消费者才可见，保证发布语义。
+            break;
+          }
+          if (position == aeron::PUBLICATION_CLOSED || position == aeron::MAX_POSITION_EXCEEDED) {
+            mark_failed(state);
+            _exit(33);  // 退出码 33：channel 已关闭或超出最大 position。
+          }
+          idle.idle();  // 背压：channel 满，自旋等待消费者腾出空间。
         }
-        if (position == aeron::PUBLICATION_CLOSED || position == aeron::MAX_POSITION_EXCEEDED) {
-          mark_failed(state);
-          _exit(33);  // 退出码 33：channel 已关闭或超出最大 position。
-        }
-        idle.idle();  // 背压：channel 满，自旋等待消费者腾出空间。
       }
+    };
+    if (options.ordering == "ordered") {
+      const auto id = aeron.addPublication(channel, options.stream_id);
+      send(find_publication([&] { return aeron.findPublication(id); }, state));
+    } else {
+      const auto id = aeron.addExclusivePublication(channel, options.stream_id);
+      send(find_publication([&] { return aeron.findExclusivePublication(id); }, state));
     }
     _exit(0);
   } catch (...) {
@@ -685,31 +688,46 @@ Result run_case(const Options& options) {
     }
 
     // 等待全部 worker 就绪，期间若任一失败则中止。
+    const auto ready_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
     const std::uint32_t expected_ready = options.producers + options.consumers;
     while (state.ready.load(std::memory_order_acquire) != expected_ready) {
-      if (has_failed(state)) {
+      if (has_failed(state) || std::chrono::steady_clock::now() >= ready_deadline) {
         throw std::runtime_error("Aeron child failed before benchmark start");
       }
       std::this_thread::yield();
     }
 
+    const auto window = state.initial_windows.front();
+    for (std::uint32_t i = 0; i < options.producers; ++i) {
+      if (window <= 0 || state.initial_windows[i] != window) {
+        throw std::runtime_error("inconsistent Aeron publication windows");
+      }
+      for (std::uint32_t j = 0; j < i; ++j) {
+        if ((state.sessions[i] == state.sessions[j]) != (options.ordering == "ordered")) {
+          throw std::runtime_error("Aeron publication sessions do not match ordering");
+        }
+      }
+    }
+
     // 发令：记录起始时间后置 start，所有 worker 的 acquire 读会同时观察到。
-    const auto begin = std::chrono::steady_clock::now();
-    state.start_ns = latency::monotonic_now_ns() + (options.rate == 0 ? 0 : 10'000'000);
+    const auto begin = latency::monotonic_now_ns();
+    if (!begin) throw std::runtime_error("cannot read start time");
+    state.start_ns = begin + (options.rate == 0 ? 0 : 10'000'000);
     state.start.store(1, std::memory_order_release);
 
     // 收尸所有子进程；非零退出码视为失败。
-    for (const pid_t child : children) {
+    for (auto& child : children) {
       int status = 0;
       if (::waitpid(child, &status, 0) != child) {
         mark_failed(state);
         throw std::runtime_error("waitpid failed");
       }
+      child = -1;
       if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         mark_failed(state);
       }
     }
-    const auto end = std::chrono::steady_clock::now();
+    std::uint64_t end = 0;
 
     if (has_failed(state)) {
       throw std::runtime_error("Aeron IPC child failed");
@@ -730,6 +748,8 @@ Result run_case(const Options& options) {
       if (value != expected_per_consumer) {
         throw std::runtime_error("Aeron delivery mismatch");  // 投递数不匹配，判定失败。
       }
+      if (state.end_ns[consumer] <= begin) throw std::runtime_error("invalid delivery time");
+      end = std::max(end, state.end_ns[consumer]);
       delivered += value;
       const std::uint64_t verified_value = state.verified_messages[consumer];
       if (options.verify == "full" && verified_value != expected_per_consumer) {
@@ -737,16 +757,19 @@ Result run_case(const Options& options) {
       }
       verified += verified_value;
       const std::uint64_t samples = state.latency_samples[consumer];
+      const auto stride = options.latency_sample_rate;
+      const auto target = stride ? (1 + (options.messages - 1) / stride) * options.producers : 0;
+      if (samples != target) throw std::runtime_error("latency sample count mismatch");
       const std::uint64_t max_ns = state.latency_max_ns[consumer];
       consumer_latency.push_back(
-          summarize_latency(state.latency_buckets[consumer].data(), samples, max_ns));
+          latency::summarize(state.latency_buckets[consumer].data(), samples, max_ns));
       latency::merge(aggregate_buckets.data(), state.latency_buckets[consumer].data());  // 逐桶累加聚合。
       aggregate_samples += samples;
       aggregate_max_ns = std::max(aggregate_max_ns, max_ns);
     }
 
     const Result::LatencySummary aggregate_latency =
-        summarize_latency(aggregate_buckets.data(), aggregate_samples, aggregate_max_ns);
+        latency::summarize(aggregate_buckets.data(), aggregate_samples, aggregate_max_ns);
 
     destroy_shared_state(state);
     return Result{.producers = options.producers,
@@ -754,14 +777,16 @@ Result run_case(const Options& options) {
                   .published = static_cast<std::uint64_t>(options.producers) * options.messages,
                   .delivered = delivered,
                   .verified = verified,
+                  .publication_window = window,
                   .payload = options.payload,
-                  .seconds = std::chrono::duration<double>(end - begin).count(),
+                  .seconds = static_cast<double>(end - begin) / 1'000'000'000.0,
                   .consumer_latency = std::move(consumer_latency),
                   .aggregate_latency = aggregate_latency};
   } catch (...) {
     // 异常路径：标记失败、SIGTERM 杀残留子进程并回收，避免僵尸进程。
     mark_failed(state);
     for (const pid_t child : children) {
+      if (child <= 0) continue;
       static_cast<void>(::kill(child, SIGTERM));
       int status = 0;
       static_cast<void>(::waitpid(child, &status, 0));
@@ -795,6 +820,10 @@ void print_result(const Options& options, const std::string& scenario, const Res
   std::cout << "RESULT library=aeron-cpp" << " scenario=" << scenario
             << " pinning=" << (pinning_enabled(options) ? "on" : "off")
             << " cpu_base=" << options.cpu_base << " cpu_stride=" << options.cpu_stride
+            << " ordering=" << options.ordering
+            << " requested_window=" << options.publication_window
+            << " publication_window=" << result.publication_window
+            << " fragment_limit=" << options.fragment_limit
             << " term_length=" << options.term_length << " producers=" << result.producers
             << " consumers=" << result.consumers << " payload=" << result.payload
             << " published=" << result.published << " delivered=" << result.delivered
@@ -860,9 +889,15 @@ int main(int argc, char** argv) {
       std::cerr << "unknown scenario: " << options.scenario << '\n';
       return 2;
     }
-    if (options.producers == 0 || options.consumers == 0 ||
-        options.producers + options.consumers > kMaxWorkers || options.payload <= 0 ||
-        options.fragment_limit <= 0 || options.term_length < 0 || options.cpu_stride == 0) {
+    if (options.ordering != "fifo" && options.ordering != "ordered") {
+      throw std::invalid_argument("--ordering must be fifo or ordered");
+    }
+    if (options.publication_window < 0 || options.messages == 0 ||
+        options.messages >= (std::uint64_t{1} << 48) || options.producers == 0 ||
+        options.consumers == 0 ||
+        static_cast<std::uint64_t>(options.producers) + options.consumers > kMaxWorkers ||
+        options.payload < 8 || options.fragment_limit <= 0 || options.term_length < 0 ||
+        options.cpu_stride == 0) {
       std::cerr << "invalid producers/consumers/payload/fragment-limit/term-length/cpu-stride\n";
       return 2;
     }
@@ -870,7 +905,15 @@ int main(int argc, char** argv) {
       std::cerr << "latency sampling requires payload >= 16 bytes\n";
       return 2;
     }
+    const auto workers = static_cast<std::uint64_t>(options.producers) + options.consumers;
+    if (options.cpu_base < -1 || (options.cpu_base >= 0 &&
+        options.cpu_base + (workers - 1) * options.cpu_stride >= CPU_SETSIZE)) {
+      throw std::invalid_argument("worker CPU exceeds CPU_SETSIZE");
+    }
     print_result(options, options.scenario, run_case(options));
+  } catch (const std::invalid_argument& error) {
+    std::cerr << "ERROR " << error.what() << '\n';
+    return 2;
   } catch (const std::exception& error) {
     std::cerr << "ERROR " << error.what() << '\n';
     return 1;

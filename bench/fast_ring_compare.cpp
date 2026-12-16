@@ -27,11 +27,12 @@
 #include <string_view>
 
 #include "core/platform/monotonic_clock.hpp"
-#include "core/ring/fast_mpmc_ring.hpp"
-#include "core/ring/fast_mpsc_ring.hpp"
-#include "core/ring/fast_spmc_ring.hpp"
-#include "core/ring/fast_spsc_ring.hpp"
+#include "salias/detail/ring/fast_mpmc_ring.hpp"
+#include "salias/detail/ring/fast_mpsc_ring.hpp"
+#include "salias/detail/ring/fast_spmc_ring.hpp"
+#include "salias/detail/ring/fast_spsc_ring.hpp"
 #include "core/wait/cpu_relax.hpp"
+#include "tools/number_option.hpp"
 
 namespace {
 
@@ -39,7 +40,6 @@ inline constexpr std::size_t kMiB = 1u << 20;
 inline constexpr std::size_t kStandardRingPayloadBytes = kMiB;
 inline constexpr std::size_t kSmallRingPayloadBytes = kMiB / 4;
 inline constexpr std::size_t kMaxConsumers = 2;
-inline constexpr std::size_t kProducerIdBytes = sizeof(std::uint32_t);
 inline constexpr std::size_t kSequenceOffset = 8;
 
 enum class Topology { Spsc, Mpsc, Spmc, Mpmc };
@@ -105,16 +105,10 @@ bool parse_options(int argc, char** argv, Options& options) {
       }
     } else if (argument == "--messages") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.messages = std::strtoull(text, nullptr, 10);
+      if (!text || !salias::tools::try_parse_number(text, options.messages)) return false;
     } else if (argument == "--payload") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.payload = std::strtoull(text, nullptr, 10);
+      if (!text || !salias::tools::try_parse_number(text, options.payload)) return false;
     } else if (argument == "--verify") {
       const char* text = value();
       if (text == nullptr) {
@@ -132,16 +126,10 @@ bool parse_options(int argc, char** argv, Options& options) {
       }
     } else if (argument == "--cpu-base") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.cpu_base = static_cast<int>(std::strtol(text, nullptr, 10));
+      if (!text || !salias::tools::try_parse_number(text, options.cpu_base)) return false;
     } else if (argument == "--cpu-stride") {
       const char* text = value();
-      if (text == nullptr) {
-        return false;
-      }
-      options.cpu_stride = static_cast<std::uint32_t>(std::strtoul(text, nullptr, 10));
+      if (!text || !salias::tools::try_parse_number(text, options.cpu_stride)) return false;
     } else if (argument == "--help" || argument == "-h") {
       usage();
       std::exit(0);
@@ -149,7 +137,9 @@ bool parse_options(int argc, char** argv, Options& options) {
       return false;
     }
   }
-  return options.messages > 0 && (options.payload == 64 || options.payload == 256) &&
+  return options.cpu_base >= -1 && options.cpu_base < CPU_SETSIZE &&
+         options.cpu_stride < CPU_SETSIZE && options.messages > 0 &&
+         options.messages <= UINT64_MAX / 4 && (options.payload == 64 || options.payload == 256) &&
          options.cpu_stride > 0;
 }
 
@@ -214,7 +204,7 @@ bool validate_payload(std::span<const std::byte> payload, std::uint32_t expected
   if (payload.size() != PayloadSize) {
     return false;
   }
-  std::uint32_t producer = 0;
+  std::uint64_t producer = 0;
   std::uint64_t sequence = 0;
   std::memcpy(&producer, payload.data(), sizeof(producer));
   std::memcpy(&sequence, payload.data() + kSequenceOffset, sizeof(sequence));
@@ -261,6 +251,11 @@ auto make_consumer(Ring& ring, std::size_t consumer_index) noexcept {
 template <class Ring, std::size_t ProducerCount, std::size_t ConsumerCount>
 int run_case(const Options& options, std::string_view topology_name) {
   using Error = salias::ring::FastRingError;
+  if (options.cpu_base >= 0 &&
+      options.cpu_base + (ProducerCount + ConsumerCount - 1) * options.cpu_stride >= CPU_SETSIZE) {
+    std::cerr << "worker CPU exceeds CPU_SETSIZE\n";
+    return 2;
+  }
 
   void* ring_mapping = ::mmap(nullptr, Ring::required_storage_size(), PROT_READ | PROT_WRITE,
                               MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -359,7 +354,7 @@ int run_case(const Options& options, std::string_view topology_name) {
           }
           std::uint32_t producer = 0;
           std::memcpy(&producer, read->data(), sizeof(producer));
-          if (producer >= ProducerCount ||
+          if (producer >= ProducerCount || expected[producer] >= options.messages ||
               !validate_payload<Ring::payload_size()>(*read, producer, expected[producer],
                                                       options.verify == VerifyMode::Full)) {
             fail_child(*state, 25);
@@ -514,7 +509,8 @@ int run_case(const Options& options, std::string_view topology_name) {
             << " payload=" << options.payload << " capacity=" << Ring::required_storage_size()
             << " published=" << kTotalPublished << " delivered_per_consumer=" << kTotalPublished
             << " delivered=" << kTotalPublished * ConsumerCount
-            << " verified=" << kTotalPublished * ConsumerCount << " seconds=" << seconds
+            << " verified=" << (options.verify == VerifyMode::None ? 0 : kTotalPublished * ConsumerCount)
+            << " seconds=" << seconds
             << " publish_msg_per_sec=" << publish_rate << " delivery_msg_per_sec=" << delivery_rate
             << " delivery_mib_per_sec=" << mib_per_second << " rate_per_producer=0"
             << " verification=" << verify_name(options.verify)

@@ -1,5 +1,9 @@
 # 5 - L1 环与内存原语层
 
+> 本文保留早期设计草案。v7 的 [MagicRing](../src/core/ring/magic_ring.hpp) 只管理映射和切片。
+> 原子进度和背压由[通道引擎](7-L3-flow.md)负责。独立的 AtomicCell 和 CacheAligned 不属于当前接口。
+
+
 > 上层文档：`3-layered-architecture-overview.md`
 > 一句话职责：在 L0 的双映射 `Mapping` 之上，提供*无 term 轮转、无清零、无分片*的 magic ring 与缓存行隔离原语，让上层把物理内存当作一条首尾相接的连续字节流读写。
 

@@ -1,5 +1,5 @@
 module;
-#include <salias/salias.hpp>
+#include "salias/salias.hpp"
 
 export module salias;
 
@@ -8,28 +8,19 @@ export namespace salias {
 using ::salias::Channel;
 using ::salias::Config;
 using ::salias::Error;
-using ::salias::FifoMpmcPublisher;
-using ::salias::FifoMpmcSubscriber;
-using ::salias::FifoMpscPublisher;
-using ::salias::FifoMpscSubscriber;
 using ::salias::FixedChannel;
-using ::salias::FixedConfig;
 using ::salias::FixedPublishClaim;
 using ::salias::FixedPublisher;
 using ::salias::FixedSubscriber;
 using ::salias::FixedTopology;
 using ::salias::HugePage;
 using ::salias::LatestMpmcChannel;
-using ::salias::LatestMpmcPublisher;
-using ::salias::LatestMpmcSubscriber;
 using ::salias::Message;
 using ::salias::Mode;
-using ::salias::OrderedMpmcPublisher;
-using ::salias::OrderedMpmcSubscriber;
-using ::salias::OrderedMpscPublisher;
-using ::salias::OrderedMpscSubscriber;
+using ::salias::Profile;
 using ::salias::PublishClaim;
 using ::salias::Publisher;
+using ::salias::RawPayloadSchema;
 using ::salias::Result;
 using ::salias::Schema;
 using ::salias::Subscriber;

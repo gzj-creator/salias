@@ -1,0 +1,40 @@
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+import mcpp;
+
+namespace fs = std::filesystem;
+
+int main() {
+  const fs::path root = mcpp::manifest_dir();
+  const fs::path output = mcpp::out_dir();
+  mcpp::rerun_if_changed("../../../third_party/aeron-1.52.0.tar.gz");
+  // 仓库自带的固定版本只取 C 客户端、C++ 头文件与独立驱动。所有编译均交给 mcpp。
+  fs::create_directories(output);
+  fs::current_path(root);
+  if (std::system(
+          "tar -xzf ../../../third_party/aeron-1.52.0.tar.gz -C \"$MCPP_OUT_DIR\" "
+          "--strip-components=1 --wildcards "
+          "'*/aeron-client/src/main/c/*.[ch]' '*/aeron-client/src/main/cpp_wrapper/*.h' "
+          "'*/aeron-driver/src/main/c/*.[ch]'") != 0) {
+    return 1;
+  }
+  mcpp::include_dir(output.c_str());
+  mcpp::include_dir((output / "aeron-client/src/main/cpp_wrapper").c_str());
+  for (const auto* path : {"aeron-client/src/main/c", "aeron-driver/src/main/c"}) {
+    mcpp::include_dir((output / path).c_str());
+    for (const auto& file : fs::recursive_directory_iterator(output / path)) {
+      if (file.path().extension() == ".c" && file.path().filename() != "aeronmd.c") {
+        mcpp::source(file.path().c_str());
+      }
+    }
+  }
+  if (std::string_view(mcpp::compiler()) == "gcc" &&
+      std::ranges::any_of(root.native(), [](unsigned char ch) { return ch >= 128; })) {
+    mcpp::rerun_if_changed("../../mcpp/headers.specs");
+    mcpp::cxxflag(("-specs=" + (root / "../../mcpp/headers.specs").string()).c_str());
+  }
+}

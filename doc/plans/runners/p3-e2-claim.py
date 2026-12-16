@@ -23,7 +23,6 @@ import time
 
 
 ROOT = Path(__file__).resolve().parents[3]
-BUILD_TOOL = ROOT / "tools/aeron_compare/build_e2_claim_probe.py"
 PROBE_IDENTITY = "p3-e2-claim-isolation-probe-v1"
 V3_SOURCE_SHA256 = "6a23a77598c6e980f7b6625eb2471cc42a26917469dc77fc51ab9d5b767bab1e"
 V3_SOURCE_SPEC = "v3.0.0:tools/aeron_compare/salias_ipc_compare.cpp"
@@ -383,7 +382,7 @@ def select_client_binary(probe_dir, arm):
 def run_experiment(args):
     """Execute the complete E2 experiment: smoke, warmup, formal rounds."""
     probe_dir = args.client.parent.parent if args.client else (
-        ROOT / "build/p3-e2-claim-probe"
+        ROOT / "target/p3-e2-claim-probe"
     )
 
     # Verify both variants exist

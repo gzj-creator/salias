@@ -10,6 +10,7 @@
 
 #include <time.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -21,7 +22,7 @@ namespace salias::tools::latency {
 inline constexpr std::size_t kExactBucketCount = 64;
 /// 每个二次幂区间（2^e 到 2^(e+1)）再细分的子桶数，决定对数区的分辨率。
 inline constexpr std::size_t kSubBucketsPerPowerOfTwo = 64;
-/// 总桶数 = 精确桶 + (63 - 6) 个二次幂区间 × 子桶数。
+/// 总桶数 = 精确桶 + (64 - 6) 个二次幂区间 × 子桶数。
 /// 从 2^6=64 起进入对数区，到 2^63 结束，故区间数为 (64 - 6)。
 inline constexpr std::size_t kBucketCount = kExactBucketCount + (64 - 6) * kSubBucketsPerPowerOfTwo;
 
@@ -43,7 +44,7 @@ inline std::size_t bucket_index(std::uint64_t nanoseconds) noexcept {
   // __builtin_clzll 返回前导零个数，63 减之即得最高有效位的指数（二次幂的幂次）。
   const unsigned exponent = 63u - static_cast<unsigned>(__builtin_clzll(nanoseconds));
   const std::uint64_t base = std::uint64_t{1} << exponent;
-  // 子桶宽度 = 该二次幂区间长度的一半再除以子桶数，保证对数区每幂次均匀细分。
+  // 子桶宽度 = 该二次幂区间长度除以子桶数，保证对数区每幂次均匀细分。
   const std::uint64_t bucket_width = base / kSubBucketsPerPowerOfTwo;
   const std::uint64_t sub_bucket = (nanoseconds - base) / bucket_width;
   return kExactBucketCount + (exponent - 6u) * kSubBucketsPerPowerOfTwo +
@@ -124,6 +125,26 @@ inline std::uint64_t percentile(const std::uint64_t* buckets, std::uint64_t samp
     }
   }
   return bucket_upper_bound_ns(kBucketCount - 1);
+}
+
+/// 单个订阅端或合并后所有订阅端的采样结果，时间单位为纳秒。
+struct Summary {
+  std::uint64_t samples = 0;
+  std::uint64_t p50_ns = 0;
+  std::uint64_t p99_ns = 0;
+  std::uint64_t p999_ns = 0;
+  std::uint64_t max_ns = 0;
+};
+
+/// 百分位取所在桶的上界，最后一个非空桶还可用实际观测最大值收紧上界。
+inline Summary summarize(const std::uint64_t* buckets, std::uint64_t samples,
+                         std::uint64_t max_ns) noexcept {
+  if (samples == 0) return {};
+  return {.samples = samples,
+          .p50_ns = std::min(max_ns, percentile(buckets, samples, 50, 100)),
+          .p99_ns = std::min(max_ns, percentile(buckets, samples, 99, 100)),
+          .p999_ns = std::min(max_ns, percentile(buckets, samples, 999, 1000)),
+          .max_ns = max_ns};
 }
 
 /**

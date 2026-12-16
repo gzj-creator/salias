@@ -23,7 +23,7 @@
 #include <thread>
 #include <utility>
 
-#include "shm_util.hpp"
+#include "salias/src/shm_util.hpp"
 
 namespace salias::detail {
 
@@ -32,7 +32,6 @@ namespace {
 inline constexpr std::uint64_t kFixedMagic = 0x53414C4649584544ull;  // "SALFIXED"
 inline constexpr std::uint32_t kFixedVersion = 1;
 inline constexpr std::size_t kControlSize = 4096;
-inline constexpr std::size_t kMaxNameLength = 128;
 struct alignas(64) Control {
   std::uint64_t magic = 0;
   std::uint32_t version = 0;
@@ -44,7 +43,7 @@ struct alignas(64) Control {
   std::uint64_t capacity_slots = 0;
   std::uint32_t producer_count = 0;
   std::uint32_t consumer_count = 0;
-  std::uint32_t ready = 0;
+  std::uint32_t ready;  // 新建共享段由系统零填充，不能覆盖连接者正在轮询的字。
   std::uint32_t reserved = 0;
   std::uint64_t ring_mapping_size = 0;
 };
@@ -71,21 +70,6 @@ static_assert(kFixedMagic == 0x53414C4649584544ull);
 static_assert(kFixedVersion == 1);
 static_assert(kControlSize == 4096);
 
-bool valid_name(std::string_view name) noexcept {
-  if (name.empty() || name.size() > kMaxNameLength) {
-    return false;
-  }
-  for (const unsigned char character : name) {
-    if ((character >= 'a' && character <= 'z') || (character >= 'A' && character <= 'Z') ||
-        (character >= '0' && character <= '9') || character == '-' || character == '_' ||
-        character == '.') {
-      continue;
-    }
-    return false;
-  }
-  return true;
-}
-
 std::string control_name(std::string_view name) {
   return "/salias-fixed-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-c";
 }
@@ -103,6 +87,7 @@ std::string huge_ring_path(std::string_view name) {
 std::size_t mapping_size_for(std::size_t storage_size, HugePage huge) noexcept {
   std::size_t alignment = shm_detail::huge_page_size(huge);
   if (alignment == 0) {
+    if (huge != HugePage::None) return 0;
     const long page = ::sysconf(_SC_PAGESIZE);
     if (page <= 0) {
       return 0;
@@ -148,19 +133,21 @@ struct FixedSharedSegment::State {
   std::size_t ring_mapping_size = 0;
   std::string control_name;
   std::string ring_name;
-  bool owns_names = false;
+  pid_t owner_pid = 0;
   bool hugetlbfs = false;
 
   ~State() noexcept {
+    if (owner_pid != 0 && owner_pid == ::getpid()) {
+      // 先退役，再移除数据段，最后允许同名创建，避免新旧映射混用。
+      std::atomic_ref(reinterpret_cast<Control*>(control)->ready).store(2, std::memory_order_release);
+      shm_detail::unlink_by_backend(ring_name, hugetlbfs);
+      unlink_shm_name(control_name);
+    }
     if (ring != nullptr) {
       static_cast<void>(::munmap(ring, ring_mapping_size));
     }
     if (control != nullptr) {
       static_cast<void>(::munmap(control, kControlSize));
-    }
-    if (owns_names) {
-      unlink_shm_name(control_name);
-      shm_detail::unlink_by_backend(ring_name, hugetlbfs);
     }
   }
 };
@@ -174,7 +161,7 @@ FixedSharedSegment::~FixedSharedSegment() = default;
 
 Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, HugePage huge,
                                                       SchemaDescriptor schema, FixedLayout layout) {
-  if (!valid_name(name) || !valid_layout(layout) || !valid_schema(schema, layout)) {
+  if (!shm_detail::valid_name(name) || !valid_layout(layout) || !valid_schema(schema, layout)) {
     return std::unexpected(Error::BadConfig);
   }
   const std::size_t mapping_size = mapping_size_for(layout.ring_storage_size, huge);
@@ -209,13 +196,12 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
   shm_detail::close_if_open(ring_fd);
   if (ring == nullptr) {
     static_cast<void>(::munmap(control, kControlSize));
-    unlink_shm_name(control_path);
     shm_detail::unlink_by_backend(data_path, huge != HugePage::None);
+    unlink_shm_name(control_path);
     return std::unexpected(Error::PlatformFail);
   }
 
-  std::memset(control, 0, kControlSize);
-  auto* shared = reinterpret_cast<Control*>(control);
+  auto* shared = ::new (control) Control;
   shared->magic = kFixedMagic;
   shared->version = kFixedVersion;
   shared->flags = shm_detail::encode_huge_flags(huge);
@@ -232,7 +218,7 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
     auto state = std::make_shared<State>();
     state->control_name = control_path;
     state->ring_name = data_path;
-    state->owns_names = true;
+    state->owner_pid = ::getpid();
     state->hugetlbfs = huge != HugePage::None;
     state->control = control;
     state->ring = ring;
@@ -242,8 +228,8 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
   } catch (const std::bad_alloc&) {
     static_cast<void>(::munmap(ring, mapping_size));
     static_cast<void>(::munmap(control, kControlSize));
-    unlink_shm_name(control_path);
     shm_detail::unlink_by_backend(data_path, huge != HugePage::None);
+    unlink_shm_name(control_path);
     return std::unexpected(Error::OutOfMemory);
   }
 }
@@ -251,10 +237,12 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
 Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
                                                        SchemaDescriptor schema,
                                                        FixedLayout layout) {
-  if (!valid_name(name) || !valid_layout(layout) || !valid_schema(schema, layout)) {
+  if (!shm_detail::valid_name(name) || !valid_layout(layout) || !valid_schema(schema, layout)) {
     return std::unexpected(Error::BadConfig);
   }
   const std::string control_path = control_name(name);
+  // 在取得映射前准备好 RAII 所有者。后续路径字符串分配失败也会释放控制段。
+  auto state = std::make_shared<State>();
   std::byte* control = nullptr;
   for (int open_attempt = 0; open_attempt < 100000 && control == nullptr; ++open_attempt) {
     const int fd = ::shm_open(control_path.c_str(), O_RDWR | O_CLOEXEC, 0600);
@@ -276,7 +264,7 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
 
     auto* shared = reinterpret_cast<Control*>(control);
     for (int ready_attempt = 0; ready_attempt < 100000; ++ready_attempt) {
-      if (std::atomic_ref<std::uint32_t>(shared->ready).load(std::memory_order_acquire) == 1) {
+      if (std::atomic_ref(shared->ready).load(std::memory_order_acquire) != 0) {
         break;
       }
       std::this_thread::yield();
@@ -291,30 +279,25 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
   }
 
   auto* shared = reinterpret_cast<Control*>(control);
-  const auto cleanup_control = [&]() { static_cast<void>(::munmap(control, kControlSize)); };
+  state->control = control;
   if (shared->magic != kFixedMagic || shared->version != kFixedVersion) {
-    cleanup_control();
     return std::unexpected(Error::VersionMismatch);
   }
   if (shared->schema_id != schema.schema_id || shared->schema_version != schema.version ||
       shared->payload_size != schema.payload_size) {
-    cleanup_control();
     return std::unexpected(Error::SchemaMismatch);
   }
   if (shared->ring_storage_size != layout.ring_storage_size ||
       shared->capacity_slots != layout.capacity_slots ||
       shared->producer_count != layout.producer_count ||
       shared->consumer_count != layout.consumer_count) {
-    cleanup_control();
     return std::unexpected(Error::BadConfig);
   }
   const auto huge = shm_detail::decode_huge_flags(shared->flags);
   if (!huge || shared->ring_mapping_size != mapping_size_for(layout.ring_storage_size, *huge)) {
-    cleanup_control();
     return std::unexpected(Error::VersionMismatch);
   }
   if (shared->ring_mapping_size > std::numeric_limits<std::size_t>::max()) {
-    cleanup_control();
     return std::unexpected(Error::BadConfig);
   }
 
@@ -324,7 +307,6 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
                           ? ::shm_open(data_path.c_str(), O_RDWR | O_CLOEXEC, 0600)
                           : ::open(data_path.c_str(), O_RDWR | O_CLOEXEC);
   if (ring_fd < 0) {
-    cleanup_control();
     return std::unexpected(Error::NotFound);
   }
   struct stat ring_status {};
@@ -332,32 +314,21 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
   if (::fstat(ring_fd, &ring_status) != 0 ||
       ring_status.st_size != static_cast<off_t>(ring_mapping_size)) {
     shm_detail::close_if_open(ring_fd);
-    cleanup_control();
     return std::unexpected(Error::VersionMismatch);
   }
   std::byte* ring = map_region(ring_fd, ring_mapping_size);
   shm_detail::close_if_open(ring_fd);
   if (ring == nullptr) {
-    cleanup_control();
     return std::unexpected(Error::PlatformFail);
   }
 
-  try {
-    auto state = std::make_shared<State>();
-    state->control_name = control_path;
-    state->ring_name = data_path;
-    state->owns_names = false;
-    state->hugetlbfs = *huge != HugePage::None;
-    state->control = control;
-    state->ring = ring;
-    state->ring_storage_size = static_cast<std::size_t>(layout.ring_storage_size);
-    state->ring_mapping_size = ring_mapping_size;
-    return FixedSharedSegment(std::move(state));
-  } catch (const std::bad_alloc&) {
-    static_cast<void>(::munmap(ring, ring_mapping_size));
-    cleanup_control();
-    return std::unexpected(Error::OutOfMemory);
+  state->ring = ring;
+  state->ring_storage_size = static_cast<std::size_t>(layout.ring_storage_size);
+  state->ring_mapping_size = ring_mapping_size;
+  if (std::atomic_ref(shared->ready).load(std::memory_order_acquire) != 1) {
+    return std::unexpected(Error::NotFound);
   }
+  return FixedSharedSegment(std::move(state));
 }
 
 std::span<std::byte> FixedSharedSegment::ring_storage() const noexcept {

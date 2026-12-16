@@ -1,26 +1,84 @@
-# Channel API 收敛迁移说明
+# 从 v6.2.1 升级到 v7.0.0
 
-日期：2026-10-31（Asia/Shanghai）
+v7 只保留一套调用方式。常用流程是 `create` 或 `connect` → 取得端点 → `send` → `poll`。
+配置发布协议是可选的。头文件与 `import salias;` 同步变更。
 
-## 1. 当前状态
+## 升级顺序与回滚
 
-本文件描述 `v6.0.0` 的迁移边界。`v5.0.0` 已删除四个 raw `*Channel` 快捷别名、三个旧 extras
-转发头和九个顶层 extras 别名；`v6.0.0` 进一步永久删除 `salias::extras` 的全部规范能力、headers、
-CMake target/component 和 module。
+1. 先停止向旧通道写入，排空仍需处理的消息，释放借用并完成所有待提交的预留。
+2. 用 mcpp 和 v7 的头文件、模块、静态库重新编译所有参与进程。
+3. 让旧进程退出，释放旧通道。创建者用原有名称重建通道。也可让新版本使用另一个名称，
+   等新订阅端就绪后再切换流量。不同名称之间不会自动转发或复制消息。
+4. 订阅进程先连接并注册，随后启动发布。回滚时执行同样的排空和重建流程，全体切回 v6.2.1。
 
-本次删除不修改共享内存 wire protocol，不升级通道控制段版本，不合并 `Channel` 与 `FixedChannel`
-数据面。因为删除的是源码、打包和 module 入口，迁移要求重新编译；仅因 API 清理不要求重建已有共享
-通道。不存在仍导出的 Channel 产品兼容别名或 extras 兼容入口。
+| 对象 | v6.2.1 → v7.0.0 | 部署影响 |
+|---|---|---|
+| 通用 `Channel`，含类型化与 Ordered | v15 → v16 | 同步重编，重建具名通道 |
+| `LatestMpmcChannel` | v15 → v16 | 共用通用控制段，也需重建 |
+| `FixedChannel` | 固定控制段 v1 → v1 | 固定槽共享布局不变，端点对象和签名变化需重编 |
 
-`LatestByKey`、Priority 和 Ringbuffer 没有替代 API。应用必须自行实现对应组件、改用其他库，或重新
-设计业务方案；本库不把 `Channel`、`FixedChannel` 或 `LatestMpmcChannel` 宣称为这些能力的一对一
-替代品。删除项在 [公开 API 清单](../api/channel-api-manifest.json)中状态为 `removed`，反向契约由
-`test/api/removed_api_contract_test.cpp`、`test/mcpp/import.cpp`、安装消费测试和
-`tools/check_channel_api.py` 锁定。
+v16 在控制段偏移 105 写入 `Profile`，偏移 384 的发布槽分配字段改为占用位图。
+即使使用默认 Throughput，新旧分配规则也不能混用。双方遇到不同协议版本返回
+`Error::VersionMismatch`。应用定义的 schema 版本与控制段版本相互独立。
 
-## 2. 迁移表
+## 接口替换表
 
-### 2.1 通用 Channel 快捷别名（v5.0.0）
+| 原写法 | v7 写法 | 注意事项 |
+|---|---|---|
+| `auto p = c.publisher(); p.send(x);` | `auto p = c.publisher(); if (p) p->send(x);` | 创建端点时检查一次，耗尽为 `NoPublisherSlots` |
+| `c.try_subscriber()`、`c.subscriber()` | `c.subscriber()` | 统一返回 `Result<Subscriber<…>>`，耗尽为 `NoSubscriberSlots` |
+| 可靠通道 `subscriber(Reliable)` | `subscriber()` | 只有 Latest 可传订阅策略 |
+| `offer(bytes)`、`offer_for(bytes, ttl)` | `send(bytes)`、`send_for(bytes, ttl)` | 与类型化发送一样，成功只检查结果，不再解引用布尔值 |
+| `offer_batch(views)`、`offer_batch_for(views, ttl)` | `send_batch(views)`、`send_batch_for(views, ttl)` | 返回成功发布的前缀条数 |
+| `commit(std::move(claim))` 返回 `void` | 原调用返回 `Result<void>` | 错误归属、已移出、重复提交统一为 `BadConfig` |
+| `poll(32, handler)` | `poll<32>(handler)` | 接受默认上限时直接 `poll(handler)`，LowLatency 默认 8 |
+| 通用通道 `poll(64, handler)` | `poll<32, 64>(handler)` | 延续 32 条一块的空间归还频率。只写 `poll<64>` 每块最多 64 条 |
+| `poll(n, fn, context)`、`PollCallback` | `poll<N>([&](const auto& m) noexcept { fn(m, context); })` | 轮询上限移到编译期，动态余量可用 `poll<1>` 收尾 |
+| 可靠通道 `try_recv_checked()` | `try_recv()` | 丢旧报告、计数和跳读仅用于 Latest |
+| `Config::mode` | `Channel<Mode, Schema>` 的首个参数 | 删掉重复赋值，建议用具名字段初始化 |
+| `Config::high_watermark_percent` | `LatestMpmcChannel<Bytes, Watermark, Schema>` | 类型决定容量和水位，省略水位时为 90% |
+| 通用 `high_watermark_percent()` | 仅在 Latest 调用 `high_watermark_percent()` | 可靠通道可用 `publication_window()` 查看字节窗口 |
+| `LatestMpmcChannel<…>::ChannelType` | 直接使用 `LatestMpmcChannel<…>` | 底层实现类型已设为私有 |
+| 通用和 Latest 的 `Result<bool> send(…)` | `Result<void> send(…)` | `send_for` 同步调整，成功仅检查结果本身 |
+| `salias::FixedConfig` | `FixedChannel::create(name, huge)` | 普通页省略第二个参数 |
+| 固定槽唯一一端的 `publisher(0)`、`subscriber(0)` | `publisher()`、`subscriber()` | 有多个参与者的一侧仍传各自的索引 |
+| `C::CreateResult` | `salias::Result<C>` | 适用于固定槽和 Latest |
+| 类型化发送隐式转换 | `send(T{…})` | 传入 schema 指定的准确类型 |
+
+`Config::profile` 默认是 `Profile::Throughput`，无需为默认模式加代码。可选的
+`Profile::LowLatency` 只适用于通用可靠通道。两者均由创建方选择。接收方没有额外的配置步骤。
+独立的 `try_publish` 可替代同一次调用内的预留、填写和提交，背压时不会调用写入器。
+手动预留与提交仍可用于延后发布。[选择与示例](../11-L7-api.md#默认吞吐模式怎么读)。
+
+下游只需在初始化阶段解析一次端点错误。运行期间直接传递发布者和订阅者引用即可。
+
+```cpp
+auto publisher = channel->publisher();
+if (!publisher) return std::unexpected(publisher.error());
+auto subscriber = channel->subscriber();
+if (!subscriber) return std::unexpected(subscriber.error());
+return run(*publisher, *subscriber);
+```
+
+原先按模式展开的 10 个端点别名已移除。推荐用 `auto`，显式类型依下表替换。
+若使用类型化通道，在端点模板中把原有 Schema 作为第二参数。
+
+| 旧发布端 / 订阅端 | 对应的 `salias::Publisher<M>` / `salias::Subscriber<M>` 中的 M |
+|---|---|
+| `salias::FifoMpscPublisher` / `salias::FifoMpscSubscriber` | `salias::Mode::FifoMpsc` |
+| `salias::FifoMpmcPublisher` / `salias::FifoMpmcSubscriber` | `salias::Mode::FifoMpmc` |
+| `salias::OrderedMpscPublisher` / `salias::OrderedMpscSubscriber` | `salias::Mode::OrderedMpsc` |
+| `salias::OrderedMpmcPublisher` / `salias::OrderedMpmcSubscriber` | `salias::Mode::OrderedMpmc` |
+| `salias::LatestMpmcPublisher` / `salias::LatestMpmcSubscriber` | `salias::Mode::LatestMpmc` |
+
+使用 `mcpp build --release`、`mcpp test` 和 `mcpp pack --release salias`。
+下游通过路径依赖引用[源码或解压后的包](../../README.md)。详情见[接口说明](../11-L7-api.md)。
+
+## 更早版本已删除的入口
+
+以下是 v5 和 v6 的历史迁移记录。旧版功能和转发头继续保持删除。
+
+### 通用 Channel 快捷别名（v5.0.0）
 
 以下名称已从头文件和 `import salias;` 删除，不再产生弃用警告，而是无法解析：
 
@@ -41,10 +99,9 @@ perl -pi -e 's/\bsalias::OrderedMpscChannel\b/salias::Channel<salias::Mode::Orde
 perl -pi -e 's/\bsalias::OrderedMpmcChannel\b/salias::Channel<salias::Mode::OrderedMpmc>/g' FILES
 ```
 
-### 2.2 extras 规范入口（v6.0.0 永久删除）
+### extras 规范入口（v6.0.0 永久删除）
 
-以下九个规范类型没有替代入口。v6.0.0 不再提供弃用窗口，也不保留 namespace、header、CMake target
-或 module：
+以下九个规范类型没有替代入口。v6.0.0 不再提供弃用窗口，也不保留 namespace、header 或 module。
 
 | 已删除入口 | 替代入口 |
 |---|---|
@@ -66,7 +123,6 @@ perl -pi -e 's/\bsalias::OrderedMpmcChannel\b/salias::Channel<salias::Mode::Orde
 | `<salias/extras/latest_by_key_channel.hpp>` | 无 |
 | `<salias/extras/priority_channel.hpp>` | 无 |
 | `<salias/extras/ringbuffer.hpp>` | 无 |
-| `salias::extras` CMake target/component | 无 |
 | `import salias.extras;` | 无 |
 
 `v5.0.0` 已删除的旧顶层 extras 名称和旧转发头也继续保持 removed：
@@ -90,7 +146,7 @@ perl -pi -e 's/\bsalias::OrderedMpmcChannel\b/salias::Channel<salias::Mode::Orde
 和 `Error::SequenceExhausted` 名称也随 LatestByKey 删除；枚举数值 10/11 保持空洞，剩余错误码数值
 不变。应用应自行定义所需的错误与同步策略，不要把核心 Channel 的背压语义当作 extras 的兼容替代。
 
-### 2.3 直接 latest 工厂（v5.0.0）
+### 直接 latest 工厂（v5.0.0）
 
 直接 `Channel<salias::Mode::LatestMpmc>` 的 `create()` / `connect()` 已关闭。raw 和 typed latest
 都必须使用 `LatestMpmcChannel`：
@@ -102,42 +158,3 @@ perl -pi -e 's/\bsalias::OrderedMpmcChannel\b/salias::Channel<salias::Mode::Orde
 
 typed 用户必须保留第三个 `Schema` 模板参数。不能为了减少类型而改为 raw payload；该 wrapper
 继续校验 schema ID、版本、payload 大小、固定容量和水位，并保留背压、动态订阅和故障语义。
-
-## 3. 版本、弃用与回滚策略
-
-- `v4.1.0` 是旧快捷入口最后一个带弃用提示的已发布 tag。
-- `v5.0.0` 删除四个 raw 别名、九个顶层 extras 名称和三个旧转发头。
-- `v6.0.0` 是新的 breaking release，永久删除九个规范 extras 类型及其 header、target/component、
-  module、测试和 benchmark。该决定由仓库负责人于 2026-10-31 确认，以维护成本为主要依据，不依赖
-  未采集的仓库外使用数据。
-- 不提供 v6 弃用窗口。需要这些能力的应用必须停留在 `v5.0.0` 或自行迁移；回滚整个发布可回到
-  `v5.0.0`，但 wire protocol 和通道版本在 v5/v6 间未变，回滚 API/打包层不要求修改已有共享内存布局。
-
-## 4. 仓库外证据边界
-
-按负责人决定，没有扫描或下载仓库外源码消费方，也不声称其调用量、迁移成本或私有仓库零使用。
-`doc/api/channel-api-downstream-evidence.md`、`channel-api-phase0-evidence.json` 和签署材料仍属于
-仓库外证据缺口并标记为阻塞，不能用本次仓库内验证替代。
-
-## 5. 验证与剩余门禁
-
-本次 v6 发布已由以下仓库内门禁验证：
-
-- Release CTest 23/23、ASan/UBSan CTest 22/22、TSan CTest 22/22 覆盖通用 Channel、
-  `FixedChannel`、Latest、版本一致性、安装消费和故障语义。
-- `test/api/removed_api_contract_test.cpp` 用 `__has_include` 锁定 extras umbrella、三个专项头、
-  三个旧转发头和旧 detail header 均不可见。
-- `tools/check_channel_api.py` 对旧快捷入口、旧 extras 名称和 `salias::extras::*` 规范名称执行逐个
-  真实编译失败断言，并检查 extras header/module/target 均不存在。
-- `test/mcpp/core_import.cpp` 与 `test/mcpp/import.cpp` 只消费 `import salias;`；header probe 不再
-  包含 extras；安装消费测试只安装 `core` component。
-- `tools/check_channel_api.py` 校验 manifest、core module、umbrella、安装面、文档和反向契约一致。
-- API 冻结基线绑定 `v6.2.1`，覆盖删除后的公开/安装文件和聚合 SHA-256；v6.2.0 仅更新包版本
-  元数据，公开 API 面未变化，说明见
-  [Channel API 冻结基线](../api/channel-api-freeze.md)。
-
-删除前后的影响已以“热路径未修改 + 二进制符号差异 + 短时 channel benchmark”验证：核心归档
-symbol 集合一致，两套 benchmark 可执行文件的代码/数据段一致，104M 条消息全量校验通过；由于两臂
-代码相同，不据此宣称性能改善或退化。执行记录见
-[v6 维护收敛计划](../plans/2026-10-31-salias-v6-extras-removal.md)。Phase 0 未采集的仓库外使用证据
-仍是独立审计缺口，不能被解释为全局零使用。

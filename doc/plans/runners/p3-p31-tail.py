@@ -39,8 +39,7 @@ def run(args):
               ROOT / "tools/hft_acceptance/acceptance.cpp",
               *sorted((ROOT / "src").rglob("*.hpp")),
               *sorted((ROOT / "src").rglob("*.cpp")),
-              ROOT / "build/release/src/salias/libsalias.a",
-              ROOT / "build/release/src/core/libsalias_core.a"]
+              ROOT / "mcpp.toml", ROOT / "build.mcpp", args.client]
     manifest = {
         "protocol": PROTOCOL, "started_at": datetime.now().astimezone().isoformat(),
         "client": str(args.client), "client_sha256": digest(args.client),

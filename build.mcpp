@@ -1,0 +1,38 @@
+#include <algorithm>
+#include <filesystem>
+#include <string>
+#include <string_view>
+
+import mcpp;
+
+int main() {
+  namespace fs = std::filesystem;
+  if (mcpp::has_feature("ipc") && std::string_view(mcpp::target_os()) != "linux") {
+    mcpp::warning("The IPC comparison programs require Linux.");
+    return 1;
+  }
+  const fs::path root = mcpp::manifest_dir();
+  const auto ascii = [](const fs::path& path) {
+    return std::ranges::none_of(path.native(), [](unsigned char ch) { return ch >= 128; });
+  };
+  if (std::string_view(mcpp::compiler()) != "gcc" || ascii(root)) {
+    mcpp::cxxflag(("-iquote" + root.string()).c_str());
+    return 0;
+  }
+
+  // GCC 16 的模块扫描器无法解析含非 ASCII 字符的 INCLUDE-TRANSLATE 请求。
+  // 自身构建从 target/<triple>/<fingerprint> 使用相对路径。作为路径依赖时，
+  // 使用 mcpp 给本包分配的缓存目录，保持模块和头文件两种用法都可用。
+  fs::path prefix = mcpp::out_dir();
+  if (ascii(prefix)) {
+    fs::create_directories(prefix);
+    prefix /= "local-sources";
+    if (!fs::is_symlink(prefix)) fs::create_directory_symlink(root, prefix);
+    if (fs::read_symlink(prefix) != root) return 1;
+  } else {
+    prefix = "../../..";
+  }
+  for (const auto* dir : {"src/salias/include", "src", "."}) {
+    mcpp::cxxflag(("-Wp,-iquote," + (prefix / dir).string()).c_str());
+  }
+}

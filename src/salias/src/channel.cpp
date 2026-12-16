@@ -27,7 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <cctype>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -49,7 +49,7 @@
 #include "core/platform/monotonic_clock.hpp"
 #include "core/platform/asymmetric_fence.hpp"
 #include "core/ring/magic_ring.hpp"
-#include "shm_util.hpp"
+#include "salias/src/shm_util.hpp"
 
 namespace salias {
 /// @brief salias 顶层命名空间，聚合公共 API（channel/publisher/subscriber）及其实现细节。
@@ -58,7 +58,7 @@ namespace {
 /// @brief 匿名命名空间，仅本翻译单元可见的具名通道辅助类型与函数。
 
 inline constexpr std::uint32_t kNamedMagic = 0x53414C43u;  // ASCII "SALC"，校验控制段归属。
-inline constexpr std::uint32_t kNamedVersion = 15;  // schema 元数据协议版本，connect 须严格匹配。
+inline constexpr std::uint32_t kNamedVersion = 16;  // schema 元数据协议版本，connect 须严格匹配。
 inline constexpr std::size_t kControlSize = 16u * 1024u;  // 控制段固定 16 KiB。
 inline constexpr std::size_t kCacheLineGuard = 128;  // 双 cache line 填充宽度，规避伪共享。
 inline constexpr std::size_t kMaxProducers = 16;  // 单 channel 最大 producer 数。
@@ -66,8 +66,9 @@ inline constexpr std::size_t kMaxConsumers = 8;   // 单 channel 最大 consumer
 // 非法端点哨兵值，用于标记未分配或无效的 producer/consumer id。
 inline constexpr std::uint32_t kInvalidEndpoint = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint64_t kDeadProcessStartToken = std::numeric_limits<std::uint64_t>::max();
-// 发布窗口下限（字节）：非 0 窗口须不小于一页，避免小于一次 poll 批量导致长期回压。
-inline constexpr std::size_t kMinPublicationWindow = 4096;
+inline constexpr std::size_t kLowLatencyWindow = 8192;
+inline constexpr std::uint32_t kReady = 1;
+inline constexpr std::uint32_t kRetired = 2;
 
 /// @brief 具名 ring 的后端存储类型。
 /// @details PosixShm 使用 shm_open 共享内存；Hugetlbfs 使用挂载在 hugetlbfs 的普通文件，
@@ -137,10 +138,10 @@ struct alignas(kCacheLineGuard) NamedProducerSlot {
 };
 
 /// @brief 控制段布局，固定 16 KiB，跨进程共享，存放 channel 元数据与全部 producer/consumer 游标。
-/// @details 所有计数器按 cache line 对齐：global_sequence、next_producer 等热字段各自独占一条
+/// @details 所有计数器按 cache line 对齐：global_sequence、producer_slots 等热字段各自独占一条
 /// cache line，避免多核并发读写引发 false sharing。ready 字段配合 acquire/release 内存序，
 /// 作为创建端发布、连接端等待的同步点。不变式：magic/version 由创建端写入且此后不变；
-/// ready 由 0→1 单调翻转一次。
+/// ready 从新建共享段的零值变为 kReady，移除名称前改为 kRetired。
 struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t magic = 0;     ///< 魔数 "SALC"，校验控制段归属。
   std::uint32_t version = 0;   ///< 布局版本号，connect 端必须严格匹配。
@@ -148,11 +149,11 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t flags = 0;     ///< 后端/huge page 编码标志位。
   std::uint64_t capacity = 0;  ///< 单 ring 字节容量（2 的幂且页对齐）。
   std::uint64_t fixed_payload_size = 0;  ///< 0 表示变长 payload；非零时接收路径使用定长帧。
-  std::uint32_t ready = 0;  ///< 就绪标志：创建端置 1（release），连接端等 1（acquire）。
+  std::uint32_t ready;  ///< 就绪标志：创建端置 1（release），连接端等 1（acquire）。
   std::uint32_t wait_word = 0;           ///< 等待策略唤醒字（wait strategy 回填）。
   std::uint32_t notification_enabled = 0;  ///< Adaptive 通知 sticky 开关。
-  std::uint64_t publication_window = 0;  ///< 发布流控窗口（0 表示不限流）。
-  std::uint32_t high_watermark_percent = 90;      ///< 丢旧模式的保留水位比例。
+  std::uint64_t publication_window = 0;  ///< 发布流控窗口（0 表示用 Latest 保留水位）。
+  std::uint32_t high_watermark_percent = 0;      ///< 丢旧模式的保留水位比例。
   std::uint64_t publication_window_messages = 0;  ///< 每 producer ring 的消息数窗口。
   std::uint64_t registration_gate = 0;            ///< 注册订阅者时暂时阻止新 claim。
   std::uint64_t registration_gate_process_start = 0;  ///< gate 所有者进程启动标识。
@@ -160,10 +161,11 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t schema_version = 0;       ///< 应用显式递增的 wire schema 版本。
   std::uint32_t schema_flags = 0;         ///< bit 0 表示绑定了固定消息 schema。
   std::uint8_t claim_fence_protocol = 0;  ///< claim 屏障协议（0=seq_cst，1=membarrier）。
-  std::byte pad[kCacheLineGuard - 97]{};  ///< 头部填充，隔离后续热字段。
+  Profile profile = Profile::Throughput;
+  std::byte pad[2 * kCacheLineGuard - 106]{};  ///< 头部填充，隔离后续热字段。
 
   alignas(kCacheLineGuard) std::uint64_t global_sequence = 0;  ///< 全局单调序列号。
-  alignas(kCacheLineGuard) std::uint32_t next_producer = 0;  ///< 下一个待分配 producer id。
+  alignas(kCacheLineGuard) std::uint32_t producer_slots = 0;  ///< 已占用的发布槽位图。
   alignas(kCacheLineGuard) std::uint32_t num_producers = 0;  ///< 预设 producer 总数。
   alignas(kCacheLineGuard) std::uint32_t next_consumer = 0;  ///< 下一个待分配 consumer id。
   alignas(kCacheLineGuard) std::uint32_t num_consumers = 0;  ///< 预设 consumer 总数。
@@ -180,7 +182,7 @@ static_assert(sizeof(NamedConsumerSlot) == 64);
 static_assert(sizeof(NamedConsumerCursorSlot) == 64);
 static_assert(sizeof(NamedProducerSlot) == 2 * kCacheLineGuard + 64 * kMaxConsumers);
 static_assert(sizeof(NamedControl) <= kControlSize);
-// 协议升级（v14→v15）只在内联填充区里新增 claim_fence_protocol，控制段尺寸与
+// 协议 16 在控制段填充区增加 profile，控制段尺寸与
 // global_sequence 等热字段的偏移必须保持逐字节不变，避免引入任何布局效应。
 static_assert(sizeof(NamedControl) == 14'208);
 static_assert(offsetof(NamedControl, global_sequence) == 2 * kCacheLineGuard);
@@ -243,9 +245,10 @@ static_assert(offsetof(NamedControl, schema_id) == 88);
 static_assert(offsetof(NamedControl, schema_version) == 96);
 static_assert(offsetof(NamedControl, schema_flags) == 100);
 static_assert(offsetof(NamedControl, claim_fence_protocol) == 104);
-static_assert(offsetof(NamedControl, pad) == 105);
+static_assert(offsetof(NamedControl, profile) == 105);
+static_assert(offsetof(NamedControl, pad) == 106);
 static_assert(offsetof(NamedControl, global_sequence) == 256);
-static_assert(offsetof(NamedControl, next_producer) == 384);
+static_assert(offsetof(NamedControl, producer_slots) == 384);
 static_assert(offsetof(NamedControl, num_producers) == 512);
 static_assert(offsetof(NamedControl, next_consumer) == 640);
 static_assert(offsetof(NamedControl, num_consumers) == 768);
@@ -254,7 +257,7 @@ static_assert(offsetof(NamedControl, consumer_sequences) == 1408);
 static_assert(offsetof(NamedControl, producers) == 1920);
 
 static_assert(kNamedMagic == 0x53414C43u);
-static_assert(kNamedVersion == 15);
+static_assert(kNamedVersion == 16);
 static_assert(kControlSize == 16'384);
 static_assert(kMaxProducers == 16);
 static_assert(kMaxConsumers == 8);
@@ -276,35 +279,48 @@ inline constexpr bool kFanout =
 template <Mode M>
 inline constexpr bool kDropOldest = M == Mode::LatestMpmc;
 
-/// @brief 校验具名 channel 名称合法性，仅允许字母数字与 -_. 且长度在 [1,128]。
-/// @param name 待校验的名称。
-/// @return 合法返回 true。
-bool is_valid_channel_name(std::string_view name) noexcept {
-  if (name.empty() || name.size() > 128) {
-    return false;
-  }
-  for (const unsigned char character : name) {
-    if (std::isalnum(character) == 0 && character != '-' && character != '_' && character != '.') {
-      return false;
-    }
-  }
-  return true;
+// 协议由创建者选定，连接者校验有效窗口后复用它。低延迟环始终保留一个空帧头。
+bool valid_profile(Profile profile) noexcept {
+  return profile == Profile::Throughput || profile == Profile::LowLatency;
 }
 
-/// @brief 判断 value 是否为 2 的幂。
-/// @details ring 容量必须为 2 的幂，以便用位与（而非取模）完成序列号到槽位的映射。
-bool is_power_of_two(std::size_t value) noexcept {
-  return value != 0 && (value & (value - 1)) == 0;
+std::uint64_t effective_window(std::uint64_t window, std::uint64_t capacity,
+                               Profile profile) noexcept {
+  if (window != 0) return window;
+  if (profile == Profile::Throughput) return capacity;
+  if (capacity <= frame::kHeaderSize) return 0;
+  return std::min<std::uint64_t>(capacity - frame::kHeaderSize, kLowLatencyWindow);
 }
 
-// 发布窗口合法性：0 表示不限流；非 0 时必须落在 [一页, capacity] 之内。
-bool is_valid_publication_window(std::uint64_t window, std::uint64_t capacity) noexcept {
-  return window == 0 || (window >= kMinPublicationWindow && window <= capacity);
+bool is_valid_publication_window(std::uint64_t window, std::uint64_t capacity,
+                                 Profile profile) noexcept {
+  if (!valid_profile(profile) || capacity < frame::kHeaderSize) return false;
+  const auto available = profile == Profile::LowLatency ? capacity - frame::kHeaderSize : capacity;
+  return window >= frame::kHeaderSize && window <= available;
 }
 
 /// 丢旧水位为容量的静态百分比，必须落在 [1, 100]。
 bool is_valid_high_watermark_percent(std::uint32_t percent) noexcept {
   return percent >= 1 && percent <= 100;
+}
+
+// 先除后乘，避免容量与水位相乘时溢出。
+std::size_t retention_bytes(std::size_t capacity, std::uint32_t percent) noexcept {
+  return (capacity / 100) * percent + (capacity % 100) * percent / 100;
+}
+
+// 固定类型至少要能发送一条不带 TTL 的消息。带 TTL 的额外开销留到发送时检查。
+template <Mode M>
+bool valid_frame_budget(std::size_t capacity, std::uint64_t window, std::uint32_t watermark,
+                        Profile profile, std::uint32_t payload_size) noexcept {
+  if constexpr (kDropOldest<M>) {
+    return window == 0 && profile == Profile::Throughput &&
+           is_valid_high_watermark_percent(watermark) &&
+           frame::frame_len(payload_size) <= retention_bytes(capacity, watermark);
+  } else {
+    return watermark == 0 && is_valid_publication_window(window, capacity, profile) &&
+           frame::frame_len(payload_size) <= window;
+  }
 }
 
 /// @brief 读取指定进程启动标识，避免仅凭 PID 将复用后的新进程误认为旧订阅者。
@@ -397,7 +413,7 @@ bool is_valid_ring_capacity(std::uint64_t capacity) noexcept {
     return false;
   }
   const auto size = static_cast<std::size_t>(capacity);
-  if (!is_power_of_two(size) || size > std::numeric_limits<std::size_t>::max() / 2) {
+  if (!std::has_single_bit(size) || size > std::numeric_limits<std::size_t>::max() / 2) {
     return false;
   }
   const long page_size = ::sysconf(_SC_PAGESIZE);
@@ -425,7 +441,7 @@ platform::HugePage to_platform_huge_page(HugePage huge) noexcept {
 /// @return 容量整除页大小返回 true。
 bool is_valid_huge_capacity(std::size_t capacity, HugePage huge) noexcept {
   const std::size_t page_size = shm_detail::huge_page_size(huge);
-  return page_size == 0 || capacity % page_size == 0;
+  return huge == HugePage::None || (page_size != 0 && capacity % page_size == 0);
 }
 
 /// @brief 构造控制段的 POSIX 共享内存名称（/salias-<name>-ctl）。
@@ -486,7 +502,9 @@ class ControlMapping {
     if (fd < 0) {
       return std::unexpected(Error::PlatformFail);
     }
-    return map_fd(fd);
+    auto result = map_fd(fd);
+    if (!result) static_cast<void>(::shm_unlink(name.c_str()));
+    return result;
   }
 
   /// @brief 以连接者身份打开并映射已存在的控制段。
@@ -569,7 +587,7 @@ class ControlMapping {
   int fd_ = -1;                ///< 文件描述符，-1 表示无效。
 };
 
-/// @brief 将 flow 层错误映射为公共 API 层 Error。
+/// @brief 将 通道层错误映射为公共 API 层 Error。
 Error map_publish_error(channel::PublishError error) noexcept {
   switch (error) {
     case channel::PublishError::Ok:
@@ -635,22 +653,16 @@ Result<ring::MagicRing> map_ring_from_fd(int fd, std::size_t capacity, HugePage 
   return std::move(ring).value();
 }
 
-/// @brief 以创建者身份新建并映射某 producer 的 ring（PosixShm 或 hugetlbfs）。
-/// @param public_name hugetlbfs 公开名。
-/// @param shm_name PosixShm 名称。
-/// @param capacity ring 容量。
-/// @param spec 后端与 huge page 规格。
-/// @retval MagicRing 成功。
-/// @retval Error::PlatformFail 创建失败。
-Result<ring::MagicRing> create_named_ring(std::string_view public_name, const std::string& shm_name,
-                                          std::size_t capacity, NamedRingSpec spec) {
-  const int fd = spec.backend == NamedRingBackend::Hugetlbfs
-                     ? shm_detail::create_sized_file(huge_ring_path(public_name), capacity)
-                     : shm_detail::create_sized_shm(shm_name, capacity);
-  if (fd < 0) {
-    return std::unexpected(Error::PlatformFail);
-  }
-  return map_ring_from_fd(fd, capacity, spec.huge);
+/// 创建失败时只回收本次独占创建的名称。路径在创建前准备好，回滚不分配内存。
+Result<ring::MagicRing> create_named_ring(const std::string& path, std::size_t capacity,
+                                         NamedRingSpec spec) noexcept {
+  const bool huge = spec.backend == NamedRingBackend::Hugetlbfs;
+  const int fd = huge ? shm_detail::create_sized_file(path, capacity)
+                      : shm_detail::create_sized_shm(path, capacity);
+  if (fd < 0) return std::unexpected(Error::PlatformFail);
+  auto ring = map_ring_from_fd(fd, capacity, spec.huge);
+  if (!ring) shm_detail::unlink_by_backend(path, huge);
+  return ring;
 }
 
 /// @brief 以连接者身份打开已存在的某 producer ring 并映射。
@@ -684,7 +696,9 @@ Result<ControlMapping> open_control_when_ready(const std::string& name) {
       auto mapping = std::move(opened).value();
       NamedControl* control = mapping.control();
       for (int ready_attempt = 0; ready_attempt < 100000; ++ready_attempt) {
-        if (std::atomic_ref<std::uint32_t>(control->ready).load(std::memory_order_acquire) == 1) {
+        const auto status = std::atomic_ref(control->ready).load(std::memory_order_acquire);
+        if (status == kRetired) return std::unexpected(Error::NotFound);
+        if (status == kReady) {
           return mapping;
         }
         std::this_thread::yield();
@@ -724,13 +738,10 @@ typename SharedChannel<M>::SharedControl make_shared_control(NamedControl& contr
   shared.num_consumers = &control.num_consumers;
   shared.is_process_alive = is_registered_process_alive;
   shared.publication_window = control.publication_window;
+  shared.publish_in_header = control.profile == Profile::LowLatency;
   shared.publication_window_messages = control.publication_window_messages;
   if constexpr (kDropOldest<M>) {
-    const std::size_t capacity = static_cast<std::size_t>(control.capacity);
-    const std::size_t percent = control.high_watermark_percent;
-    const std::size_t whole = (capacity / 100) * percent;
-    const std::size_t fraction = ((capacity % 100) * percent) / 100;
-    shared.retention_capacity = std::max<std::size_t>(1, whole + fraction);
+    shared.retention_capacity = retention_bytes(control.capacity, control.high_watermark_percent);
   }
   shared.consumer_sequences.reserve(control.num_consumers);
   for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
@@ -787,7 +798,7 @@ std::vector<typename SharedChannel<M>::ProducerSharedState> make_producer_states
 }
 
 /// @brief 具名 channel 的运行时状态：持有控制段映射、底层 channel 与共享段名称，负责清理。
-/// @details owns_names_ 区分创建者（析构时 unlink 共享段）与连接者（仅 munmap）；
+/// @details owner_pid_ 区分创建者（析构时 unlink 共享段）与连接者（仅 munmap）；
 /// hugetlbfs_ 决定 ring 清理走 unlink 还是 shm_unlink。仅 move 语义。
 /// @tparam M channel 模式。
 template <Mode M>
@@ -852,7 +863,7 @@ class NamedChannelState {
         channel_(std::move(channel)),
         control_name_(std::move(control_name)),
         ring_names_(std::move(ring_names)),
-        owns_names_(owns_names),
+        owner_pid_(owns_names ? ::getpid() : 0),
         hugetlbfs_(hugetlbfs) {}
 
   NamedChannelState(NamedChannelState&& other) noexcept
@@ -860,7 +871,7 @@ class NamedChannelState {
         channel_(std::move(other.channel_)),
         control_name_(std::move(other.control_name_)),
         ring_names_(std::move(other.ring_names_)),
-        owns_names_(std::exchange(other.owns_names_, false)),
+        owner_pid_(std::exchange(other.owner_pid_, 0)),
         hugetlbfs_(other.hugetlbfs_) {}
 
   NamedChannelState& operator=(NamedChannelState&& other) noexcept {
@@ -870,7 +881,7 @@ class NamedChannelState {
       channel_ = std::move(other.channel_);
       control_name_ = std::move(other.control_name_);
       ring_names_ = std::move(other.ring_names_);
-      owns_names_ = std::exchange(other.owns_names_, false);
+      owner_pid_ = std::exchange(other.owner_pid_, 0);
       hugetlbfs_ = other.hugetlbfs_;
     }
     return *this;
@@ -916,6 +927,12 @@ class NamedChannelState {
     return control == nullptr ? 0 : static_cast<std::size_t>(control->capacity);
   }
 
+  Profile profile() const noexcept { return control_.control()->profile; }
+
+  std::size_t publication_window() const noexcept {
+    return static_cast<std::size_t>(control_.control()->publication_window);
+  }
+
   std::uint32_t high_watermark_percent() const noexcept {
     const NamedControl* control = control_.control();
     return control == nullptr || control->mode != static_cast<std::uint32_t>(Mode::LatestMpmc)
@@ -923,23 +940,30 @@ class NamedChannelState {
                : control->high_watermark_percent;
   }
 
-  /// @brief 跨进程原子分配一个 producer id，耗尽则返回 nullopt。
-  /// @retval std::optional<producer_id> 成功分配。
-  /// @retval std::nullopt 超出 num_producers 上限。
-  /// @note 使用 acq_rel（获取/释放语义）的 fetch_add，确保各 producer 看到一致的递增次序。
+  /// 通过共享位图取得第一个空闲发布槽，与上一个所有者的 release 配对。
   std::optional<std::uint32_t> acquire_producer_id() noexcept {
     NamedControl* control = control_.control();
-    const std::uint32_t producer_id = std::atomic_ref<std::uint32_t>(control->next_producer)
-                                          .fetch_add(1, std::memory_order_acq_rel);
-    if (producer_id >= control->num_producers) {
-      return std::nullopt;
+    auto slots = std::atomic_ref(control->producer_slots);
+    const auto mask = (1u << control->num_producers) - 1;
+    auto busy = slots.load(std::memory_order_relaxed);
+    while (const auto available = ~busy & mask) {
+      const auto id = std::countr_zero(available);
+      if (slots.compare_exchange_weak(busy, busy | (1u << id), std::memory_order_acq_rel,
+                                      std::memory_order_relaxed)) {
+        auto& producer = control->producers[id];
+        const auto pid = static_cast<std::uint32_t>(::getpid());
+        std::atomic_ref(producer.producer_pid).store(pid, std::memory_order_relaxed);
+        std::atomic_ref(producer.producer_process_start)
+            .store(process_start_token(pid), std::memory_order_release);
+        return id;
+      }
     }
-    auto& producer = control->producers[producer_id];
-    const auto pid = static_cast<std::uint32_t>(::getpid());
-    std::atomic_ref<std::uint32_t>(producer.producer_pid).store(pid, std::memory_order_relaxed);
-    std::atomic_ref<std::uint64_t>(producer.producer_process_start)
-        .store(process_start_token(pid), std::memory_order_release);
-    return producer_id;
+    return std::nullopt;
+  }
+
+  void release_producer(std::uint32_t id) noexcept {
+    std::atomic_ref(control_.control()->producer_slots)
+        .fetch_and(~(1u << id), std::memory_order_release);
   }
 
   Result<ConsumerRegistration> acquire_consumer(SubscriptionPolicy policy) noexcept {
@@ -1214,21 +1238,22 @@ class NamedChannelState {
 
   /// @brief 创建者析构时清理全部共享段（控制段 + 各 ring），连接者不清理。
   void cleanup() noexcept {
-    if (!owns_names_) {
+    if (owner_pid_ == 0 || owner_pid_ != ::getpid()) {
       return;
     }
-    static_cast<void>(::shm_unlink(control_name_.c_str()));
+    std::atomic_ref(control_.control()->ready).store(kRetired, std::memory_order_release);
     for (const auto& ring_name : ring_names_) {
       shm_detail::unlink_by_backend(ring_name, hugetlbfs_);
     }
-    owns_names_ = false;
+    static_cast<void>(::shm_unlink(control_name_.c_str()));
+    owner_pid_ = 0;
   }
 
   ControlMapping control_;
   SharedChannel<M> channel_;
   std::string control_name_;
   std::vector<std::string> ring_names_;
-  bool owns_names_ = false;
+  pid_t owner_pid_ = 0;
   bool hugetlbfs_ = false;
 };
 
@@ -1240,18 +1265,21 @@ class NamedChannelState {
 /// @note 任意 ring 创建失败时回滚已建段；最后以 release 内存序写 ready=1 唤醒连接端。
 template <Mode M>
 Result<NamedChannelState<M>> create_named_state(const Config& config,
-                                                detail::SchemaDescriptor schema) {
-  // Ordered 模式每个 producer 独立序列号域，故序列号域数等于 producer 数；FIFO 共享一域。
+                                                detail::SchemaDescriptor schema,
+                                                std::size_t capacity, std::uint32_t watermark) {
+  // Ordered 共用全局序号，其他环可同时领先。FIFO 仅需对比本环的序号。
   const std::uint32_t sequence_domains =
       kOrdering<M> == channel::Order::Ordered ? config.num_producers : 1;
-  if (!is_valid_channel_name(config.name) || config.mode != M ||
-      !is_valid_ring_capacity(config.capacity) || config.num_producers == 0 ||
+  const auto window = kDropOldest<M>
+                          ? config.publication_window
+                          : effective_window(config.publication_window, capacity, config.profile);
+  if (!shm_detail::valid_name(config.name) ||
+      !is_valid_ring_capacity(capacity) || config.num_producers == 0 ||
       config.num_producers > kMaxProducers || config.num_consumers == 0 ||
       config.num_consumers > kMaxConsumers || (!kFanout<M> && config.num_consumers != 1) ||
-      !is_valid_publication_window(config.publication_window, config.capacity) ||
-      (kDropOldest<M> && (!is_valid_high_watermark_percent(config.high_watermark_percent) ||
-                          config.publication_window != 0)) ||
-      !channel::hybrid_detail::sequence_low_window_fits(sequence_domains, config.capacity)) {
+      !valid_frame_budget<M>(capacity, window, watermark, config.profile, schema.payload_size) ||
+      !channel::hybrid_detail::sequence_low_window_fits(
+          sequence_domains, kDropOldest<M> ? capacity : window)) {
     return std::unexpected(Error::BadConfig);
   }
 
@@ -1285,7 +1313,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
       const std::string shm_name = ring_shm_name(config.name, producer_id);
       const std::string public_name = ring_public_name(config.name, producer_id);
       std::string cleanup_name = ring_cleanup_name(public_name, shm_name, ring_spec);
-      auto ring = create_named_ring(public_name, shm_name, config.capacity, ring_spec);
+      auto ring = create_named_ring(cleanup_name, capacity, ring_spec);
       if (!ring) {
         cleanup_created_names();
         return std::unexpected(ring.error());
@@ -1294,23 +1322,27 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
       rings.push_back(std::move(ring).value());
     }
 
-    NamedControl* control = control_mapping->control();
-    std::construct_at(control);  // placement-new 初始化控制段为默认值。
+    // 新建段已由系统零填充。不要非原子覆盖正在被连接进程轮询的 ready。
+    auto* control = ::new (control_mapping->control()) NamedControl;
     // 写入 channel 元数据；随后以 release 写 ready，对连接端形成发布屏障。
     control->magic = kNamedMagic;
     control->version = kNamedVersion;
     control->mode = static_cast<std::uint32_t>(M);
     control->flags = shm_detail::encode_huge_flags(config.huge);
-    control->capacity = config.capacity;
+    control->capacity = capacity;
     control->fixed_payload_size = schema.payload_size;
     control->schema_id = schema.schema_id;
     control->schema_version = schema.version;
     control->schema_flags = schema.typed ? 1u : 0u;
     control->num_producers = config.num_producers;
     control->num_consumers = config.num_consumers;
-    control->publication_window = config.publication_window;
+    control->profile = config.profile;
+    control->publication_window = window;
+    if (config.profile == Profile::LowLatency) {
+      for (auto& ring : rings) channel::hybrid_detail::initialize_stop(ring, 0);
+    }
     control->publication_window_messages = config.publication_window_messages;
-    control->high_watermark_percent = config.high_watermark_percent;
+    control->high_watermark_percent = watermark;
     // claim 屏障协议在 ready=1 之前写入，此后不可变。
     control->claim_fence_protocol =
         static_cast<std::uint8_t>(platform::fence::select_channel_protocol());
@@ -1318,7 +1350,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
     SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
                              make_shared_control<M>(*control));
     // release 写 ready=1：与 open_control_when_ready 的 acquire 读配对，保证元数据可见。
-    std::atomic_ref<std::uint32_t>(control->ready).store(1, std::memory_order_release);
+    std::atomic_ref(control->ready).store(kReady, std::memory_order_release);
     return NamedChannelState<M>(std::move(control_mapping).value(), std::move(channel),
                                 std::move(control_name), std::move(cleanup_names), true,
                                 ring_spec.backend == NamedRingBackend::Hugetlbfs);
@@ -1338,7 +1370,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
 template <Mode M>
 Result<NamedChannelState<M>> connect_named_state(std::string_view name,
                                                  detail::SchemaDescriptor schema) {
-  if (!is_valid_channel_name(name)) {
+  if (!shm_detail::valid_name(name)) {
     return std::unexpected(Error::BadConfig);
   }
   const std::string control_name = control_shm_name(name);
@@ -1367,10 +1399,10 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
       !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
       control->num_producers > kMaxProducers || control->num_consumers == 0 ||
       control->num_consumers > kMaxConsumers || (!kFanout<M> && control->num_consumers != 1) ||
-      !is_valid_publication_window(control->publication_window, control->capacity) ||
-      (kDropOldest<M> && (!is_valid_high_watermark_percent(control->high_watermark_percent) ||
-                          control->publication_window != 0)) ||
-      !channel::hybrid_detail::sequence_low_window_fits(sequence_domains, control->capacity)) {
+      !valid_frame_budget<M>(control->capacity, control->publication_window,
+                             control->high_watermark_percent, control->profile, schema.payload_size) ||
+      !channel::hybrid_detail::sequence_low_window_fits(
+          sequence_domains, kDropOldest<M> ? control->capacity : control->publication_window)) {
     return std::unexpected(Error::BadConfig);
   }
   const auto ring_spec = named_ring_spec_from_flags(control->flags);
@@ -1393,6 +1425,10 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
     rings.push_back(std::move(ring).value());
   }
 
+  // 同名重建必须先退役旧控制段。禁止旧控制段与新映射混用。
+  if (std::atomic_ref(control->ready).load(std::memory_order_acquire) != kReady) {
+    return std::unexpected(Error::NotFound);
+  }
   SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
                            make_shared_control<M>(*control));
   return NamedChannelState<M>(std::move(control_mapping).value(), std::move(channel), control_name,
@@ -1406,8 +1442,9 @@ template <Mode M>
 struct ChannelTraits {
   using State = NamedChannelState<M>;  ///< 该模式对应的具名状态类型。
   /// @brief 创建具名 channel。
-  static Result<State> create(const Config& config, detail::SchemaDescriptor schema) {
-    return create_named_state<M>(config, schema);
+  static Result<State> create(const Config& config, detail::SchemaDescriptor schema,
+                              std::size_t capacity, std::uint32_t watermark) {
+    return create_named_state<M>(config, schema, capacity, watermark);
   }
   /// @brief 连接已存在的具名 channel。
   static Result<State> connect(std::string_view name, detail::SchemaDescriptor schema) {
@@ -1427,29 +1464,32 @@ struct ChannelState {
 };
 
 /// @brief publisher 端点：绑定 channel 状态与某 producer 的发送句柄。
-/// @details valid 标记 producer id 是否有效（kInvalidEndpoint 表示分配失败）。
+/// @details 未取得发布槽的临时端点在工厂内销毁。
 /// @tparam M channel 模式。
 template <Mode M>
 struct PublisherEndpoint {
   using Tx = decltype(std::declval<typename ChannelState<M>::State&>().tx(0));  ///< 发送句柄类型。
 
-  /// @brief 构造端点并立即获取发送句柄。
-  /// @param state_value channel 状态（共享所有权）。
-  /// @param producer_id 已分配的 producer id。
-  PublisherEndpoint(std::shared_ptr<ChannelState<M>> state_value,
-                    std::uint32_t producer_id) noexcept
-      : state(std::move(state_value)),
-        tx(state->channel.tx(producer_id)),
-        valid(producer_id != kInvalidEndpoint) {}
+  // make_shared 已分配完端点内存再取槽，构造剩余步骤均不抛异常。
+  explicit PublisherEndpoint(std::shared_ptr<ChannelState<M>> owner) noexcept
+      : state(std::move(owner)),
+        producer_id(state->channel.acquire_producer_id().value_or(kInvalidEndpoint)),
+        pid(::getpid()),
+        tx(state->channel.tx(producer_id)) {}
 
-  std::shared_ptr<ChannelState<M>> state;  ///< channel 状态，保活。
-  Tx tx;                                   ///< 发送句柄。
-  bool valid = false;                      ///< producer id 是否有效。
+  ~PublisherEndpoint() noexcept {
+    // 只有完整提交的最后一个副本能移交槽位。fork 子进程不得归还父进程的槽。
+    if (producer_id != kInvalidEndpoint && pid == ::getpid() && tx.all_committed()) {
+      state->channel.release_producer(producer_id);
+    }
+  }
+
+  std::shared_ptr<ChannelState<M>> state;
+  std::uint32_t producer_id;
+  pid_t pid;
+  Tx tx;
 };
 
-/// @brief subscriber 端点：绑定 channel 状态与某 consumer 的接收句柄。
-/// @details valid 标记 consumer id 是否有效（kInvalidEndpoint 表示分配失败）。
-/// @tparam M channel 模式。
 template <Mode M>
 struct SubscriberEndpoint {
   using Rx =
@@ -1462,13 +1502,11 @@ struct SubscriberEndpoint {
                      typename ChannelState<M>::State::ConsumerRegistration registration)
       : state(std::move(state_value)),
         registration(std::move(registration)),
-        rx(state->channel.rx(this->registration.consumer_id(), this->registration.token())),
-        valid(true) {}
+        rx(state->channel.rx(this->registration.consumer_id(), this->registration.token())) {}
 
   std::shared_ptr<ChannelState<M>> state;  ///< channel 状态，保活。
   typename ChannelState<M>::State::ConsumerRegistration registration;  ///< 注册槽 RAII 所有权。
   Rx rx;                                                               ///< 接收句柄。
-  bool valid = false;  ///< consumer id 是否有效。
 };
 
 /// @brief 构造 channel，接管共享状态。
@@ -1485,20 +1523,16 @@ template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config)
   requires(M != Mode::LatestMpmc)
 {
-  return create_with_schema(config, detail::kRawPayloadSchema);
+  return create_with_schema(config, detail::kRawPayloadSchema, config.capacity, 0);
 }
 
 template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
-    const Config& config, detail::SchemaDescriptor schema) {
+    const Config& config, detail::SchemaDescriptor schema, std::size_t capacity,
+    std::uint32_t watermark) {
   try {
-    if (config.name.empty() || !is_valid_ring_capacity(config.capacity) ||
-        !is_valid_huge_capacity(config.capacity, config.huge)) {
-      return std::unexpected(Error::BadConfig);
-    }
-    Config typed_config = config;
-    typed_config.mode = M;  // 强制模式与本模板实例一致。
-    auto named = ChannelTraits<M>::create(typed_config, schema);
+    if (!is_valid_huge_capacity(capacity, config.huge)) return std::unexpected(Error::BadConfig);
+    auto named = ChannelTraits<M>::create(config, schema, capacity, watermark);
     if (!named) {
       return std::unexpected(named.error());
     }
@@ -1534,12 +1568,17 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::connect_with_schema(
 }
 
 /// @brief 分配一个 producer 并返回其 Publisher。
-/// @return Publisher；若 producer id 耗尽则返回无效端点。
+/// @return 发布槽独占失败和内存分配失败均在取得端点时报告。
 template <Mode M>
-Publisher<M> Channel<M, RawPayloadSchema>::publisher() {
-  const std::uint32_t producer_id =
-      state_->channel.acquire_producer_id().value_or(kInvalidEndpoint);
-  return Publisher<M>(std::make_shared<PublisherEndpoint<M>>(state_, producer_id));
+Result<Publisher<M>> Channel<M, RawPayloadSchema>::publisher() noexcept {
+  if (!state_) return std::unexpected(Error::BadConfig);
+  try {
+    auto endpoint = std::make_shared<PublisherEndpoint<M>>(state_);
+    if (endpoint->producer_id == kInvalidEndpoint) return std::unexpected(Error::NoPublisherSlots);
+    return Publisher<M>(std::move(endpoint));
+  } catch (const std::bad_alloc&) {
+    return std::unexpected(Error::OutOfMemory);
+  }
 }
 
 /// @brief 查询共享控制块中进程仍存活的订阅注册数量。
@@ -1554,40 +1593,27 @@ std::size_t Channel<M, RawPayloadSchema>::capacity() const noexcept {
 }
 
 template <Mode M>
+Profile Channel<M, RawPayloadSchema>::profile() const noexcept {
+  return state_ ? state_->channel.profile() : Profile::Throughput;
+}
+
+template <Mode M>
+std::size_t Channel<M, RawPayloadSchema>::publication_window() const noexcept {
+  return state_ ? state_->channel.publication_window() : 0;
+}
+
+template <Mode M>
+bool Subscriber<M, RawPayloadSchema>::low_latency() const noexcept {
+  return endpoint_ && endpoint_->state->channel.profile() == Profile::LowLatency;
+}
+
+template <Mode M>
 std::uint32_t Channel<M, RawPayloadSchema>::high_watermark_percent() const noexcept {
   return state_ == nullptr ? 0 : state_->channel.high_watermark_percent();
 }
 
-/// @brief 分配一个 consumer 并返回其 Subscriber。
-/// @return Subscriber；若 consumer id 耗尽则返回无效端点。
 template <Mode M>
-Subscriber<M> Channel<M, RawPayloadSchema>::subscriber() {
-  constexpr auto default_policy =
-      M == Mode::LatestMpmc ? SubscriptionPolicy::DropOldest : SubscriptionPolicy::Reliable;
-  return subscriber(default_policy);
-}
-
-template <Mode M>
-Subscriber<M> Channel<M, RawPayloadSchema>::subscriber(SubscriptionPolicy policy) {
-  auto created = try_subscriber(policy);
-  if (!created) {
-    if (created.error() == Error::OutOfMemory) {
-      throw std::bad_alloc();
-    }
-    return Subscriber<M>{};
-  }
-  return std::move(*created);
-}
-
-template <Mode M>
-Result<Subscriber<M>> Channel<M, RawPayloadSchema>::try_subscriber() {
-  constexpr auto default_policy =
-      M == Mode::LatestMpmc ? SubscriptionPolicy::DropOldest : SubscriptionPolicy::Reliable;
-  return try_subscriber(default_policy);
-}
-
-template <Mode M>
-Result<Subscriber<M>> Channel<M, RawPayloadSchema>::try_subscriber(SubscriptionPolicy policy) {
+Result<Subscriber<M>> Channel<M, RawPayloadSchema>::subscribe(SubscriptionPolicy policy) noexcept {
   if (state_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
@@ -1614,7 +1640,7 @@ Publisher<M, RawPayloadSchema>::Publisher(std::shared_ptr<PublisherEndpoint<M>> 
 
 /// @brief 构造一个未提交的 claim，只记录发布端身份与 claim 句柄。
 /// @param owner 申请该 claim 的发布端；仅作身份令牌，不参与生命周期管理。
-/// @param claim 底层 flow 层返回的 claim（含 payload 区域与 producer id）。
+/// @param claim 底层 通道层返回的 claim（含 payload 区域与 producer id）。
 template <Mode M>
 PublishClaim<M, RawPayloadSchema>::PublishClaim(const PublisherEndpoint<M>* owner,
                                                 channel::Claim claim) noexcept
@@ -1661,22 +1687,14 @@ std::span<std::byte> PublishClaim<M, RawPayloadSchema>::payload() noexcept {
 /// @brief 提交由当前 Publisher 申请的 claim，将帧对外可见。
 /// @note 只比较发布端身份，不解引用 claim 中保存的指针；提交使用当前 Publisher 的端点。
 template <Mode M>
-void Publisher<M, RawPayloadSchema>::commit(PublishClaim<M, RawPayloadSchema>&& claim) noexcept {
-  if (claim.committed_ || claim.owner_ == nullptr) {
-    return;
-  }
-  // 跨 Publisher 提交会把预留位置交给另一个生产端；调试构建直接断言，发布构建拒绝。
-  if (claim.owner_ != endpoint_.get()) {
-    claim.mark_committed();
-    assert(false && "PublishClaim does not belong to this Publisher");
-    return;
-  }
-  if (endpoint_ == nullptr || !endpoint_->valid) {
-    claim.mark_committed();
-    return;
+Result<void> Publisher<M, RawPayloadSchema>::commit(
+    PublishClaim<M, RawPayloadSchema>&& claim) noexcept {
+  if (claim.committed_ || !endpoint_ || claim.owner_ != endpoint_.get()) {
+    return std::unexpected(Error::BadConfig);
   }
   endpoint_->tx.commit(claim.claim_);
   claim.mark_committed();
+  return {};
 }
 
 /// @brief 尝试申请指定长度的 payload 区域，返回调用方填充的 claim。
@@ -1684,12 +1702,11 @@ void Publisher<M, RawPayloadSchema>::commit(PublishClaim<M, RawPayloadSchema>&& 
 /// @retval PublishClaim 申请成功（需调用方填充后 commit）。
 /// @retval Error::MessageTooLarge 超出 uint32 上限。
 /// @retval Error::BadConfig 端点无效。
-/// @retval Error 转发自 flow 层（背压等）。
+/// @retval Error 转发自 通道层（背压等）。
 template <Mode M>
 Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim(
     std::size_t payload_len) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid ||
-      payload_len > std::numeric_limits<std::uint32_t>::max()) {
+  if (endpoint_ == nullptr || payload_len > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(payload_len > std::numeric_limits<std::uint32_t>::max()
                                ? Error::MessageTooLarge
                                : Error::BadConfig);
@@ -1704,8 +1721,7 @@ Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim(
 template <Mode M>
 Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim_for(
     std::size_t payload_len, std::chrono::nanoseconds ttl) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid ||
-      payload_len > std::numeric_limits<std::uint32_t>::max()) {
+  if (endpoint_ == nullptr || payload_len > std::numeric_limits<std::uint32_t>::max()) {
     return std::unexpected(payload_len > std::numeric_limits<std::uint32_t>::max()
                                ? Error::MessageTooLarge
                                : Error::BadConfig);
@@ -1721,26 +1737,26 @@ Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim_for(
   return PublishClaim<M>(endpoint_.get(), claim.value());
 }
 
-/// @brief 单帧零拷贝发布：拷贝 payload 后立即提交。
+/// @brief 单帧发布，复制 payload 后立即提交。
 /// @param payload 待发布数据。
-/// @retval bool 是否成功（背压时为 false）。
-/// @retval Error 端点无效或 flow 层错误。
+/// @return 成功返回空结果，背压返回 BackPressured。
+/// @retval Error 端点无效或 通道层错误。
 template <Mode M>
-Result<bool> Publisher<M, RawPayloadSchema>::offer(std::span<const std::byte> payload) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+Result<void> Publisher<M, RawPayloadSchema>::send(std::span<const std::byte> payload) noexcept {
+  if (endpoint_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
-  auto offered = endpoint_->tx.offer(payload);
-  if (!offered) {
-    return std::unexpected(map_publish_error(offered.error()));
+  auto result = endpoint_->tx.send(payload);
+  if (!result) {
+    return std::unexpected(map_publish_error(result.error()));
   }
-  return offered.value();
+  return {};
 }
 
 template <Mode M>
-Result<bool> Publisher<M, RawPayloadSchema>::offer_for(std::span<const std::byte> payload,
+Result<void> Publisher<M, RawPayloadSchema>::send_for(std::span<const std::byte> payload,
                                                        std::chrono::nanoseconds ttl) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+  if (endpoint_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
   if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
@@ -1750,122 +1766,69 @@ Result<bool> Publisher<M, RawPayloadSchema>::offer_for(std::span<const std::byte
   if (!deadline) {
     return std::unexpected(deadline.error());
   }
-  auto offered = endpoint_->tx.offer(payload, *deadline, true);
-  if (!offered) {
-    return std::unexpected(map_publish_error(offered.error()));
+  auto result = endpoint_->tx.send(payload, *deadline, true);
+  if (!result) {
+    return std::unexpected(map_publish_error(result.error()));
   }
-  return offered.value();
+  return {};
 }
 
-/// @brief 批量发布：等长帧走 claim_batch 单次提交，变长帧退化为逐帧 offer。
-/// @param payloads 多帧 payload 数组。
-/// @retval std::size_t 成功发布的帧数。
-/// @retval Error 全部失败时返回 flow 错误；部分成功时返回已发布帧数。
-/// @note 等长路径用 claim_batch 申请连续区域并 memcpy 各帧 payload（跳过帧头 kHeaderSize），
-/// 仅一次提交，显著降低 per-frame 开销；变长路径逐帧 offer。
 template <Mode M>
-Result<std::size_t> Publisher<M, RawPayloadSchema>::offer_batch(
+Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch(
     std::span<const std::span<const std::byte>> payloads) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
-    return std::unexpected(Error::BadConfig);
-  }
-  if (payloads.empty()) {
-    return std::size_t{0};
-  }
-  const std::size_t first_size = payloads.front().size();
-  bool uniform = true;  // 检测是否所有帧等长，以决定走批量优化路径。
-  for (const auto payload : payloads) {
-    if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(Error::MessageTooLarge);
-    }
-    uniform = uniform && payload.size() == first_size;
-  }
-  if (uniform) {
-    // 等长批量路径：一次性 claim 连续区域，逐帧 memcpy payload 后统一提交。
-    const std::uint32_t limit = payloads.size() > std::numeric_limits<std::uint32_t>::max()
-                                    ? std::numeric_limits<std::uint32_t>::max()
-                                    : static_cast<std::uint32_t>(payloads.size());
-    auto batch = endpoint_->tx.claim_batch(static_cast<std::uint32_t>(first_size), limit);
-    if (!batch) {
-      return std::unexpected(map_publish_error(batch.error()));
-    }
-    for (std::uint32_t index = 0; index < batch->frame_count; ++index) {
-      // 每帧在连续区域中的偏移 = 帧序号 * 帧长 + 帧头大小，跳过帧头写入 payload。
-      auto destination = batch->region.subspan(
-          static_cast<std::size_t>(index) * batch->frame_len + frame::kHeaderSize, first_size);
-      if (first_size != 0) {
-        std::memcpy(destination.data(), payloads[index].data(), first_size);
-      }
-    }
-    endpoint_->tx.commit_batch(batch.value());
-    return batch->frame_count;
-  }
-  // 变长路径：逐帧 offer；部分成功时返回已发布帧数而非错误。
-  std::size_t published = 0;
-  for (const auto payload : payloads) {
-    auto offered = endpoint_->tx.offer(payload);
-    if (!offered) {
-      return published == 0 ? Result<std::size_t>{std::unexpected(map_publish_error(offered.error()))}
-                            : Result<std::size_t>{published};
-    }
-    ++published;
-  }
-  return published;
+  return send_batch_impl(payloads, std::nullopt);
 }
 
 template <Mode M>
-Result<std::size_t> Publisher<M, RawPayloadSchema>::offer_batch_for(
+Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_for(
     std::span<const std::span<const std::byte>> payloads, std::chrono::nanoseconds ttl) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
-    return std::unexpected(Error::BadConfig);
-  }
   auto deadline = expiry_deadline(ttl);
-  if (!deadline) {
-    return std::unexpected(deadline.error());
-  }
-  if (payloads.empty()) {
-    return std::size_t{0};
-  }
+  if (!deadline) return std::unexpected(deadline.error());
+  return send_batch_impl(payloads, *deadline);
+}
 
-  const std::size_t first_size = payloads.front().size();
+// 两种批次都在申请前检查长度。整个批次只读取一次时钟，重试剩余消息由调用方决定。
+template <Mode M>
+Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
+    std::span<const std::span<const std::byte>> payloads,
+    std::optional<std::uint64_t> deadline) noexcept {
+  if (!endpoint_) return std::unexpected(Error::BadConfig);
+  if (payloads.empty()) return 0;
+
+  const auto size = payloads.front().size();
   bool uniform = true;
   for (const auto payload : payloads) {
-    if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
-      return std::unexpected(Error::MessageTooLarge);
-    }
-    uniform = uniform && payload.size() == first_size;
-  }
-  if (uniform) {
-    const std::uint32_t limit = payloads.size() > std::numeric_limits<std::uint32_t>::max()
-                                    ? std::numeric_limits<std::uint32_t>::max()
-                                    : static_cast<std::uint32_t>(payloads.size());
-    auto batch =
-        endpoint_->tx.claim_batch(static_cast<std::uint32_t>(first_size), limit, *deadline, true);
-    if (!batch) {
-      return std::unexpected(map_publish_error(batch.error()));
-    }
-    for (std::uint32_t index = 0; index < batch->frame_count; ++index) {
-      auto destination = batch->region.subspan(static_cast<std::size_t>(index) * batch->frame_len +
-                                                   frame::kHeaderSize + sizeof(std::uint64_t),
-                                               first_size);
-      if (first_size != 0) {
-        std::memcpy(destination.data(), payloads[index].data(), first_size);
-      }
-    }
-    endpoint_->tx.commit_batch(*batch);
-    return batch->frame_count;
+    if (!std::in_range<std::uint32_t>(payload.size())) return std::unexpected(Error::MessageTooLarge);
+    uniform = uniform && payload.size() == size;
   }
 
-  std::size_t published = 0;
-  for (const auto payload : payloads) {
-    auto offered = endpoint_->tx.offer(payload, *deadline, true);
-    if (!offered) {
-      return published == 0 ? Result<std::size_t>{std::unexpected(map_publish_error(offered.error()))}
-                            : Result<std::size_t>{published};
+  auto& tx = endpoint_->tx;
+  if (!uniform) {
+    std::size_t published = 0;
+    for (const auto payload : payloads) {
+      auto result = tx.send(payload, deadline.value_or(0), deadline.has_value());
+      if (!result) {
+        if (published == 0) return std::unexpected(map_publish_error(result.error()));
+        break;
+      }
+      ++published;
     }
-    ++published;
+    return published;
   }
-  return published;
+
+  const auto limit = std::min<std::size_t>(payloads.size(), std::numeric_limits<std::uint32_t>::max());
+  auto batch = tx.claim_batch(static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(limit),
+                              deadline.value_or(0), deadline.has_value());
+  if (!batch) return std::unexpected(map_publish_error(batch.error()));
+  const auto header = frame::kHeaderSize + (deadline ? sizeof(std::uint64_t) : 0);
+  if (size != 0) {
+    for (std::size_t i = 0; i < batch->frame_count; ++i) {
+      auto* body = batch->region.data() + i * batch->frame_len + header;
+      std::memcpy(body, payloads[i].data(), size);
+    }
+  }
+  tx.commit_batch(*batch);
+  return batch->frame_count;
 }
 
 /// @brief 构造 Subscriber，接管端点。
@@ -1879,12 +1842,12 @@ Subscriber<M, RawPayloadSchema>::Subscriber(
 /// @retval std::nullopt 无消息或端点无效。
 template <Mode M>
 std::optional<Message> Subscriber<M, RawPayloadSchema>::try_recv() noexcept {
-  return endpoint_ == nullptr || !endpoint_->valid ? std::nullopt : endpoint_->rx.try_recv();
+  return endpoint_ == nullptr ? std::nullopt : endpoint_->rx.try_recv();
 }
 
 template <Mode M>
-Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::try_recv_checked() noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::receive_checked() noexcept {
+  if (endpoint_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
   auto received = endpoint_->rx.try_recv_checked();
@@ -1897,7 +1860,7 @@ Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::try_recv_checked
 template <Mode M>
 Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::try_recv_checked_fixed(
     std::uint32_t payload_size) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+  if (endpoint_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
   auto received = endpoint_->rx.template try_recv_checked_payload<true>(payload_size);
@@ -1910,7 +1873,7 @@ Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::try_recv_checked
 template <Mode M>
 Result<std::uint64_t> Subscriber<M, RawPayloadSchema>::skip_to_latest_fixed(
     std::uint32_t producer_id, std::uint32_t payload_size) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+  if (endpoint_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
   auto skipped = endpoint_->rx.template skip_to_latest_payload<true>(producer_id, payload_size);
@@ -1921,24 +1884,30 @@ Result<std::uint64_t> Subscriber<M, RawPayloadSchema>::skip_to_latest_fixed(
 }
 
 template <Mode M>
-std::uint64_t Subscriber<M, RawPayloadSchema>::lagged_messages() const noexcept {
-  return endpoint_ == nullptr || !endpoint_->valid ? 0 : endpoint_->rx.lagged_messages();
+std::uint64_t Subscriber<M, RawPayloadSchema>::lagged_messages() const noexcept
+  requires(M == Mode::LatestMpmc)
+{
+  return endpoint_ == nullptr ? 0 : endpoint_->rx.lagged_messages();
 }
 
 template <Mode M>
-std::uint64_t Subscriber<M, RawPayloadSchema>::skipped_messages() const noexcept {
-  return endpoint_ == nullptr || !endpoint_->valid ? 0 : endpoint_->rx.skipped_messages();
+std::uint64_t Subscriber<M, RawPayloadSchema>::skipped_messages() const noexcept
+  requires(M == Mode::LatestMpmc)
+{
+  return endpoint_ == nullptr ? 0 : endpoint_->rx.skipped_messages();
 }
 
 template <Mode M>
 std::uint64_t Subscriber<M, RawPayloadSchema>::expired_messages() const noexcept {
-  return endpoint_ == nullptr || !endpoint_->valid ? 0 : endpoint_->rx.expired_messages();
+  return endpoint_ == nullptr ? 0 : endpoint_->rx.expired_messages();
 }
 
 template <Mode M>
 Result<std::uint64_t> Subscriber<M, RawPayloadSchema>::skip_to_latest(
-    std::uint32_t producer_id) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+    std::uint32_t producer_id) noexcept
+  requires(M == Mode::LatestMpmc)
+{
+  if (endpoint_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
   auto skipped = endpoint_->rx.skip_to_latest(producer_id);
@@ -1955,7 +1924,7 @@ Result<std::uint64_t> Subscriber<M, RawPayloadSchema>::skip_to_latest(
 /// @note 与 flush_batch 配合可实现"读取-处理-确认"语义，处理失败时不推进进度。
 template <Mode M>
 std::size_t Subscriber<M, RawPayloadSchema>::fetch_batch(Message* out, std::uint32_t cap) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid || out == nullptr || cap == 0) {
+  if (endpoint_ == nullptr || out == nullptr || cap == 0) {
     return 0;
   }
   return endpoint_->rx.try_recv_run(out, cap);
@@ -1964,48 +1933,14 @@ std::size_t Subscriber<M, RawPayloadSchema>::fetch_batch(Message* out, std::uint
 /// @brief 提交 fetch_batch 累积的消费进度，使已读消息对生产者可见（释放槽位）。
 template <Mode M>
 void Subscriber<M, RawPayloadSchema>::flush_batch() noexcept {
-  if (endpoint_ != nullptr && endpoint_->valid) {
+  if (endpoint_ != nullptr) {
     endpoint_->rx.flush_progress();
   }
 }
 
-/// @brief 回调式轮询消费：分块接收并逐条回调，每块处理完即刷新进度。
-/// @param max_messages 本次最多消费条数。
-/// @param callback 每条消息的回调。
-/// @param user 回调用户数据指针。
-/// @return 实际消费条数。
-/// @note 以 32 条为一块（kChunk）平衡栈空间与刷新频率；无消息即提前退出。
-template <Mode M>
-std::size_t Subscriber<M, RawPayloadSchema>::poll(std::uint32_t max_messages, PollCallback callback,
-                                                  void* user) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid || max_messages == 0 || callback == nullptr) {
-    return 0;
-  }
-  constexpr std::uint32_t kChunk = 32;  // 每块栈上缓冲 32 条，避免大栈帧。
-  detail::PollMessageBuffer<kChunk> storage;
-  Message* buffer = storage.data();
-  std::size_t consumed = 0;
-  while (consumed < max_messages) {
-    const std::uint32_t remaining =
-        static_cast<std::uint32_t>(std::min<std::size_t>(kChunk, max_messages - consumed));
-    const std::size_t got = endpoint_->rx.try_recv_run(buffer, remaining);
-    if (got == 0) {
-      break;  // 当前无消息可读，提前结束。
-    }
-    for (std::size_t i = 0; i < got; ++i) {
-      callback(buffer[i], user);
-    }
-    endpoint_->rx.flush_progress();  // 每块回调完成后刷新进度，及时释放槽位。
-    consumed += got;
-  }
-  return consumed;
-}
-
-/// @brief 阻塞接收一条消息（内部按等待策略自旋/阻塞）。
-/// @return 收到的消息。
 template <Mode M>
 Message Subscriber<M, RawPayloadSchema>::recv() noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+  if (endpoint_ == nullptr) {
     return {};
   }
   return endpoint_->rx.recv();
@@ -2013,7 +1948,7 @@ Message Subscriber<M, RawPayloadSchema>::recv() noexcept {
 
 template <Mode M>
 Message Subscriber<M, RawPayloadSchema>::recv_fixed(std::uint32_t payload_size) noexcept {
-  if (endpoint_ == nullptr || !endpoint_->valid) {
+  if (endpoint_ == nullptr) {
     return {};
   }
   return endpoint_->rx.template recv_payload<true>(payload_size);
@@ -2021,14 +1956,14 @@ Message Subscriber<M, RawPayloadSchema>::recv_fixed(std::uint32_t payload_size) 
 
 template <Mode M>
 bool Subscriber<M, RawPayloadSchema>::valid() const noexcept {
-  return endpoint_ != nullptr && endpoint_->valid;
+  return endpoint_ != nullptr;
 }
 
-/// @brief 显式释放一条消息占用的槽位（配合 fetch_batch 手动管理进度时使用）。
+/// @brief 归还 try_recv 或 recv 返回的借用视图。
 /// @param message 待释放的消息。
 template <Mode M>
 void Subscriber<M, RawPayloadSchema>::release(const Message& message) noexcept {
-  if (endpoint_ != nullptr && endpoint_->valid) {
+  if (endpoint_ != nullptr) {
     endpoint_->rx.release(message);
   }
 }

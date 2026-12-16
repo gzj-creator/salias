@@ -15,7 +15,7 @@
 #include <cstdint>
 #include <thread>
 
-#include "../quote.hpp"
+#include "example/quote.hpp"
 
 namespace {
 
@@ -46,10 +46,10 @@ int main() {
   config.num_consumers = 2;
 
   auto channel = salias_demo::unwrap(Channel::create(config), "create");
-  auto publisher = channel.publisher();
+  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher");
   // 每个 subscriber() 都是独立订阅端点；消息会复制给所有订阅者。
-  auto strategy = channel.subscriber();
-  auto audit = channel.subscriber();
+  auto strategy = salias_demo::unwrap(channel.subscriber(), "subscriber");
+  auto audit = salias_demo::unwrap(channel.subscriber(), "subscriber");
 
   constexpr std::uint32_t kCount = 4;
   for (std::uint32_t i = 0; i < kCount; ++i) {

@@ -24,8 +24,10 @@
 #include <string_view>
 #include <thread>
 
-#include "../tools/aeron_compare/latency_histogram.hpp"
-#include "../tools/aeron_compare/latency_pacing.hpp"
+#include "tools/aeron_compare/latency_histogram.hpp"
+#include "tools/aeron_compare/latency_pacing.hpp"
+#include "tools/poll_options.hpp"
+#include "tools/number_option.hpp"
 #include "salias/fixed_channel.hpp"
 
 namespace {
@@ -116,32 +118,8 @@ std::string unique_name(Mode mode, Workload workload) {
          (workload == Workload::Latency ? "latency" : "throughput");
 }
 
-bool parse_u64(std::string_view text, std::uint64_t& value) {
-  try {
-    std::size_t consumed = 0;
-    const auto parsed = std::stoull(std::string(text), &consumed, 10);
-    if (consumed != text.size()) {
-      return false;
-    }
-    value = parsed;
-    return true;
-  } catch (...) {
-    return false;
-  }
-}
-
 bool parse_i32(std::string_view text, int& value) {
-  try {
-    std::size_t consumed = 0;
-    const auto parsed = std::stoll(std::string(text), &consumed, 10);
-    if (consumed != text.size() || parsed < 0 || parsed > 4096) {
-      return false;
-    }
-    value = static_cast<int>(parsed);
-    return true;
-  } catch (...) {
-    return false;
-  }
+  return salias::tools::try_parse_number(text, value) && value >= 0 && value < CPU_SETSIZE;
 }
 
 bool parse_options(int argc, char** argv, Options& options) {
@@ -182,22 +160,22 @@ bool parse_options(int argc, char** argv, Options& options) {
           return false;
         }
       } else if (arg == "--messages") {
-        if (!parse_u64(value(), options.messages) || options.messages == 0) {
+        if (!salias::tools::try_parse_number(value(), options.messages) || options.messages == 0) {
           return false;
         }
       } else if (arg == "--rate") {
-        if (!parse_u64(value(), options.rate) || options.rate == 0) {
+        if (!salias::tools::try_parse_number(value(), options.rate) || options.rate == 0) {
           return false;
         }
       } else if (arg == "--seconds") {
         std::uint64_t seconds = 0;
-        if (!parse_u64(value(), seconds) || seconds == 0 || seconds > UINT32_MAX) {
+        if (!salias::tools::try_parse_number(value(), seconds) || seconds == 0 || seconds > UINT32_MAX) {
           return false;
         }
         options.seconds = static_cast<std::uint32_t>(seconds);
       } else if (arg == "--sample-rate") {
         std::uint64_t sample_rate = 0;
-        if (!parse_u64(value(), sample_rate) || sample_rate == 0 || sample_rate > UINT32_MAX) {
+        if (!salias::tools::try_parse_number(value(), sample_rate) || sample_rate == 0 || sample_rate > UINT32_MAX) {
           return false;
         }
         options.sample_rate = static_cast<std::uint32_t>(sample_rate);
@@ -211,7 +189,7 @@ bool parse_options(int argc, char** argv, Options& options) {
         }
       } else if (arg == "--poll-batch") {
         std::uint64_t batch = 0;
-        if (!parse_u64(value(), batch) || batch == 0 || batch > UINT32_MAX) {
+        if (!salias::tools::try_parse_number(value(), batch) || batch == 0 || batch > UINT32_MAX) {
           return false;
         }
         options.poll_batch = static_cast<std::uint32_t>(batch);
@@ -246,8 +224,8 @@ int run(const Options& options) {
     std::cerr << "failed to create FixedChannel\n";
     return 2;
   }
-  auto publisher_result = channel->publisher(0);
-  auto subscriber_result = channel->subscriber(0);
+  auto publisher_result = channel->publisher();
+  auto subscriber_result = channel->subscriber();
   if (!publisher_result || !subscriber_result) {
     std::cerr << "failed to create endpoints\n";
     return 3;
@@ -269,6 +247,7 @@ int run(const Options& options) {
       pin_thread(options.producer_cpu);
       ready.fetch_add(1, std::memory_order_release);
       while (!start.load(std::memory_order_acquire)) {
+        if (failed.load(std::memory_order_relaxed)) return;
         cpu_relax();
       }
       const std::uint64_t schedule_start_ns = start_ns.load(std::memory_order_acquire);
@@ -286,6 +265,7 @@ int run(const Options& options) {
         }
         const Message message = make_message(sequence, origin_ns);
         for (;;) {
+          if (failed.load(std::memory_order_relaxed)) return;
           const auto sent = publisher.send(message);
           if (sent) {
             break;
@@ -308,6 +288,7 @@ int run(const Options& options) {
       pin_thread(options.consumer_cpu);
       ready.fetch_add(1, std::memory_order_release);
       while (!start.load(std::memory_order_acquire)) {
+        if (failed.load(std::memory_order_relaxed)) return;
         cpu_relax();
       }
       const auto begin = std::chrono::steady_clock::now();
@@ -327,7 +308,7 @@ int run(const Options& options) {
         return true;
       };
       if (options.mode == Mode::Copy) {
-        while (received < total_messages) {
+        while (received < total_messages && !failed.load(std::memory_order_relaxed)) {
           const auto message = subscriber.try_recv_copy();
           if (!message) {
             failed.store(true, std::memory_order_release);
@@ -345,30 +326,30 @@ int run(const Options& options) {
         }
       } else {
         bool valid = true;
-        while (received < total_messages && valid) {
-          const auto wanted = static_cast<std::uint32_t>(
-              std::min<std::uint64_t>(options.poll_batch, total_messages - received));
-          const std::uint64_t batch_base = received;
-          const std::size_t got = subscriber.poll(wanted, [&](const Message& message) noexcept {
-            if (!valid || !record_latency(message) || !validate_message(message, received)) {
-              valid = false;
-              return;
+        salias::tools::dispatch_limit(options.poll_batch, [&]<std::uint32_t Batch>() {
+          while (received < total_messages && valid && !failed.load(std::memory_order_relaxed)) {
+            const std::uint64_t batch_base = received;
+            const std::size_t got = subscriber.poll<Batch>([&](const Message& message) noexcept {
+              if (!valid || !record_latency(message) || !validate_message(message, received)) {
+                valid = false;
+                return;
+              }
+              ++received;
+            });
+            if (!valid) {
+              failed.store(true, std::memory_order_release);
+              break;
             }
-            ++received;
-          });
-          if (!valid) {
-            failed.store(true, std::memory_order_release);
-            break;
+            if (got == 0) {
+              cpu_relax();
+              continue;
+            }
+            if (received != batch_base + got) {
+              failed.store(true, std::memory_order_release);
+              break;
+            }
           }
-          if (got == 0) {
-            cpu_relax();
-            continue;
-          }
-          if (received != batch_base + got) {
-            failed.store(true, std::memory_order_release);
-            break;
-          }
-        }
+        });
       }
       const auto end = std::chrono::steady_clock::now();
       elapsed_ns.store(
@@ -381,7 +362,7 @@ int run(const Options& options) {
     }
   });
 
-  while (ready.load(std::memory_order_acquire) != 2) {
+  while (ready.load(std::memory_order_acquire) != 2 && !failed.load(std::memory_order_relaxed)) {
     cpu_relax();
   }
   start_ns.store(salias::tools::latency::monotonic_now_ns() +
@@ -410,12 +391,13 @@ int run(const Options& options) {
             << " messages=" << verified << " poll_batch=" << options.poll_batch
             << " seconds=" << seconds << " mmsg_s=" << mmsg_s << " verified=" << verified;
   if (options.workload == Workload::Latency) {
+    const auto stats = salias::tools::latency::summarize(histogram.data(), latency_samples, max_latency_ns);
     std::cout << " samples=" << latency_samples << " p50_ns="
-              << salias::tools::latency::percentile(histogram.data(), latency_samples, 50, 100)
+              << stats.p50_ns
               << " p99_ns="
-              << salias::tools::latency::percentile(histogram.data(), latency_samples, 99, 100)
+              << stats.p99_ns
               << " p999_ns="
-              << salias::tools::latency::percentile(histogram.data(), latency_samples, 999, 1000)
+              << stats.p999_ns
               << " max_ns=" << max_latency_ns;
   }
   std::cout << '\n';
@@ -428,7 +410,16 @@ int main(int argc, char** argv) {
   Options options;
   if (!parse_options(argc, argv, options)) {
     print_usage();
+    return 2;
+  }
+  try {
+    salias::tools::dispatch_limit(options.poll_batch, []<std::uint32_t>() {});
+    return run(options);
+  } catch (const std::invalid_argument& error) {
+    std::cerr << error.what() << '\n';
+    return 2;
+  } catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
     return 1;
   }
-  return run(options);
 }

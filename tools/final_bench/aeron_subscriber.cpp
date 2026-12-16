@@ -7,7 +7,7 @@
 
 #include "Aeron.h"
 #include "concurrent/BusySpinIdleStrategy.h"
-#include "tools/final_bench/aeron_common.hpp"
+#include "aeron_common.hpp"
 
 int main(int argc, char** argv) {
   try {

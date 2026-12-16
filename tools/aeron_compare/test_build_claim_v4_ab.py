@@ -20,9 +20,11 @@ spec.loader.exec_module(builder)
 
 class ClaimV4BuildTest(unittest.TestCase):
     def setUp(self):
-        self.source = (ROOT / builder.CLIENT_PATH).read_text()
+        self.source = builder.git_bytes(builder.CANDIDATE_TAG, builder.CLIENT_PATH).decode()
 
     def test_extracted_arms_have_exactly_the_expected_submission_calls(self):
+        self.assertEqual(builder.digest(self.source.encode()),
+                         "99edd570c7169078496d0ce9cc4362da9f689bc4cca303da64d08aa03449656f")
         v3 = builder.extract_client(self.source, "v3")
         v4 = builder.extract_client(self.source, "v4")
         self.assertEqual(builder.client_api_counts(v3),
@@ -66,7 +68,7 @@ class ClaimV4BuildTest(unittest.TestCase):
                              builder.CLIENT_PATH)
             self.assertEqual(
                 manifest["client_template_sha256"],
-                builder.digest((ROOT / builder.CLIENT_PATH).read_bytes()),
+                builder.digest(self.source.encode()),
             )
             self.assertEqual(manifest["baseline_client_source_identity"],
                              f"git:{builder.BASELINE_TAG}:{builder.CLIENT_PATH}")

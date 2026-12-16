@@ -1,5 +1,7 @@
 # Claim API 迁移指南：v3.0.0 -> v4.0.0
 
+> 本页解释历史变更。v7 的端点和提交返回值见[迁移表](channel-api-convergence.md)。
+
 v4.0.0 移除了 `PublishClaim::commit()`，改为由 `Publisher::commit(std::move(claim))`
 提交。`PublishClaim` 不再持有发布端的 `shared_ptr`，因此每条消息不再产生引用计数原子操作。
 

@@ -9,9 +9,13 @@
 #include <fstream>
 #include <iostream>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
+
+#include "../number_option.hpp"
 
 #ifdef __linux__
 #include <sched.h>
@@ -24,6 +28,7 @@ inline constexpr std::size_t kPayloadSize = 64;
 struct Options {
   std::string name;
   std::string mode = "fifo";
+  std::string profile = "throughput";
   std::filesystem::path coordination_dir;
   std::uint32_t index = 0;
   std::uint32_t producers = 2;
@@ -31,17 +36,17 @@ struct Options {
   std::uint64_t messages = 2'000'000;
   std::size_t capacity = 4u << 20;
   std::size_t batch_size = 1;
-  std::uint32_t poll_limit = 64;
+  std::size_t publication_window = 0;
+  std::uint32_t poll_limit = 0;
   int cpu = -1;
   bool create = false;
   bool aligned = false;
 };
 
 inline std::uint64_t monotonic_now_ns() noexcept {
-  return static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::nanoseconds>(
-          std::chrono::steady_clock::now().time_since_epoch())
-          .count());
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now().time_since_epoch())
+                                        .count());
 }
 
 inline std::uint64_t marker(std::uint32_t producer, std::uint64_t sequence) noexcept {
@@ -111,6 +116,7 @@ void write_result(const std::filesystem::path& path, Values&&... values) {
 
 inline Options parse_options(int argc, char** argv) {
   Options options;
+  bool explicit_limit = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     auto value = [&](std::string_view name) -> std::string {
@@ -119,25 +125,49 @@ inline Options parse_options(int argc, char** argv) {
       }
       return argv[i];
     };
-    if (arg == "--name") options.name = value(arg);
-    else if (arg == "--mode") options.mode = value(arg);
-    else if (arg == "--coord-dir") options.coordination_dir = value(arg);
-    else if (arg == "--index") options.index = static_cast<std::uint32_t>(std::stoul(value(arg)));
-    else if (arg == "--producers") options.producers = static_cast<std::uint32_t>(std::stoul(value(arg)));
-    else if (arg == "--consumers") options.consumers = static_cast<std::uint32_t>(std::stoul(value(arg)));
-    else if (arg == "--messages") options.messages = std::stoull(value(arg));
-    else if (arg == "--capacity") options.capacity = std::stoull(value(arg));
-    else if (arg == "--batch-size") options.batch_size = std::stoull(value(arg));
-    else if (arg == "--poll-limit") options.poll_limit = static_cast<std::uint32_t>(std::stoul(value(arg)));
-    else if (arg == "--cpu") options.cpu = std::stoi(value(arg));
-    else if (arg == "--create") options.create = true;
-    else if (arg == "--aligned") options.aligned = true;
-    else throw std::runtime_error("unknown argument: " + std::string(arg));
+    if (arg == "--name")
+      options.name = value(arg);
+    else if (arg == "--mode")
+      options.mode = value(arg);
+    else if (arg == "--coord-dir")
+      options.coordination_dir = value(arg);
+    else if (arg == "--profile")
+      options.profile = value(arg);
+    else if (arg == "--publication-window")
+      tools::parse_number(arg, value(arg), options.publication_window);
+    else if (arg == "--index")
+      tools::parse_number(arg, value(arg), options.index);
+    else if (arg == "--producers")
+      tools::parse_number(arg, value(arg), options.producers);
+    else if (arg == "--consumers")
+      tools::parse_number(arg, value(arg), options.consumers);
+    else if (arg == "--messages")
+      tools::parse_number(arg, value(arg), options.messages);
+    else if (arg == "--capacity")
+      tools::parse_number(arg, value(arg), options.capacity);
+    else if (arg == "--batch-size")
+      tools::parse_number(arg, value(arg), options.batch_size);
+    else if (arg == "--poll-limit") {
+      tools::parse_number(arg, value(arg), options.poll_limit);
+      explicit_limit = true;
+    } else if (arg == "--cpu")
+      tools::parse_number(arg, value(arg), options.cpu);
+    else if (arg == "--create")
+      options.create = true;
+    else if (arg == "--aligned")
+      options.aligned = true;
+    else
+      throw std::runtime_error("unknown argument: " + std::string(arg));
   }
-  if (options.name.empty() || options.coordination_dir.empty() || options.producers == 0 ||
-      options.consumers == 0 || options.messages == 0 || options.capacity == 0 ||
-      options.batch_size == 0 || options.poll_limit == 0) {
-    throw std::runtime_error("invalid benchmark options");
+  if (!explicit_limit) {
+    options.poll_limit = options.profile == "low-latency" ? 8 : 64;
+  }
+  if ((options.profile != "throughput" && options.profile != "low-latency") ||
+      options.messages >= (std::uint64_t{1} << 48) || options.name.empty() ||
+      options.coordination_dir.empty() || options.producers == 0 || options.consumers == 0 ||
+      options.messages == 0 || options.capacity == 0 || options.batch_size == 0 ||
+      options.poll_limit == 0) {
+    throw std::invalid_argument("invalid benchmark options");
   }
   return options;
 }

@@ -4,19 +4,21 @@
 The v3 benchmark source is deliberately not copied into the repository.  This
 generator reads ``v3.0.0:tools/aeron_compare/salias_ipc_compare.cpp`` (or an
 explicit byte-identical copy), injects the P3-2 diagnostics, and compiles the
-generated source against the current product libraries.
+generated source against the matching v3 sources with mcpp.
 """
 
 import argparse
 import hashlib
 import json
-import os
 from pathlib import Path
-import shlex
+import sys
 import subprocess
 
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from archived_client import compile_client  # noqa: E402
+
 V3_TAG = "v3.0.0"
 V3_SOURCE_PATH = "tools/aeron_compare/salias_ipc_compare.cpp"
 V3_SOURCE_SHA256 = "6a23a77598c6e980f7b6625eb2471cc42a26917469dc77fc51ab9d5b767bab1e"
@@ -402,7 +404,7 @@ class CgroupEvidenceWriter {{
 
 def default_paths():
     """Return the default generated-source, binary, and manifest locations."""
-    directory = ROOT / "build/p3-p32-multithread-probe"
+    directory = ROOT / "target/p3-p32-multithread-probe"
     return directory / "source/salias_ipc_compare.p32.cpp", directory / "probe"
 
 
@@ -419,30 +421,7 @@ def build(args):
     generated.write_text(generated_text)
     output.parent.mkdir(parents=True, exist_ok=True)
 
-    command = [
-        os.environ.get("CXX", "c++"),
-        "-std=c++23",
-        "-O3",
-        "-g",
-        "-DNDEBUG",
-        "-march=native",
-        "-flto=1",
-        "-I",
-        str(ROOT / "src/salias/include"),
-        "-I",
-        str(ROOT / "src"),
-        "-I",
-        str(ROOT / "tools/aeron_compare"),
-        str(generated),
-        str(args.salias_library),
-        str(args.core_library),
-        "-pthread",
-        "-lrt",
-        "-ldl",
-        "-o",
-        str(output),
-    ]
-    subprocess.run(command, cwd=ROOT, check=True)
+    revision = compile_client(V3_TAG, generated, output)
     manifest = {
         "protocol": PROBE_IDENTITY,
         "source_identity": source_identity,
@@ -451,18 +430,8 @@ def build(args):
         "generated_source_sha256": digest(generated.read_bytes()),
         "client": str(output),
         "client_sha256": digest(output.read_bytes()),
-        "compile_command": command,
-        "compile_command_shell": shlex.join(command),
-        "product_libraries": {
-            "salias": {
-                "path": str(args.salias_library),
-                "sha256": digest(args.salias_library.read_bytes()),
-            },
-            "core": {
-                "path": str(args.core_library),
-                "sha256": digest(args.core_library.read_bytes()),
-            },
-        },
+        "implementation_commit": revision,
+        "compiler": subprocess.check_output(["mcpp", "--version"], text=True).strip(),
     }
     (output.parent / "build-manifest.json").write_text(
         json.dumps(manifest, indent=2) + "\n"
@@ -478,20 +447,8 @@ def parse_args():
     parser.add_argument("--output", type=Path, default=None, help="probe binary path")
     parser.add_argument("--generated-source", type=Path, default=None,
                         help="generated C++ path; defaults beside the binary")
-    parser.add_argument("--salias-library", type=Path,
-                        default=ROOT / "build/release/src/salias/libsalias.a")
-    parser.add_argument("--core-library", type=Path,
-                        default=ROOT / "build/release/src/core/libsalias_core.a")
     return parser.parse_args()
 
 
-def main():
-    args = parse_args()
-    for path in (args.salias_library, args.core_library):
-        if not Path(path).is_file():
-            raise SystemExit(f"missing product library: {path}")
-    build(args)
-
-
 if __name__ == "__main__":
-    main()
+    build(parse_args())

@@ -1,8 +1,7 @@
 /**
  * @file example/common.hpp
  * @brief 示例程序共享的工具与类型定义。
- * @details 本头文件为 example/ 目录下各示例（如 simple/fifo_mpsc_publisher、
- *          simple/fifo_mpsc_subscriber）
+ * @details 本头文件为 example/ 目录下各示例（如 mpsc_publisher、mpsc_subscriber）
  *          提供公共基础设施：命令行参数解析、salias 公共 API 的便利封装
  *          （带重试的连接、带背压重试的发布、轮询消费循环）。
  *          它位于分层架构的 L7 salias 公共 API 之上，仅依赖
@@ -20,7 +19,7 @@
 #include <cstring>
 #include <expected>
 #include <iostream>
-#include <salias/salias.hpp>
+#include "salias/salias.hpp"
 #include <span>
 #include <string>
 #include <string_view>
@@ -35,25 +34,23 @@ namespace salias_example {
  * @details 汇总各示例程序的公共可配置项。不同示例通过
  *          ParseSpec 选择性启用部分字段。
  *          @a name 用于标识共享内存 channel 的具名键（跨进程寻址）；
- *          @a capacity 为 ring 的容量（字节数）；@a create 决定是否以创建者身份
- *          初始化 channel。
+ *          @a capacity 为 ring 的容量（字节数）。@a profile 由创建者选定，连接者自动读取。
  */
 struct Options {
   std::string name;
   std::uint64_t count = 10;
   std::size_t capacity = 1u << 20;
   std::string message;
-  bool create = false;
+  salias::Profile profile = salias::Profile::Throughput;
 };
 
 /**
  * @brief 描述当前示例程序接受哪些命令行选项。
  * @details 用于在 print_usage 与 parse_args 中按需开启
- *          --create / --capacity / --message 三类选项，
+ *          --capacity / --message 选项，
  *          使同一套解析逻辑可复用于发布端与订阅端等不同角色。
  */
 struct ParseSpec {
-  bool allow_create = false;
   bool allow_capacity = false;
   bool allow_message = false;
 };
@@ -86,14 +83,16 @@ inline const char* error_name(salias::Error error) noexcept {
       return "PlatformFail";
     case salias::Error::BadConfig:
       return "BadConfig";
-    case salias::Error::OutOfMemory:
-      return "OutOfMemory";
+    case salias::Error::NoPublisherSlots:
+      return "NoPublisherSlots";
     case salias::Error::NoSubscriberSlots:
       return "NoSubscriberSlots";
     case salias::Error::PayloadSizeMismatch:
       return "PayloadSizeMismatch";
     case salias::Error::SchemaMismatch:
       return "SchemaMismatch";
+    case salias::Error::OutOfMemory:
+      return "OutOfMemory";
   }
   return "Unknown";
 }
@@ -146,18 +145,15 @@ inline bool require_value(int& index, int argc, char** argv, std::string_view op
  * @brief 打印用法说明。
  * @param out 输出流。
  * @param program 程序名（通常取 argv[0]）。
- * @param spec 控制是否展示 --capacity / --message / --create 等可选项。
+ * @param spec 控制是否展示 --capacity / --message 可选项。
  */
 inline void print_usage(std::ostream& out, const char* program, ParseSpec spec) {
   out << "usage: " << program << " [--name NAME] [--count N]";
   if (spec.allow_capacity) {
-    out << " [--capacity BYTES]";
+    out << " [--capacity BYTES] [--profile throughput|low-latency]";
   }
   if (spec.allow_message) {
     out << " [--message TEXT]";
-  }
-  if (spec.allow_create) {
-    out << " [--create]";
   }
   out << '\n';
 }
@@ -206,8 +202,18 @@ inline ParseStatus parse_args(int argc, char** argv, Options& options, ParseSpec
         return ParseStatus::Error;
       }
       options.message = value;
-    } else if (arg == "--create" && spec.allow_create) {
-      options.create = true;
+    } else if (arg == "--profile" && spec.allow_capacity) {
+      if (!require_value(i, argc, argv, arg, value, err)) {
+        return ParseStatus::Error;
+      }
+      if (value == "throughput") {
+        options.profile = salias::Profile::Throughput;
+      } else if (value == "low-latency") {
+        options.profile = salias::Profile::LowLatency;
+      } else {
+        err << "invalid --profile value\n";
+        return ParseStatus::Error;
+      }
     } else {
       err << "unknown argument: " << arg << '\n';
       return ParseStatus::Error;
@@ -218,7 +224,7 @@ inline ParseStatus parse_args(int argc, char** argv, Options& options, ParseSpec
 
 /**
  * @brief 以轮询重试方式连接具名 channel。
- * @tparam M channel 模式（如 Mode::FifoMpsc），决定底层 ring 的并发模型。
+ * @tparam Channel 包含排序与拓扑的通道类型。
  * @param name channel 的具名键，对应共享内存中的寻址键。
  * @param timeout 最长等待时长，默认 5 秒。典型场景是订阅端先 create、
  *                发布端稍后 connect，二者启动顺序不保证，故需重试。
@@ -228,13 +234,13 @@ inline ParseStatus parse_args(int argc, char** argv, Options& options, ParseSpec
  * @note 仅对 NotFound（创建端尚未就绪）进行重试，其它错误立即向上传播。
  *       重试间调用 std::this_thread::yield() 让出 CPU，避免空转占用核心。
  */
-template <salias::Mode M>
-salias::Result<salias::Channel<M>> connect_with_retry(
+template <class Channel>
+salias::Result<Channel> connect_with_retry(
     std::string_view name, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
   const auto deadline = std::chrono::steady_clock::now() + timeout;
   salias::Error last_error = salias::Error::NotFound;
   while (std::chrono::steady_clock::now() < deadline) {
-    auto connected = salias::Channel<M>::connect(name);
+    auto connected = Channel::connect(name);
     if (connected) {
       return connected;
     }
@@ -249,86 +255,36 @@ salias::Result<salias::Channel<M>> connect_with_retry(
   return std::unexpected(last_error);
 }
 
-/**
- * @brief 发布一条文本消息，遇背压自动重试。
- * @tparam M channel 模式。
- * @param publisher 发布者句柄。
- * @param text 待发布的文本（不含终止 '\0'）。
- * @return 成功返回 true；失败返回无法重试的错误码。
- * @retval true 已成功 claim + 写入 payload + commit。
- * @retval salias::Error::MessageTooLarge 文本超出 ring 单帧容量上限，无法发布。
- * @retval 其它非 BackPressured 错误 立即返回。
- * @note claim/commit 两阶段写入：先申请一段 payload 空间，写入后再提交，
- *       提交前消费者不可见该帧。流控窗口满时返回 BackPressured，
- *       本函数通过 yield + 重试实现简单背压适应。
- */
-template <salias::Mode M>
-salias::Result<bool> publish_text(salias::Publisher<M>& publisher, std::string_view text) {
+/// 仅在有背压时重试。写入器只在成功预留后执行一次，返回即提交。
+template <class Publisher>
+salias::Result<void> publish_text(Publisher& publisher, std::string_view text) {
   for (;;) {
-    auto claimed = publisher.try_claim(text.size());
-    if (claimed) {
-      auto claim = std::move(claimed).value();
-      std::memcpy(claim.payload().data(), text.data(), text.size());
-      // commit 之前的 acquire/release 语义确保消费者读到完整帧
-      publisher.commit(std::move(claim));
-      return true;
+    auto result = publisher.try_publish(text.size(), [&](std::span<std::byte> bytes) noexcept {
+      if (!text.empty()) {
+        std::memcpy(bytes.data(), text.data(), text.size());
+      }
+    });
+    if (result || result.error() != salias::Error::BackPressured) {
+      return result;
     }
-    if (claimed.error() != salias::Error::BackPressured) {
-      // 非背压错误（如 MessageTooLarge）不可通过重试解决，立即返回
-      return std::unexpected(claimed.error());
-    }
-    // 流控窗口已满（背压），让出 CPU 等待消费者推进 position 后重试
     std::this_thread::yield();
   }
 }
 
-/**
- * @brief 轮询消费回调的用户上下文。
- * @details 通过 void* 透传给 poll 回调，累加已收到的消息数
- *          并携带输出标签前缀。
- *          @a label 用于在打印时区分不同订阅者。
- */
-struct PollContext {
-  const char* label = "";
+/// 接近目标条数时每次只读一条，避免多确认消息。
+template <class Subscriber>
+void receive_messages(Subscriber& subscriber, std::uint64_t count, const char* label) {
   std::uint64_t received = 0;
-};
-
-/**
- * @brief 轮询回调：打印每条消息并累加计数。
- * @param message 从 ring 中读出的帧（payload 为字节视图）。
- * @param user 调用方透传的 PollContext 指针。
- * @note noexcept：回调不可抛异常，否则会中断 poll 循环。
- *       使用 reinterpret_cast 将字节 payload 当作 char 输出（文本协议）。
- */
-inline void print_message_callback(const salias::Message& message, void* user) noexcept {
-  auto* context = static_cast<PollContext*>(user);
-  ++context->received;
-  std::cout << context->label << " received[" << context->received << "]: ";
-  std::cout.write(reinterpret_cast<const char*>(message.payload.data()),
-                  static_cast<std::streamsize>(message.payload.size()));
-  std::cout << '\n';
-  std::cout.flush();
-}
-
-/**
- * @brief 同步接收并打印 count 条消息。
- * @tparam M channel 模式。
- * @param subscriber 订阅者句柄。
- * @param count 期望接收的消息条数，达到后即返回。
- * @param label 打印前缀，用于区分不同订阅者输出。
- * @note 采用批量轮询（每次最多 64 帧）+ 无消息时 yield 的忙等方式，
- *       属于最简单的 spin wait strategy。生产环境可替换为更高效的等待策略。
- */
-template <salias::Mode M>
-void receive_messages(salias::Subscriber<M>& subscriber, std::uint64_t count, const char* label) {
-  PollContext context{.label = label};
-  while (context.received < count) {
-    // 批量 poll 最多 64 帧，减少单帧往返开销、提升吞吐
-    const auto polled = subscriber.poll(64, print_message_callback, &context);
-    if (polled == 0) {
-      // 本轮无新消息，让出 CPU 避免空转（简化的 backoff 策略）
-      std::this_thread::yield();
-    }
+  auto print = [&](const salias::Message& message) noexcept {
+    std::cout << label << " received[" << ++received << "]: ";
+    std::cout.write(reinterpret_cast<const char*>(message.payload.data()),
+                    static_cast<std::streamsize>(message.payload.size()));
+    std::cout << '\n';
+  };
+  while (received < count) {
+    const auto polled = count - received >= 32 ? subscriber.poll(print)
+                                               : subscriber.template poll<1>(print);
+    if (polled == 0) std::this_thread::yield();
   }
 }
 

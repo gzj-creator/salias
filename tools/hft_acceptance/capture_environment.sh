@@ -16,14 +16,12 @@ printf '%s\n' '--- affinity / memory / disk ---'
 taskset -pc $$
 free -h
 df -h /dev/shm .
-printf '%s\n' '--- compiler / cmake ---'
-c++ --version
-cmake --version
-rg '^(CMAKE_BUILD_TYPE|CMAKE_CXX_COMPILER:|CMAKE_CXX_FLAGS_RELEASE|SALIAS_ENABLE_|SALIAS_BUILD_BENCHMARKS)' build/release/CMakeCache.txt
-printf '%s\n' '--- exact standalone build recipe ---'
-cat tools/hft_acceptance/build.sh
+printf '%s\n' '--- mcpp and release build ---'
+mcpp --version
+bin=$(python3 tools/mcpp/bin_dir.py . --strict --features ipc)
+cat "$bin/../compile_commands.json"
 printf '%s\n' '--- binary and source hashes ---'
-sha256sum build/release/tools/hft_acceptance/acceptance build/release/src/salias/libsalias.a build/release/src/core/libsalias_core.a tools/hft_acceptance/acceptance.cpp tools/hft_acceptance/run_matrix.sh
+sha256sum "$bin"/{salias_hft_acceptance,libsalias.a} tools/hft_acceptance/{acceptance.cpp,run_matrix.sh} build.mcpp mcpp.toml
 printf '%s\n' '--- background process snapshot (not an idle-host assertion) ---'
 ps -eo pid,comm,pcpu,args --sort=-pcpu | head -20 || true
 printf '%s\n' '--- /proc/stat baseline ---'

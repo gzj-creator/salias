@@ -7,7 +7,7 @@
 #include <thread>
 
 #include "Aeron.h"
-#include "tools/final_bench/worker_common.hpp"
+#include "worker_common.hpp"
 
 namespace salias::final_bench {
 

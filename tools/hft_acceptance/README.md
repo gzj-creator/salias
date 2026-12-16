@@ -21,14 +21,13 @@ Historical temporary raw results were removed after verification; compact scalar
 results and final Markdown tables remain in `doc/benchmarks/2026-10-18/`.
 They do not contain histogram buckets and cannot regenerate historical quantiles.
 Regression tests use small synthetic fixtures, not benchmark files under `doc/`.
-The matrix defaults to timestamped `build/benchmarks/hft-acceptance/` output
+The matrix defaults to timestamped `target/benchmarks/hft-acceptance/` output
 (Git-ignored); keep new raw JSONL, traces and build logs out of documentation.
 
 ## Build and Run
 
 ```bash
-bash tools/hft_acceptance/build.sh
-build/release/tools/hft_acceptance/acceptance --self-test
+mcpp run --release --features ipc salias_hft_acceptance -- --self-test
 bash tools/hft_acceptance/capture_environment.sh > /tmp/hft-environment.txt
 # Eight phases x 225 seconds = 1800 measurement seconds, plus setup and drain.
 bash tools/hft_acceptance/run_matrix.sh /tmp/hft-acceptance 225
@@ -44,7 +43,7 @@ does not reserve or isolate CPUs from the kernel or background services.
 For a single phase:
 
 ```bash
-build/release/tools/hft_acceptance/acceptance \
+mcpp run --release --features ipc salias_hft_acceptance -- \
   --subscribers 2 --payload 256 --seconds 225 --pattern burst \
   --rate 1000000 --peak-rate 4000000 --burst-ms 100 --cpu-base 0
 ```
@@ -167,7 +166,7 @@ Outputs include raw JSONL/histograms, commands, binary/source hashes, per-group
 `ab-summary.json`/Markdown, `/proc/stat` snapshots and `relative-acceptance.json`.
 The suite auditor re-reads raw files and checks saved summaries, file hashes,
 ABBA order and group ownership before producing `relative-acceptance.md`.
-Keep these artifacts under `build/benchmarks/`; do not remove them after reporting.
+Keep these artifacts under `target/benchmarks/`; do not remove them after reporting.
 Run serially on unchanged binaries with no overlapping diagnostic or build load.
 If relative gates fail, skip the conditional long matrix and do not retain an
 unaccepted product patch as a claimed optimization.

@@ -17,16 +17,14 @@
 
 ## 构建与测试
 
-```bash
-cmake --preset release
-cmake --build --preset release
-ctest --test-dir build/release -R 'salias_example_' --output-on-failure
-```
-
-只构建单个示例时使用对应 target，例如：
+在仓库根目录运行。前两条分别演示固定槽单发单收和通用全序，最后一条运行全部示例，
+包括两种发布协议下的跨进程收发。
 
 ```bash
-cmake --build --preset release --target salias_example_concurrency_spsc salias_example_simple_ordered_mpsc
+mcpp run --release --features examples salias_example_concurrency_spsc
+mcpp run --release --features examples salias_example_simple_ordered_mpsc
+bash example/example_smoke.sh
 ```
 
-所有示例都启用 ASan/UBSan 配置；跨进程 MPSC 示例由 `example_smoke.sh` 编排两个进程。
+三种通道都用 `publisher()` 和 `subscriber()` 取得端点，创建时检查一次返回的 `Result`。
+固定槽某一侧有多个端点时才传索引。详见[接口说明](../doc/11-L7-api.md)。

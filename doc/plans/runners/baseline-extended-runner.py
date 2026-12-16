@@ -18,10 +18,7 @@ ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools/aeron_compare"))
 from run_latency_compare import available_kib, cgroup_directory, fields, resource_counters, stop
 
-SALIAS = ROOT / "build/release/bench/salias_ipc_compare"
-AERON = ROOT / "build/release-check-v3.0.0-20261019/aeron_ipc_compare"
-DRIVER_BUILD = ROOT / "build/benchmarks/aeron-latency-20261018/deps/aeron-build"
-DRIVER = DRIVER_BUILD / "binaries/aeronmd"
+SALIAS = AERON = DRIVER = None
 
 
 def digest(path):
@@ -137,19 +134,22 @@ def run_case(output, number, kind, payload, origin, engine, round_number):
 
 
 def main():
-    global SALIAS
+    global SALIAS, AERON, DRIVER
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--salias-client", type=Path, default=SALIAS,
+    parser.add_argument("--salias-client", type=Path, required=True,
                         help="Use the preserved uninstrumented binary for baseline reproduction")
+    parser.add_argument("--aeron-client", type=Path, required=True)
+    parser.add_argument("--aeron-driver", type=Path, required=True)
     args = parser.parse_args()
+    AERON = args.aeron_client.resolve()
+    DRIVER = args.aeron_driver.resolve()
     SALIAS = args.salias_client.resolve()
     verify_limits()
     args.output.mkdir(parents=True, exist_ok=False)
     # Keep the coordinator off all application-worker CPUs in both engines.
     os.sched_setaffinity(0, {0})
-    files = [SALIAS, AERON, DRIVER, DRIVER_BUILD / "lib/libaeron_driver.so",
-             DRIVER_BUILD / "lib/libaeron.so", Path(__file__)]
+    files = [SALIAS, AERON, DRIVER, Path(__file__)]
     metadata = {
         "date": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT).decode().strip(),

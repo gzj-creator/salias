@@ -13,6 +13,9 @@
  */
 #pragma once
 
+#include <algorithm>
+#include <atomic>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
@@ -24,11 +27,11 @@
 #include <type_traits>
 #include <utility>
 
-#include "core/ring/fast_mpmc_ring.hpp"
-#include "core/ring/fast_mpsc_ring.hpp"
-#include "core/ring/fast_ring_error.hpp"
-#include "core/ring/fast_spmc_ring.hpp"
-#include "core/ring/fast_spsc_ring.hpp"
+#include "salias/detail/ring/fast_mpmc_ring.hpp"
+#include "salias/detail/ring/fast_mpsc_ring.hpp"
+#include "salias/detail/ring/fast_ring_error.hpp"
+#include "salias/detail/ring/fast_spmc_ring.hpp"
+#include "salias/detail/ring/fast_spsc_ring.hpp"
 #include "salias/config.hpp"
 #include "salias/error.hpp"
 #include "salias/message.hpp"
@@ -37,12 +40,6 @@ namespace salias {
 
 /// @brief FixedChannel 的四种固定参与者拓扑。
 enum class FixedTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };
-
-/// @brief 具名固定通道的创建与连接配置。
-struct FixedConfig {
-  std::string_view name;  ///< 通道名称，仅允许字母、数字和 -_.，最长 128 字节。
-  HugePage huge = HugePage::None;  ///< ring 数据区页类型；控制段始终使用普通页。
-};
 
 namespace detail {
 
@@ -98,7 +95,8 @@ class FixedPublisher;
 template <class Ring, detail::WireSchema Schema>
 class FixedSubscriber;
 
-/** @brief 尚未提交的 schema-bound 固定消息 claim。 */
+/// 一次固定长度预留。在原发布端或移动后的发布端提交，成功后立即放开映射引用。
+/// 发布端一次只能有一份待提交的预留。不要放弃或覆盖未提交的预留。
 template <class Ring>
 class FixedPublishClaim {
  public:
@@ -109,16 +107,18 @@ class FixedPublishClaim {
   ~FixedPublishClaim() noexcept = default;
 
   /// @return 指向共享 ring 中、长度恰为 Schema::message_type 大小的写入区。
-  std::span<std::byte> payload() noexcept { return payload_; }
+  std::span<std::byte> payload() noexcept {
+    return owner_ ? payload_ : std::span<std::byte>{};
+  }
 
  private:
-  FixedPublishClaim(std::shared_ptr<void> owner, std::shared_ptr<typename Ring::Producer> producer,
+  FixedPublishClaim(std::shared_ptr<void> owner, std::uint64_t publisher_id,
                     std::span<std::byte> payload) noexcept
-      : owner_(std::move(owner)), producer_(std::move(producer)), payload_(payload) {}
+      : owner_(std::move(owner)), payload_(payload), publisher_id_(publisher_id) {}
 
   std::shared_ptr<void> owner_;
-  std::shared_ptr<typename Ring::Producer> producer_;
   std::span<std::byte> payload_;
+  std::uint64_t publisher_id_;
 
   template <class, detail::WireSchema>
   friend class FixedPublisher;
@@ -140,43 +140,69 @@ class FixedPublisher {
   FixedPublisher& operator=(const FixedPublisher&) = delete;
   ~FixedPublisher() noexcept = default;
 
-  /// @brief 复制一条固定类型消息并发布。
-  Result<void> send(const T& value) noexcept {
-    auto pushed = producer_->try_push(detail::as_bytes(value));
+  /// 只接受 Schema 指定的对象类型，防止隐式转换截断消息。
+  template <class U>
+    requires std::same_as<std::remove_cvref_t<U>, T>
+  Result<void> send(U&& value) noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    auto pushed = producer_.try_push(detail::as_bytes(value));
     if (!pushed) {
       return std::unexpected(detail::map_fixed_ring_error(pushed.error()));
     }
     return {};
   }
 
+  /// 预留成功后同步填入完整的 T 对象表示并发布，背压时不调用写入器。
+  /// 视图仅在回调期间有效，同一端点不可重入或在回调中销毁。
+  template <class Writer>
+    requires requires(Writer& write) {
+      { write(std::span<std::byte>{}) } noexcept -> std::same_as<void>;
+    }
+  [[nodiscard]] Result<void> try_publish(Writer&& write) noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Writer>>) {
+      if (!write) return std::unexpected(Error::BadConfig);
+    }
+    auto payload = producer_.try_claim();
+    if (!payload) return std::unexpected(detail::map_fixed_ring_error(payload.error()));
+    write(std::move(*payload));
+    auto result = producer_.commit();
+    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    return {};
+  }
+
   /// @brief 预留一条固定大小的共享 ring 写入区。
   Result<FixedPublishClaim<Ring>> try_claim() noexcept {
-    auto claimed = producer_->try_claim();
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    auto claimed = producer_.try_claim();
     if (!claimed) {
       return std::unexpected(detail::map_fixed_ring_error(claimed.error()));
     }
-    return FixedPublishClaim<Ring>(owner_, producer_, *claimed);
+    return FixedPublishClaim<Ring>(owner_, publisher_id_, *claimed);
   }
 
   /// @brief 提交由当前 producer 申请的 claim。
   Result<void> commit(FixedPublishClaim<Ring>&& claim) noexcept {
-    if (claim.owner_.get() != owner_.get() || claim.producer_.get() != producer_.get()) {
+    if (!owner_ || claim.owner_ != owner_ || claim.publisher_id_ != publisher_id_) {
       return std::unexpected(Error::BadConfig);
     }
-    auto committed = producer_->commit();
+    auto committed = producer_.commit();
     if (!committed) {
       return std::unexpected(detail::map_fixed_ring_error(committed.error()));
     }
     claim.payload_ = {};
+    claim.owner_.reset();
     return {};
   }
 
  private:
-  FixedPublisher(std::shared_ptr<void> owner, typename Ring::Producer producer)
-      : owner_(owner), producer_(std::make_shared<typename Ring::Producer>(std::move(producer))) {}
+  FixedPublisher(std::shared_ptr<void> owner, std::uint64_t publisher_id,
+                 typename Ring::Producer producer) noexcept
+      : producer_(std::move(producer)), owner_(std::move(owner)), publisher_id_(publisher_id) {}
 
+  typename Ring::Producer producer_;
   std::shared_ptr<void> owner_;
-  std::shared_ptr<typename Ring::Producer> producer_;
+  std::uint64_t publisher_id_;
 
   template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t>
   friend class FixedChannel;
@@ -200,7 +226,8 @@ class FixedSubscriber {
   ~FixedSubscriber() noexcept = default;
 
   Result<std::optional<T>> try_recv_copy() noexcept {
-    auto read = consumer_->try_read();
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    auto read = consumer_.try_read();
     if (!read) {
       if (read.error() == ring::FastRingError::Empty) {
         return std::optional<T>{};
@@ -208,51 +235,50 @@ class FixedSubscriber {
       return std::unexpected(detail::map_fixed_ring_error(read.error()));
     }
     const T value = detail::copy_from_bytes<T>(*read);
-    auto released = consumer_->release();
+    auto released = consumer_.release();
     if (!released) {
       return std::unexpected(detail::map_fixed_ring_error(released.error()));
     }
     return std::optional<T>{value};
   }
 
-  /**
-   * @brief 最多复制接收 max_messages 条消息并逐条调用本地 handler。
-   * @param max_messages 本次最多接收条数。
-   * @param handler noexcept callable，签名等价于 void(const T&)。
-   * @return 实际交付条数；遇到空 ring 即返回，不等待。
-   * @note 消息在本地复制后只更新进程内 consumed 位置，批次结束时才通过
-   *       flush_release() 发布共享 cursor；handler 仍会看到完整的本地值。
-   */
-  template <class Handler>
-    requires std::is_nothrow_invocable_v<Handler&, const T&>
-  std::size_t poll(std::uint32_t max_messages, Handler&& handler) noexcept {
-    std::size_t received = 0;
-    while (received < max_messages) {
-      auto read = consumer_->try_read();
-      if (!read) {
-        break;
-      }
-
-      const T value = detail::copy_from_bytes<T>(*read);
-      auto released = consumer_->release(false);
-      if (!released) {
-        break;
-      }
-      handler(value);
-      ++received;
+  /// 一次最多交付 MaxMessages 条本地值，每 Chunk 条回调结束后归还槽位。
+  /// 默认最多 32 条。未满一块时立即确认并返回，空轮询和空回调返回 0。
+  template <std::uint32_t Chunk = 32, std::uint32_t MaxMessages = Chunk, class Handler>
+    requires(Chunk > 0 && MaxMessages > 0 && requires(Handler& handle, const T& value) {
+      { handle(value) } noexcept;
+    })
+  std::size_t poll(Handler&& handler) noexcept {
+    if (!owner_) return 0;
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
+      if (!handler) return 0;
     }
-    if (received > 0) {
-      static_cast<void>(consumer_->flush_release());
+    std::uint32_t received = 0;
+    while (received < MaxMessages) {
+      const auto end = received + std::min(Chunk, MaxMessages - received);
+      const auto start = received;
+      while (received < end) {
+        auto read = consumer_.try_read();
+        if (!read) break;
+        const T value = detail::copy_from_bytes<T>(*read);
+        // 回调返回前保持未释放状态，避免嵌套读取推进同一游标。
+        handler(value);
+        if (!consumer_.release(false)) break;
+        ++received;
+      }
+      if (received != start) static_cast<void>(consumer_.flush_release());
+      if (received < end) break;
     }
     return received;
   }
 
  private:
-  FixedSubscriber(std::shared_ptr<void> owner, typename Ring::Consumer consumer)
-      : owner_(owner), consumer_(std::make_shared<typename Ring::Consumer>(std::move(consumer))) {}
+  FixedSubscriber(std::shared_ptr<void> owner, typename Ring::Consumer consumer) noexcept
+      : owner_(std::move(owner)), consumer_(std::move(consumer)) {}
 
   std::shared_ptr<void> owner_;
-  std::shared_ptr<typename Ring::Consumer> consumer_;
+  // 只有一个活动读端持有这份游标。owner_ 保护映射，并标识移出的端点。
+  typename Ring::Consumer consumer_;
 
   template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t>
   friend class FixedChannel;
@@ -293,7 +319,6 @@ class FixedChannel {
               ring::FastMpmcRing<sizeof(T), CapacitySlotCount, ProducerCount, ConsumerCount>>>>;
   using Publisher = FixedPublisher<Ring, Schema>;
   using Subscriber = FixedSubscriber<Ring, Schema>;
-  using CreateResult = Result<FixedChannel>;
 
   FixedChannel(FixedChannel&&) noexcept = default;
   FixedChannel& operator=(FixedChannel&&) noexcept = default;
@@ -301,10 +326,11 @@ class FixedChannel {
   FixedChannel& operator=(const FixedChannel&) = default;
   ~FixedChannel() noexcept = default;
 
-  static Result<FixedChannel> create(const FixedConfig& config) {
+  /// 创建固定布局通道。name 为 1 至 128 字节的字母、数字或 -_.，默认使用普通页。
+  static Result<FixedChannel> create(std::string_view name, HugePage huge = HugePage::None) {
     try {
       auto segment = detail::FixedSharedSegment::create(
-          config.name, config.huge, detail::schema_descriptor<Schema>(), layout());
+          name, huge, detail::schema_descriptor<Schema>(), layout());
       if (!segment) {
         return std::unexpected(segment.error());
       }
@@ -312,15 +338,12 @@ class FixedChannel {
       if (!created) {
         return std::unexpected(detail::map_fixed_ring_error(created.error()));
       }
-      segment->publish_ready();
-      return FixedChannel(std::make_shared<State>(std::move(*segment), std::move(*created)));
+      auto state = std::make_shared<State>(std::move(*segment), std::move(*created));
+      state->segment.publish_ready();
+      return FixedChannel(std::move(state));
     } catch (const std::bad_alloc&) {
       return std::unexpected(Error::OutOfMemory);
     }
-  }
-
-  static Result<FixedChannel> create(std::string_view name, HugePage huge = HugePage::None) {
-    return create(FixedConfig{.name = name, .huge = huge});
   }
 
   static Result<FixedChannel> connect(std::string_view name) {
@@ -340,42 +363,20 @@ class FixedChannel {
     }
   }
 
-  Result<Publisher> publisher(std::size_t producer_index) {
-    if (producer_index >= ProducerCount || state_ == nullptr) {
-      return std::unexpected(Error::BadConfig);
-    }
-    try {
-      if constexpr (ProducerCount == 1) {
-        return Publisher(std::shared_ptr<void>(state_), state_->ring.producer());
-      } else {
-        auto producer = state_->ring.producer(producer_index);
-        if (!producer) {
-          return std::unexpected(detail::map_fixed_ring_error(producer.error()));
-        }
-        return Publisher(std::shared_ptr<void>(state_), std::move(*producer));
-      }
-    } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
-    }
+  /// 只有一个发布者时无需索引。多个发布者各自独占一个从 0 开始的索引。
+  [[nodiscard]] Result<Publisher> publisher() noexcept requires(ProducerCount == 1) {
+    return open_publisher(0);
+  }
+  [[nodiscard]] Result<Publisher> publisher(std::size_t index) noexcept requires(ProducerCount > 1) {
+    return open_publisher(index);
   }
 
-  Result<Subscriber> subscriber(std::size_t consumer_index) {
-    if (consumer_index >= ConsumerCount || state_ == nullptr) {
-      return std::unexpected(Error::BadConfig);
-    }
-    try {
-      if constexpr (ConsumerCount == 1) {
-        return Subscriber(std::shared_ptr<void>(state_), state_->ring.consumer());
-      } else {
-        auto consumer = state_->ring.consumer(consumer_index);
-        if (!consumer) {
-          return std::unexpected(detail::map_fixed_ring_error(consumer.error()));
-        }
-        return Subscriber(std::shared_ptr<void>(state_), std::move(*consumer));
-      }
-    } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
-    }
+  /// 只有一个订阅者时无需索引。多个订阅者各自独占一个从 0 开始的索引。
+  [[nodiscard]] Result<Subscriber> subscriber() noexcept requires(ConsumerCount == 1) {
+    return open_subscriber(0);
+  }
+  [[nodiscard]] Result<Subscriber> subscriber(std::size_t index) noexcept requires(ConsumerCount > 1) {
+    return open_subscriber(index);
   }
 
   static constexpr std::size_t payload_size() noexcept { return sizeof(T); }
@@ -384,12 +385,37 @@ class FixedChannel {
   static constexpr std::size_t consumer_count() noexcept { return ConsumerCount; }
 
  private:
+  Result<Publisher> open_publisher(std::size_t index) noexcept {
+    if (index >= ProducerCount || !state_) return std::unexpected(Error::BadConfig);
+    // 用映射和本地编号校验手动预留，移动端点也不会改变身份。只在打开端点时取号。
+    const auto id = state_->next_publisher_id.fetch_add(1, std::memory_order_relaxed);
+    if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Spmc) {
+      return Publisher(state_, id, state_->ring.producer());
+    } else {
+      auto producer = state_->ring.producer(index);
+      if (!producer) return std::unexpected(detail::map_fixed_ring_error(producer.error()));
+      return Publisher(state_, id, std::move(*producer));
+    }
+  }
+
+  Result<Subscriber> open_subscriber(std::size_t index) noexcept {
+    if (index >= ConsumerCount || !state_) return std::unexpected(Error::BadConfig);
+    if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Mpsc) {
+      return Subscriber(state_, state_->ring.consumer());
+    } else {
+      auto consumer = state_->ring.consumer(index);
+      if (!consumer) return std::unexpected(detail::map_fixed_ring_error(consumer.error()));
+      return Subscriber(state_, std::move(*consumer));
+    }
+  }
+
   struct State {
     State(detail::FixedSharedSegment created_segment, Ring created_ring)
         : segment(std::move(created_segment)), ring(std::move(created_ring)) {}
 
     detail::FixedSharedSegment segment;
     Ring ring;
+    std::atomic<std::uint64_t> next_publisher_id{0};
   };
 
   static constexpr detail::FixedLayout layout() noexcept {

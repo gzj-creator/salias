@@ -6,7 +6,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <new>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -28,6 +27,7 @@ namespace salias {
  * 同一订阅端每个 producer ring 同时最多持有一个单条借用或一批 poll 借用。
  * Config::publication_window 必须为 0，因为 LatestMpmc 使用保留水位而非消费者游标背压；
  * 可用 Config::publication_window_messages 进一步限制保留帧数。
+ * 若保留水位连一条 Schema 消息都放不下，创建时返回 BadConfig。
  */
 template <std::size_t Capacity, std::uint32_t HighWatermarkPercent = 90,
           class Schema = RawPayloadSchema>
@@ -38,37 +38,24 @@ class LatestMpmcChannel {
   static_assert(std::is_same_v<Schema, RawPayloadSchema> || detail::WireSchema<Schema>,
                 "LatestMpmcChannel Schema must be RawPayloadSchema or a valid WireSchema");
 
- public:
-  /// @brief Latest 通道底层的 schema-bound 或 raw Channel 类型。
   using ChannelType = Channel<Mode::LatestMpmc, Schema>;
-  /// @brief 创建结果类型。
-  using CreateResult = Result<LatestMpmcChannel>;
 
+ public:
   /**
    * @brief 创建通道；容量与丢旧水位由模板参数固定。
-   * @param config 设置名称、producer/consumer 数量及平台选项；capacity 与
-   *        high_watermark_percent 字段由模板参数覆盖，publication_window 须为 0。
+   * @param config 设置名称、发布和订阅数量、消息数窗口及大页。
+   *        字节容量和水位由模板指定。保留默认 profile，publication_window 须为 0。
    */
-  static CreateResult create(const Config& config) {
-    try {
-      Config typed_config = config;
-      typed_config.mode = Mode::LatestMpmc;
-      typed_config.capacity = Capacity;
-      typed_config.high_watermark_percent = HighWatermarkPercent;
-      auto channel = create_channel(typed_config);
-      if (!channel) {
-        return std::unexpected(channel.error());
-      }
-      return LatestMpmcChannel(std::move(*channel));
-    } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
-    }
+  static Result<LatestMpmcChannel> create(const Config& config) {
+    auto channel = create_channel(config);
+    if (!channel) return std::unexpected(channel.error());
+    return LatestMpmcChannel(std::move(*channel));
   }
 
   /**
    * @brief 连接通道，并校验共享容量与本类型模板参数一致。
    */
-  static CreateResult connect(std::string_view name) {
+  static Result<LatestMpmcChannel> connect(std::string_view name) {
     auto channel = connect_channel(name);
     if (!channel) {
       return std::unexpected(channel.error());
@@ -91,19 +78,13 @@ class LatestMpmcChannel {
   }
 
   /// @return 创建绑定到该通道的丢旧发布端。
-  auto publisher() { return channel_.publisher(); }
+  [[nodiscard]] auto publisher() noexcept { return channel_.publisher(); }
 
-  /// @return 创建绑定到该通道的丢旧订阅端。
-  auto subscriber() { return channel_.subscriber(); }
-
-  /// @return 创建丢旧订阅端；槽位耗尽或端点分配失败时返回明确错误。
-  auto try_subscriber() { return channel_.try_subscriber(); }
-
-  /// @return 按指定交付策略创建订阅端。
-  auto subscriber(SubscriptionPolicy policy) { return channel_.subscriber(policy); }
-
-  /// @return 按指定交付策略创建订阅端；槽位耗尽或端点分配失败时返回明确错误。
-  auto try_subscriber(SubscriptionPolicy policy) { return channel_.try_subscriber(policy); }
+  /// 默认跳过保留窗口外的旧消息。选 Reliable 时，慢读者会对发布者施加背压。
+  /// 槽位耗尽返回 NoSubscriberSlots，分配失败返回 OutOfMemory。
+  [[nodiscard]] auto subscriber(SubscriptionPolicy policy = SubscriptionPolicy::DropOldest) noexcept {
+    return channel_.subscribe(policy);
+  }
 
   /// @return 编译期固定的 ring 容量。
   static constexpr std::size_t capacity() noexcept { return Capacity; }
@@ -114,9 +95,10 @@ class LatestMpmcChannel {
  private:
   static Result<ChannelType> create_channel(const Config& config) {
     if constexpr (std::is_same_v<Schema, RawPayloadSchema>) {
-      return ChannelType::create_with_schema(config, detail::kRawPayloadSchema);
+      return ChannelType::create_with_schema(config, detail::kRawPayloadSchema, Capacity,
+                                             HighWatermarkPercent);
     } else {
-      return ChannelType::create_with_schema(config);
+      return ChannelType::create_with_schema(config, Capacity, HighWatermarkPercent);
     }
   }
 

@@ -1,14 +1,11 @@
-build/
 target/
+.mcpp/
 __pycache__/
 *.pyc
-build-rel/
-build-macos*/
 .DS_Store
 .cache/
 .idea/
 compile_commands.json
-CMakeUserPresets.json
 *.o
 *.a
 *.so
@@ -26,3 +23,6 @@ CMakeUserPresets.json
 !/doc/benchmarks/2026-11-28-v6.2.1-simplification/workstreams/
 /doc/benchmarks/2026-11-28-v6.2.1-simplification/workstreams/*
 !/doc/benchmarks/2026-11-28-v6.2.1-simplification/workstreams/W4-std-headers-baseline.json
+
+# Developer-local skill links
+/.codex/

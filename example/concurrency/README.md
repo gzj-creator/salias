@@ -16,7 +16,7 @@
 四个示例使用同一个 `Quote` 消息和 schema，在单进程内 `create()` 后直接创建端点，方便对照拓扑差异；
 跨进程时创建者仍调用 `create(name)`，另一端改为 `connect(name)`。
 
-共同约束：
+在仓库根目录运行下面的命令。仅一位参与者的一侧省略索引，多位参与者分别使用从 0 开始的索引。
 
 - 容量单位是每个 producer lane 的 slot 数，必须是 2 的幂；示例使用 1024。
 - 每个 producer index 只能由一个线程独占，每个 consumer index 也只能由一个线程独占。
@@ -37,7 +37,7 @@
 ## SPSC：单 producer、单 consumer
 
 ```bash
-./build/release/example/salias_example_concurrency_spsc
+mcpp run --release --features examples salias_example_concurrency_spsc
 ```
 
 同时演示 `send()` 拷贝路径和 `try_claim()` + `commit()` 零拷贝路径，是开销最低的拓扑。
@@ -45,7 +45,7 @@
 ## MPSC：多 producer、单 consumer
 
 ```bash
-./build/release/example/salias_example_concurrency_mpsc
+mcpp run --release --features examples salias_example_concurrency_mpsc
 ```
 
 两个 producer 交替写入两个 lane；单 lane 内序号递增，lane 之间没有全局顺序。需要全局顺序时改用
@@ -54,7 +54,7 @@
 ## SPMC：单 producer、多 consumer fanout
 
 ```bash
-./build/release/example/salias_example_concurrency_spmc
+mcpp run --release --features examples salias_example_concurrency_spmc
 ```
 
 两个 consumer 各自收到全部消息。多个 reader 分担消息（竞争消费）不是这个拓扑的语义。
@@ -62,7 +62,7 @@
 ## MPMC：多 producer、多 consumer fanout
 
 ```bash
-./build/release/example/salias_example_concurrency_mpmc
+mcpp run --release --features examples salias_example_concurrency_mpmc
 ```
 
 策略端和审计端各自收到两个 lane 的全量消息，两个 consumer 的读取顺序可以不同。

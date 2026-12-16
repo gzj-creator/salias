@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "api": "salias-channel",
-  "baseline_date": "2026-11-02",
-  "baseline_version": "6.2.1",
-  "current_api_state": "v6_extras_removed_released",
+  "baseline_date": "2026-12-16",
+  "baseline_version": "7.0.0",
+  "current_api_state": "v7_unified_endpoints",
   "removal_metadata": {
     "approved_by": "repository owner",
     "approved_on": "2026-10-31",
@@ -19,37 +19,38 @@
     "removed": "No longer present; retained in a migration table only."
   },
   "install_surfaces": {
-    "cmake_targets": ["salias::salias", "salias::salias_core"],
-    "install_components": ["core"],
-    "headers": ["src/salias/include/salias/*.hpp for core", "src/core/**/*.hpp installed below salias/core"],
-    "metadata": ["CMake package config", "mcpp package gzj-creator.salias", "salias/salias.hpp core umbrella header", "import salias; C++23 core module"]
+    "package": "gzj-creator.salias",
+    "module": "src/salias.cppm",
+    "headers": [
+      "channel.hpp",
+      "config.hpp",
+      "error.hpp",
+      "fixed_channel.hpp",
+      "latest_channel.hpp",
+      "message.hpp",
+      "publisher.hpp",
+      "salias.hpp",
+      "subscriber.hpp"
+    ],
+    "internal_headers": "salias/detail/**/*.hpp"
   },
   "module_exports": [
     "Channel",
     "Config",
     "Error",
-    "FifoMpmcPublisher",
-    "FifoMpmcSubscriber",
-    "FifoMpscPublisher",
-    "FifoMpscSubscriber",
     "FixedChannel",
-    "FixedConfig",
     "FixedPublishClaim",
     "FixedPublisher",
     "FixedSubscriber",
     "FixedTopology",
     "HugePage",
     "LatestMpmcChannel",
-    "LatestMpmcPublisher",
-    "LatestMpmcSubscriber",
     "Message",
     "Mode",
-    "OrderedMpmcPublisher",
-    "OrderedMpmcSubscriber",
-    "OrderedMpscPublisher",
-    "OrderedMpscSubscriber",
+    "Profile",
     "PublishClaim",
     "Publisher",
+    "RawPayloadSchema",
     "Result",
     "Schema",
     "Subscriber",
@@ -61,9 +62,9 @@
       "name": "salias::Config",
       "kind": "struct",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "line": 53, "declaration": "struct Config {"},
+      "location": {"file": "src/salias/include/salias/config.hpp", "line": 55, "declaration": "struct Config {"},
       "replacement": "salias::Config (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Shared Channel and LatestMpmc creation configuration."
     },
     {
@@ -72,7 +73,7 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/config.hpp", "line": 28, "declaration": "enum class Mode {"},
       "replacement": "salias::Mode (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "members": [
         {"name": "FifoMpsc", "status": "core"},
         {"name": "FifoMpmc", "status": "core"},
@@ -82,20 +83,32 @@
       ]
     },
     {
+      "name": "salias::Profile",
+      "kind": "enum",
+      "status": "core",
+      "location": {"file": "src/salias/include/salias/config.hpp", "declaration": "enum class Profile : std::uint8_t {", "line": 49},
+      "replacement": "salias::Profile",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
+      "members": [
+        {"name": "Throughput", "status": "core"},
+        {"name": "LowLatency", "status": "core"}
+      ]
+    },
+    {
       "name": "salias::SubscriptionPolicy",
       "kind": "enum",
       "status": "core",
       "location": {"file": "src/salias/include/salias/config.hpp", "line": 41, "declaration": "enum class SubscriptionPolicy : std::uint32_t { Reliable = 0, DropOldest = 1 };"},
       "replacement": "salias::SubscriptionPolicy (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::HugePage",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "line": 49, "declaration": "enum class HugePage { None, Size2MB, Size1GB };"},
+      "location": {"file": "src/salias/include/salias/config.hpp", "line": 46, "declaration": "enum class HugePage { None, Size2MB, Size1GB };"},
       "replacement": "salias::HugePage (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::Error",
@@ -103,23 +116,23 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/error.hpp", "line": 21, "declaration": "enum class Error {"},
       "replacement": "salias::Error (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::Result",
       "kind": "alias_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/error.hpp", "line": 39, "declaration": "using Result = std::expected<T, Error>;"},
+      "location": {"file": "src/salias/include/salias/error.hpp", "line": 40, "declaration": "using Result = std::expected<T, Error>;"},
       "replacement": "salias::Result<T> (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::Message",
       "kind": "struct",
       "status": "core",
-      "location": {"file": "src/core/channel/message.hpp", "line": 28, "declaration": "struct Message {"},
+      "location": {"file": "src/salias/include/salias/detail/channel/message.hpp", "line": 28, "declaration": "struct Message {"},
       "replacement": "salias::Message (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::RawPayloadSchema",
@@ -127,7 +140,7 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/message.hpp", "line": 31, "declaration": "struct RawPayloadSchema final {};"},
       "replacement": "salias::RawPayloadSchema (self; raw payload mode of Channel)",
-      "exports": {"header": true, "umbrella": true, "module": false, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Supporting marker for Channel<Mode>; raw and typed are one product, not two."
     },
     {
@@ -136,7 +149,7 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/message.hpp", "line": 129, "declaration": "struct Schema final {"},
       "replacement": "salias::Schema<T, Id, Version> (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Zero-runtime helper; schema ID and version remain explicit template arguments."
     },
     {
@@ -145,7 +158,7 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/channel.hpp", "line": 44, "declaration": "class Channel<M, RawPayloadSchema> {"},
       "replacement": "salias::Channel<Mode> or salias::Channel<Mode, Schema> (canonical generic entry)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Canonical dynamic reliable stream; raw and typed payload modes share the same ordering, topology, backpressure and subscription semantics."
     },
     {
@@ -158,42 +171,42 @@
         {"file": "src/salias/include/salias/latest_channel.hpp", "line": 34, "declaration": "class LatestMpmcChannel {"}
       ],
       "replacement": "salias::LatestMpmcChannel<Capacity, HighWatermarkPercent, Schema> (omit Schema for raw payload)",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Direct create/connect factories are disabled for Mode::LatestMpmc. The wrapper owns static capacity, watermark and optional schema validation."
     },
     {
       "name": "salias::Publisher",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 107, "declaration": "class Publisher<M, RawPayloadSchema> {"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 99, "declaration": "class Publisher<M, RawPayloadSchema> {"},
       "replacement": "salias::Publisher<Mode, Schema> (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Endpoint returned by a channel; not a product-selection entry."
     },
     {
       "name": "salias::Subscriber",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 50, "declaration": "class Subscriber<M, RawPayloadSchema> {"},
+      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 43, "declaration": "class Subscriber<M, RawPayloadSchema> {"},
       "replacement": "salias::Subscriber<Mode, Schema> (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Endpoint returned by a channel; not a product-selection entry."
     },
     {
       "name": "salias::PublishClaim",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 58, "declaration": "class PublishClaim<M, RawPayloadSchema> {"},
+      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 52, "declaration": "class PublishClaim<M, RawPayloadSchema> {"},
       "replacement": "salias::PublishClaim<Mode, Schema> (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::FixedTopology",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 39, "declaration": "enum class FixedTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"},
+      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 42, "declaration": "enum class FixedTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"},
       "replacement": "salias::FixedTopology (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "members": [
         {"name": "Spsc", "status": "core"},
         {"name": "Mpsc", "status": "core"},
@@ -204,18 +217,19 @@
     {
       "name": "salias::FixedConfig",
       "kind": "struct",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 42, "declaration": "struct FixedConfig {"},
-      "replacement": "salias::FixedConfig (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "FixedChannel::create(name, huge)",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 42, "declaration": "struct FixedConfig {"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::FixedChannel",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 274, "declaration": "class FixedChannel {"},
+      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 300, "declaration": "class FixedChannel {"},
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::FixedPublisher",
@@ -223,23 +237,23 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 133, "declaration": "class FixedPublisher {"},
       "replacement": "salias::FixedPublisher (self; returned by FixedChannel)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::FixedSubscriber",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 192, "declaration": "class FixedSubscriber {"},
+      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 218, "declaration": "class FixedSubscriber {"},
       "replacement": "salias::FixedSubscriber (self; returned by FixedChannel)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::FixedPublishClaim",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 103, "declaration": "class FixedPublishClaim {"},
+      "location": {"file": "src/salias/include/salias/fixed_channel.hpp", "line": 101, "declaration": "class FixedPublishClaim {"},
       "replacement": "salias::FixedPublishClaim (self; returned by FixedPublisher)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
       "name": "salias::LatestMpmcChannel",
@@ -247,7 +261,7 @@
       "status": "core",
       "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 34, "declaration": "class LatestMpmcChannel {"},
       "replacement": "salias::LatestMpmcChannel<Capacity, HighWatermarkPercent, Schema> (omit Schema for raw payload)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true},
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Canonical latest fanout wrapper with static capacity/watermark checks and optional schema-bound payloads."
     },
     {
@@ -256,7 +270,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/channel.hpp", "line": 236, "declaration": "using FifoMpscChannel [[deprecated(\"use Channel<Mode::FifoMpsc>\")]] ="},
       "replacement": "salias::Channel<salias::Mode::FifoMpsc>",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Deprecated in v4.1.0; source entry removed in v5.0.0 with owner approval."
     },
     {
@@ -265,7 +279,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/channel.hpp", "line": 238, "declaration": "using FifoMpmcChannel [[deprecated(\"use Channel<Mode::FifoMpmc>\")]] ="},
       "replacement": "salias::Channel<salias::Mode::FifoMpmc>",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Deprecated in v4.1.0; source entry removed in v5.0.0 with owner approval."
     },
     {
@@ -274,7 +288,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/channel.hpp", "line": 240, "declaration": "using OrderedMpscChannel [[deprecated(\"use Channel<Mode::OrderedMpsc>\")]] ="},
       "replacement": "salias::Channel<salias::Mode::OrderedMpsc>",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Deprecated in v4.1.0; source entry removed in v5.0.0 with owner approval."
     },
     {
@@ -283,88 +297,98 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/channel.hpp", "line": 242, "declaration": "using OrderedMpmcChannel [[deprecated(\"use Channel<Mode::OrderedMpmc>\")]] ="},
       "replacement": "salias::Channel<salias::Mode::OrderedMpmc>",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Deprecated in v4.1.0; source entry removed in v5.0.0 with owner approval."
     },
     {
       "name": "salias::FifoMpscPublisher",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 284, "declaration": "using FifoMpscPublisher = Publisher<Mode::FifoMpsc>;"},
-      "replacement": "salias::Publisher<salias::Mode::FifoMpsc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Publisher<salias::Mode::FifoMpsc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/publisher.hpp", "line": 284, "declaration": "using FifoMpscPublisher = Publisher<Mode::FifoMpsc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::FifoMpmcPublisher",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 285, "declaration": "using FifoMpmcPublisher = Publisher<Mode::FifoMpmc>;"},
-      "replacement": "salias::Publisher<salias::Mode::FifoMpmc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Publisher<salias::Mode::FifoMpmc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/publisher.hpp", "line": 285, "declaration": "using FifoMpmcPublisher = Publisher<Mode::FifoMpmc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::OrderedMpscPublisher",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 286, "declaration": "using OrderedMpscPublisher = Publisher<Mode::OrderedMpsc>;"},
-      "replacement": "salias::Publisher<salias::Mode::OrderedMpsc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Publisher<salias::Mode::OrderedMpsc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/publisher.hpp", "line": 286, "declaration": "using OrderedMpscPublisher = Publisher<Mode::OrderedMpsc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::OrderedMpmcPublisher",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 287, "declaration": "using OrderedMpmcPublisher ="},
-      "replacement": "salias::Publisher<salias::Mode::OrderedMpmc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Publisher<salias::Mode::OrderedMpmc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/publisher.hpp", "line": 287, "declaration": "using OrderedMpmcPublisher ="},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::LatestMpmcPublisher",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/publisher.hpp", "line": 289, "declaration": "using LatestMpmcPublisher = Publisher<Mode::LatestMpmc>;"},
-      "replacement": "salias::Publisher<salias::Mode::LatestMpmc> (self alias; returned by LatestMpmcChannel)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Publisher<salias::Mode::LatestMpmc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/publisher.hpp", "line": 289, "declaration": "using LatestMpmcPublisher = Publisher<Mode::LatestMpmc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::FifoMpscSubscriber",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 287, "declaration": "using FifoMpscSubscriber = Subscriber<Mode::FifoMpsc>;"},
-      "replacement": "salias::Subscriber<salias::Mode::FifoMpsc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Subscriber<salias::Mode::FifoMpsc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 287, "declaration": "using FifoMpscSubscriber = Subscriber<Mode::FifoMpsc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::FifoMpmcSubscriber",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 288, "declaration": "using FifoMpmcSubscriber = Subscriber<Mode::FifoMpmc>;"},
-      "replacement": "salias::Subscriber<salias::Mode::FifoMpmc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Subscriber<salias::Mode::FifoMpmc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 288, "declaration": "using FifoMpmcSubscriber = Subscriber<Mode::FifoMpmc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::OrderedMpscSubscriber",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 289, "declaration": "using OrderedMpscSubscriber = Subscriber<Mode::OrderedMpsc>;"},
-      "replacement": "salias::Subscriber<salias::Mode::OrderedMpsc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Subscriber<salias::Mode::OrderedMpsc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 289, "declaration": "using OrderedMpscSubscriber = Subscriber<Mode::OrderedMpsc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::OrderedMpmcSubscriber",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 290, "declaration": "using OrderedMpmcSubscriber ="},
-      "replacement": "salias::Subscriber<salias::Mode::OrderedMpmc> (self alias; endpoint spelling only)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Subscriber<salias::Mode::OrderedMpmc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 290, "declaration": "using OrderedMpmcSubscriber ="},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::LatestMpmcSubscriber",
       "kind": "endpoint_alias",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 292, "declaration": "using LatestMpmcSubscriber = Subscriber<Mode::LatestMpmc>;"},
-      "replacement": "salias::Subscriber<salias::Mode::LatestMpmc> (self alias; returned by LatestMpmcChannel)",
-      "exports": {"header": true, "umbrella": true, "module": true, "cmake": true, "mcpp": true}
+      "status": "removed",
+      "replacement": "salias::Subscriber<salias::Mode::LatestMpmc>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
+      "previous_location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 292, "declaration": "using LatestMpmcSubscriber = Subscriber<Mode::LatestMpmc>;"},
+      "notes": "Removed in v7.0.0."
     },
     {
       "name": "salias::extras::LatestByKeyChannel",
@@ -372,7 +396,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/latest_by_key_channel.hpp", "line": 470, "declaration": "class LatestByKeyChannel {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "LatestByKey has no replacement API in salias v6."
     },
     {
@@ -381,7 +405,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/latest_by_key_channel.hpp", "line": 29, "declaration": "struct LatestByKeyMessage {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "LatestByKey has no replacement API in salias v6."
     },
     {
@@ -390,7 +414,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/latest_by_key_channel.hpp", "line": 319, "declaration": "class LatestByKeyPublisher {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "LatestByKey has no replacement API in salias v6."
     },
     {
@@ -399,7 +423,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/latest_by_key_channel.hpp", "line": 364, "declaration": "class LatestByKeySubscriber {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "LatestByKey has no replacement API in salias v6."
     },
     {
@@ -408,7 +432,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/priority_channel.hpp", "line": 56, "declaration": "class PriorityPublisher {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Priority routing has no replacement API in salias v6."
     },
     {
@@ -417,7 +441,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/priority_channel.hpp", "line": 184, "declaration": "class PrioritySubscriber {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Priority routing has no replacement API in salias v6."
     },
     {
@@ -426,7 +450,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/priority_channel.hpp", "line": 42, "declaration": "struct PriorityMessage {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Priority routing has no replacement API in salias v6."
     },
     {
@@ -435,7 +459,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/priority_channel.hpp", "line": 39, "declaration": "enum class PriorityWaitPolicy : std::uint32_t { Yield, Spin, Adaptive };"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Priority routing has no replacement API in salias v6."
     },
     {
@@ -444,7 +468,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/extras/ringbuffer.hpp", "line": 29, "declaration": "class Ringbuffer {"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "The local bounded queue has no replacement API in salias v6."
     },
     {
@@ -453,7 +477,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/latest_by_key_channel.hpp", "line": 24, "declaration": "using LatestByKeyChannel"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -462,7 +486,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/latest_by_key_channel.hpp", "line": 12, "declaration": "using LatestByKeyMessage"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -471,7 +495,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/latest_by_key_channel.hpp", "line": 16, "declaration": "using LatestByKeyPublisher"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -480,7 +504,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/latest_by_key_channel.hpp", "line": 20, "declaration": "using LatestByKeySubscriber"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -489,7 +513,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/priority_channel.hpp", "line": 17, "declaration": "using PriorityPublisher"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -498,7 +522,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/priority_channel.hpp", "line": 21, "declaration": "using PrioritySubscriber"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -507,7 +531,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/priority_channel.hpp", "line": 13, "declaration": "using PriorityMessage"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -516,7 +540,7 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/priority_channel.hpp", "line": 11, "declaration": "using PriorityWaitPolicy"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     },
     {
@@ -525,20 +549,31 @@
       "status": "removed",
       "previous_location": {"file": "src/salias/include/salias/ringbuffer.hpp", "line": 12, "declaration": "using Ringbuffer"},
       "replacement": "None; removed permanently in v6.0.0",
-      "exports": {"header": false, "umbrella": false, "module": false, "cmake": false, "mcpp": false},
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
     }
   ],
   "removed_symbols": [
     "salias::Channel<Mode::LatestMpmc>",
     "salias::FifoMpmcChannel",
+    "salias::FifoMpmcPublisher",
+    "salias::FifoMpmcSubscriber",
     "salias::FifoMpscChannel",
+    "salias::FifoMpscPublisher",
+    "salias::FifoMpscSubscriber",
+    "salias::FixedConfig",
     "salias::LatestByKeyChannel",
     "salias::LatestByKeyMessage",
     "salias::LatestByKeyPublisher",
     "salias::LatestByKeySubscriber",
+    "salias::LatestMpmcPublisher",
+    "salias::LatestMpmcSubscriber",
     "salias::OrderedMpmcChannel",
+    "salias::OrderedMpmcPublisher",
+    "salias::OrderedMpmcSubscriber",
     "salias::OrderedMpscChannel",
+    "salias::OrderedMpscPublisher",
+    "salias::OrderedMpscSubscriber",
     "salias::PriorityMessage",
     "salias::PriorityPublisher",
     "salias::PrioritySubscriber",
@@ -556,8 +591,15 @@
   ],
   "external_evidence": {
     "status": "blocked",
-    "scope": ["LatestByKeyChannel", "PriorityPublisher", "PrioritySubscriber", "Ringbuffer", "typed LatestMpmc demand"],
+    "scope": [
+      "LatestByKeyChannel",
+      "PriorityPublisher",
+      "PrioritySubscriber",
+      "Ringbuffer",
+      "typed LatestMpmc demand"
+    ],
     "note": "Downstream source usage was not collected by decision; no external usage or migration-cost claim is made. Owner approval for removal is recorded separately in removal_metadata.",
     "evidence": "doc/api/channel-api-downstream-evidence.md"
-  }
+  },
+  "wire_protocol_version": 16
 }

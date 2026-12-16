@@ -363,7 +363,7 @@ def self_patterns(name, renames):
 def load_compile_commands(build):
     path = os.path.join(build, "compile_commands.json")
     if not os.path.isfile(path):
-        raise Failure(f"{path} does not exist; configure {build} with -DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+        raise Failure(f"{path} does not exist; run mcpp build --configure-only and select the matching target directory")
     try:
         with open(path, encoding="utf-8") as handle:
             entries = json.load(handle)

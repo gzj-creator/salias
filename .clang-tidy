@@ -6,7 +6,7 @@ Checks: >
   readability-*,
   modernize-*
 WarningsAsErrors: ''
-HeaderFilterRegex: '^(core|salias|test)/.*'
+HeaderFilterRegex: '(^|/)(core|salias|tests)/.*'
 CheckOptions:
   - key: readability-identifier-naming.ClassCase
     value: CamelCase

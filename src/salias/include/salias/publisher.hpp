@@ -1,15 +1,8 @@
 /**
  * @file src/salias/include/salias/publisher.hpp
- * @brief salias 公共 API 的发布端：零拷贝 claim/commit 与 offer/offer_batch 发布接口。
- * @details 位于 L7 公共外观层，Publisher 是生产者侧的用户入口，封装 L3 flow 层的
- *          producer 引擎。提供两种发布路径：
- *          - try_claim() + Publisher::commit()：零拷贝，先预留 ring 内 payload 写入区，
- *            用户直接写入共享内存，再由持有端点的 Publisher 提交，避免一次内存拷贝，
- *            适合低延迟热路径。
- *          - offer() / offer_batch()：便利接口，内部拷贝 payload 后提交，适合简单场景。
- *          Publisher 通过 std::shared_ptr<PublisherEndpoint> 共享底层通道状态，
- *          多个 Publisher 实例可绑定同一通道。线程安全由具体协议（MPSC/MPMC）保证。
- *          字节与消息数流控窗口在 claim/offer 时施加背压检查。
+ * @brief 发布者通过 send 复制数据或通过 try_publish 在预留区同步写入。
+ * @details 需要延后提交时，使用 try_claim 并在同一发布端 commit。
+ *          同一发布者及其副本只能串行使用。不同发布者可并行使用。
  */
 #pragma once
 
@@ -19,11 +12,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <type_traits>
 #include <utility>
 
-#include "core/channel/message.hpp"
+#include "salias/detail/channel/message.hpp"
 #include "salias/config.hpp"
 #include "salias/error.hpp"
 #include "salias/message.hpp"
@@ -60,7 +54,7 @@ class PublishClaim<M, RawPayloadSchema> {
   /// @brief 转移一个尚未提交的发布 claim；来源对象变为无效，不能再提交。
   /// @param other 被转移的 claim，转移后处于 moved-from 状态。
   PublishClaim(PublishClaim&& other) noexcept;
-  /// @brief 释放当前未提交 claim 的句柄后，接管另一个 claim。
+  /// @brief 接管另一个 claim。目标不能持有尚未提交的预留。
   /// @param other 被转移的 claim。
   /// @return *this。
   PublishClaim& operator=(PublishClaim&& other) noexcept;
@@ -74,7 +68,7 @@ class PublishClaim<M, RawPayloadSchema> {
   /**
    * @brief 返回已预留的 ring 内 payload 写入区。
    * @return 指向共享内存 ring 内写入区的可变 span。
-   * @note 调用方必须在 Publisher::commit() 前完成写入，且不能在 claim 对象销毁后继续持有该 span。
+   * @note 调用方必须在 Publisher::commit() 前完成写入，提交、移出或销毁 claim 后不得再访问该 span。
    *       span 指向的内存位于共享内存段，映射在所有进程地址空间。
    */
   std::span<std::byte> payload() noexcept;
@@ -99,13 +93,27 @@ class PublishClaim<M, RawPayloadSchema> {
 
 /**
  * @brief 发布端，向通道写入消息的生产者接口。
- * @details 封装 L3 flow 层 producer 引擎，通过 shared_ptr<PublisherEndpoint> 共享
- *          通道状态。提供零拷贝（try_claim）与拷贝（offer/offer_batch）两种发布路径。
- *          由 Channel::publisher() 创建，对同一通道可创建多个 Publisher 实例。
+ * @details 端点共享通道映射。最后一个副本析构前需提交全部预留，之后发布槽可被复用。
  */
 template <Mode M>
 class Publisher<M, RawPayloadSchema> {
  public:
+  /// 成功预留后同步调用一次写入器并提交，失败不调用。写入器必须填满正文。
+  /// 回调中的可写视图仅在调用期间有效，不得通过端点副本重入或销毁发布者。
+  template <class Writer>
+    requires requires(Writer& write) {
+      { write(std::span<std::byte>{}) } noexcept -> std::same_as<void>;
+    }
+  [[nodiscard]] Result<void> try_publish(std::size_t payload_len, Writer&& write) noexcept {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Writer>>) {
+      if (!write) return std::unexpected(Error::BadConfig);
+    }
+    auto claim = try_claim(payload_len);
+    if (!claim) return std::unexpected(claim.error());
+    write(claim->payload());
+    return commit(std::move(*claim));
+  }
+
   /**
    * @brief 零拷贝预留一条消息的 ring 内 payload 写入区。
    * @param payload_len 期望的负载字节数。
@@ -131,36 +139,36 @@ class Publisher<M, RawPayloadSchema> {
    * @brief 提交由当前 Publisher 申请的 claim，使帧对外可见。
    * @param claim 已填充的 claim；通过移动语义转移，提交后失效。
    * @pre claim 必须由当前 Publisher（或其副本）申请，且 Publisher 必须存活。
-   * @note 归属不匹配时调试构建触发断言，发布构建拒绝提交且不访问其他发布端。
-   *       提交本身使用当前 Publisher 的端点，claim 不再持有 shared_ptr。
+   * @retval Error::BadConfig 已提交、已移出或发布端不匹配。归属不匹配时原端点仍可提交。
    */
-  void commit(PublishClaim<M, RawPayloadSchema>&& claim) noexcept;
+  Result<void> commit(PublishClaim<M, RawPayloadSchema>&& claim) noexcept;
 
   /**
    * @brief 尝试把 payload 作为一条消息发布（内部拷贝后提交）。
-   * @param payload 待发布的负载数据视图。
-   * @retval true 发布成功。
+   * @param payload 待发布的字节视图。可传入字节容器，长度为零时发送空消息。
+   * @return 发布成功返回空结果，失败返回对应错误。
    * @retval Error::BackPressured 字节/消息数流控窗口达上限，或当前无法复用环空间。
    * @retval Error::MessageTooLarge payload 超过环容量，或 LatestMpmc 单帧超过保留水位。
    */
-  Result<bool> offer(std::span<const std::byte> payload) noexcept;
+  Result<void> send(std::span<const std::byte> payload) noexcept;
 
   /** @brief 发布带 TTL 的消息；截止时间在调用时采样，0 表示立即到期。 */
-  Result<bool> offer_for(std::span<const std::byte> payload, std::chrono::nanoseconds ttl) noexcept;
+  Result<void> send_for(std::span<const std::byte> payload, std::chrono::nanoseconds ttl) noexcept;
 
   /**
    * @brief 按固定类型发布一条消息。
    * @tparam T 可按对象表示复制的固定大小消息类型。
    * @param value 待复制到共享 ring 的本地值。
-   * @retval true 发布成功。
+   * @return 发布成功返回空结果，失败返回对应错误。
    * @retval Error::BackPressured 环形缓冲或流控窗口暂时不可用。
    * @retval Error::MessageTooLarge sizeof(T) 超过通道可容纳的单帧大小。
    * @note 该接口不分配堆内存；内部只将 T 的对象表示复制一次到共享 ring。
    *       T 及其成员不得包含进程内指针，发布端和订阅端必须使用兼容的布局。
    */
   template <detail::WireMessage T>
-  Result<bool> send(const T& value) noexcept {
-    return offer(detail::as_bytes(value));
+  requires (!std::convertible_to<const T&, std::span<const std::byte>>)
+  Result<void> send(const T& value) noexcept {
+    return send(detail::as_bytes(value));
   }
 
   /**
@@ -168,13 +176,14 @@ class Publisher<M, RawPayloadSchema> {
    * @tparam T 可按对象表示复制的固定大小消息类型。
    * @param value 待复制到共享 ring 的本地值。
    * @param ttl 从本次调用开始计算的消息有效时长。
-   * @retval true 发布成功。
+   * @return 发布成功返回空结果，失败返回对应错误。
    * @retval Error::BadConfig ttl 为负数。
-   * @note T 的复制和 TTL 语义与 send() / offer_for() 一致。
+   * @note 字节容器只发送其内容，其他类型按对象表示复制。
    */
   template <detail::WireMessage T>
-  Result<bool> send_for(const T& value, std::chrono::nanoseconds ttl) noexcept {
-    return offer_for(detail::as_bytes(value), ttl);
+  requires (!std::convertible_to<const T&, std::span<const std::byte>>)
+  Result<void> send_for(const T& value, std::chrono::nanoseconds ttl) noexcept {
+    return send_for(detail::as_bytes(value), ttl);
   }
 
   /**
@@ -185,16 +194,18 @@ class Publisher<M, RawPayloadSchema> {
    * @retval Error::MessageTooLarge 第一条消息过大。
    * @note 批量发布减少每条消息的发布开销；返回值为实际发布条数，调用方据此重试剩余。
    */
-  Result<std::size_t> offer_batch(std::span<const std::span<const std::byte>> payloads) noexcept;
+  Result<std::size_t> send_batch(std::span<const std::span<const std::byte>> payloads) noexcept;
 
   /**
    * @brief 按顺序发布同一 TTL 的消息批次；背压时返回已发布前缀长度。
    * @note 整个批次共用从本次调用开始计算的截止时间；变长批次逐帧提交。
    */
-  Result<std::size_t> offer_batch_for(std::span<const std::span<const std::byte>> payloads,
+  Result<std::size_t> send_batch_for(std::span<const std::span<const std::byte>> payloads,
                                       std::chrono::nanoseconds ttl) noexcept;
 
  private:
+  Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
+                                      std::optional<std::uint64_t> deadline) noexcept;
   /// 创建绑定到共享通道状态的发布端。
   explicit Publisher(std::shared_ptr<PublisherEndpoint<M>> endpoint) noexcept;
 
@@ -236,18 +247,25 @@ class Publisher<M, Schema> {
  public:
   using T = typename Schema::message_type;
 
-  Publisher() noexcept = default;
-
-  template <class U>
-    requires std::same_as<std::remove_cvref_t<U>, T>
-  Result<bool> send(U&& value) noexcept {
-    return publisher_.send(value);
+  /// 使用 schema 固定的字节数。成功时写入器应填入完整的 T 对象表示。
+  template <class Writer>
+    requires requires(Writer& write) {
+      { write(std::span<std::byte>{}) } noexcept -> std::same_as<void>;
+    }
+  [[nodiscard]] Result<void> try_publish(Writer&& write) noexcept {
+    return publisher_.try_publish(sizeof(T), std::forward<Writer>(write));
   }
 
   template <class U>
     requires std::same_as<std::remove_cvref_t<U>, T>
-  Result<bool> send_for(U&& value, std::chrono::nanoseconds ttl) noexcept {
-    return publisher_.send_for(value, ttl);
+  Result<void> send(U&& value) noexcept {
+    return publisher_.send(detail::as_bytes(value));
+  }
+
+  template <class U>
+    requires std::same_as<std::remove_cvref_t<U>, T>
+  Result<void> send_for(U&& value, std::chrono::nanoseconds ttl) noexcept {
+    return publisher_.send_for(detail::as_bytes(value), ttl);
   }
 
   Result<PublishClaim<M, Schema>> try_claim() noexcept {
@@ -267,8 +285,8 @@ class Publisher<M, Schema> {
   }
 
   /// @brief 提交 schema-bound claim；委托给底层 raw Publisher 完成归属校验与发布。
-  void commit(PublishClaim<M, Schema>&& claim) noexcept {
-    publisher_.commit(std::move(claim.claim_));
+  Result<void> commit(PublishClaim<M, Schema>&& claim) noexcept {
+    return publisher_.commit(std::move(claim.claim_));
   }
 
  private:
@@ -280,12 +298,5 @@ class Publisher<M, Schema> {
   template <Mode, class>
   friend class Channel;
 };
-
-using FifoMpscPublisher = Publisher<Mode::FifoMpsc>;            ///< FIFO MPSC 发布端别名。
-using FifoMpmcPublisher = Publisher<Mode::FifoMpmc>;  ///< FIFO 多生产者多消费者广播发布端别名。
-using OrderedMpscPublisher = Publisher<Mode::OrderedMpsc>;      ///< 保序 MPSC 发布端别名。
-using OrderedMpmcPublisher =
-    Publisher<Mode::OrderedMpmc>;  ///< 保序多生产者多消费者广播发布端别名。
-using LatestMpmcPublisher = Publisher<Mode::LatestMpmc>;  ///< 丢旧 fanout 发布端别名。
 
 }  // namespace salias

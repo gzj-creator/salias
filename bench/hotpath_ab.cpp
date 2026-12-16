@@ -4,7 +4,7 @@
  * @details 不依赖 Google Benchmark。消费者空转时不在测试里额外 yield，
  *          这样测到的是通道自己的轮询行为。每条消息带序号，收齐后核对。
  */
-#include <salias/salias.hpp>
+#include "salias/salias.hpp"
 
 #include <pthread.h>
 #include <sched.h>
@@ -19,7 +19,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -53,6 +55,7 @@ std::uint64_t monotonic_ns() noexcept {
 }
 
 void pin_cpu(int cpu) noexcept {
+#if defined(__linux__)
   cpu_set_t set;
   CPU_ZERO(&set);
   const int ncpu = static_cast<int>(std::thread::hardware_concurrency());
@@ -61,6 +64,9 @@ void pin_cpu(int cpu) noexcept {
   }
   CPU_SET(cpu % ncpu, &set);
   pthread_setaffinity_np(pthread_self(), sizeof(set), &set);
+#else
+  static_cast<void>(cpu);
+#endif
 }
 
 double median_of(std::vector<double> values) {
@@ -83,11 +89,10 @@ std::uint64_t median_u64(std::vector<std::uint64_t> values) {
   return values[values.size() / 2];
 }
 
-salias::Config make_config(std::string name, salias::Mode mode, std::uint32_t producers,
+salias::Config make_config(std::string name, std::uint32_t producers,
                            std::size_t capacity = kRingCapacity) {
   salias::Config config;
   config.name = std::move(name);
-  config.mode = mode;
   config.capacity = capacity;
   config.num_producers = producers;
   config.num_consumers = 1;
@@ -98,8 +103,8 @@ template <salias::Mode M>
 bool offer_one(salias::Publisher<M>& publisher, const Payload& payload, std::uint64_t& backpressure) {
   const auto bytes = std::as_bytes(std::span{&payload, 1});
   for (;;) {
-    auto offered = publisher.offer(bytes);
-    if (offered && offered.value()) {
+    auto offered = publisher.send(bytes);
+    if (offered) {
       return true;
     }
     if (!offered && offered.error() == salias::Error::BackPressured) {
@@ -113,16 +118,14 @@ bool offer_one(salias::Publisher<M>& publisher, const Payload& payload, std::uin
 template <salias::Mode M>
 Sample run_spsc_xthread(std::uint64_t messages, int rep) {
   auto created = salias::Channel<M>::create(
-      make_config("hotpath-spsc-" + std::to_string(::getpid()) + "-" + std::to_string(rep),
-                  M == salias::Mode::OrderedMpsc ? salias::Mode::OrderedMpsc : salias::Mode::FifoMpsc,
-                  1));
+      make_config("hotpath-spsc-" + std::to_string(::getpid()) + "-" + std::to_string(rep), 1));
   if (!created) {
     std::cerr << "create failed\n";
     std::exit(2);
   }
   auto channel = std::move(created).value();
-  auto publisher = channel.publisher();
-  auto subscriber = channel.subscriber();
+  auto publisher = channel.publisher().value();
+  auto subscriber = channel.subscriber().value();
   std::atomic<bool> start{false};
   std::atomic<bool> failed{false};
   std::atomic<std::uint64_t> backpressure{0};
@@ -175,16 +178,14 @@ Sample run_spsc_xthread(std::uint64_t messages, int rep) {
 template <salias::Mode M>
 Sample run_spsc_poll(std::uint64_t messages, int rep) {
   auto created = salias::Channel<M>::create(
-      make_config("hotpath-poll-" + std::to_string(::getpid()) + "-" + std::to_string(rep),
-                  M == salias::Mode::OrderedMpsc ? salias::Mode::OrderedMpsc : salias::Mode::FifoMpsc,
-                  1));
+      make_config("hotpath-poll-" + std::to_string(::getpid()) + "-" + std::to_string(rep), 1));
   if (!created) {
     std::cerr << "create failed\n";
     std::exit(2);
   }
   auto channel = std::move(created).value();
-  auto publisher = channel.publisher();
-  auto subscriber = channel.subscriber();
+  auto publisher = channel.publisher().value();
+  auto subscriber = channel.subscriber().value();
   std::atomic<bool> start{false};
   std::atomic<bool> failed{false};
   std::atomic<std::uint64_t> backpressure{0};
@@ -210,7 +211,7 @@ Sample run_spsc_poll(std::uint64_t messages, int rep) {
   start.store(true, std::memory_order_release);
   const std::uint64_t t0 = monotonic_ns();
   while (expect < messages) {
-    const std::size_t got = subscriber.poll(256, [&](const salias::Message& message) noexcept {
+    const std::size_t got = subscriber.template poll<32, 256>([&](const salias::Message& message) noexcept {
       Payload received{};
       std::memcpy(&received, message.payload.data(), sizeof(received));
       if (received.seq != expect) {
@@ -240,16 +241,15 @@ Sample run_spsc_poll(std::uint64_t messages, int rep) {
 template <salias::Mode M>
 Sample run_producer_side(std::uint64_t messages, int rep) {
   auto created = salias::Channel<M>::create(make_config(
-      "hotpath-prod-" + std::to_string(::getpid()) + "-" + std::to_string(rep),
-      M == salias::Mode::OrderedMpsc ? salias::Mode::OrderedMpsc : salias::Mode::FifoMpsc, 1,
+      "hotpath-prod-" + std::to_string(::getpid()) + "-" + std::to_string(rep), 1,
       kLargeRingCapacity));
   if (!created) {
     std::cerr << "create failed\n";
     std::exit(2);
   }
   auto channel = std::move(created).value();
-  auto publisher = channel.publisher();
-  auto subscriber = channel.subscriber();
+  auto publisher = channel.publisher().value();
+  auto subscriber = channel.subscriber().value();
   std::atomic<bool> start{false};
   std::atomic<bool> failed{false};
   std::atomic<std::uint64_t> consumed{0};
@@ -260,7 +260,7 @@ Sample run_producer_side(std::uint64_t messages, int rep) {
     while (!start.load(std::memory_order_acquire)) {
     }
     while (expect < messages) {
-      const std::size_t got = subscriber.poll(256, [&](const salias::Message& message) noexcept {
+      const std::size_t got = subscriber.template poll<32, 256>([&](const salias::Message& message) noexcept {
         Payload received{};
         std::memcpy(&received, message.payload.data(), sizeof(received));
         if (received.seq != expect) {
@@ -304,15 +304,14 @@ Sample run_producer_side(std::uint64_t messages, int rep) {
 template <salias::Mode M>
 Sample run_offer_only(std::uint64_t messages, int rep) {
   auto created = salias::Channel<M>::create(make_config(
-      "hotpath-offer-" + std::to_string(::getpid()) + "-" + std::to_string(rep),
-      M == salias::Mode::OrderedMpsc ? salias::Mode::OrderedMpsc : salias::Mode::FifoMpsc, 1,
+      "hotpath-offer-" + std::to_string(::getpid()) + "-" + std::to_string(rep), 1,
       kLargeRingCapacity));
   if (!created) {
     std::cerr << "create failed\n";
     std::exit(2);
   }
   auto channel = std::move(created).value();
-  auto publisher = channel.publisher();
+  auto publisher = channel.publisher().value();
   pin_cpu(0);
   Payload payload{};
   std::uint64_t backpressure = 0;
@@ -336,16 +335,14 @@ Sample run_offer_only(std::uint64_t messages, int rep) {
 template <salias::Mode M>
 Sample run_spsc_roundtrip(std::uint64_t messages, int rep) {
   auto created = salias::Channel<M>::create(
-      make_config("hotpath-rt-" + std::to_string(::getpid()) + "-" + std::to_string(rep),
-                  M == salias::Mode::OrderedMpsc ? salias::Mode::OrderedMpsc : salias::Mode::FifoMpsc,
-                  1));
+      make_config("hotpath-rt-" + std::to_string(::getpid()) + "-" + std::to_string(rep), 1));
   if (!created) {
     std::cerr << "create failed\n";
     std::exit(2);
   }
   auto channel = std::move(created).value();
-  auto publisher = channel.publisher();
-  auto subscriber = channel.subscriber();
+  auto publisher = channel.publisher().value();
+  auto subscriber = channel.subscriber().value();
   pin_cpu(0);
   Payload payload{};
   std::uint64_t backpressure = 0;
@@ -378,11 +375,57 @@ Sample run_spsc_roundtrip(std::uint64_t messages, int rep) {
   return sample;
 }
 
+// 每组先提交奇数帧，再补偶数帧。测量同一发布端有多个未提交区间时的成本。
+template <salias::Profile P>
+Sample run_commit_gaps(std::uint64_t messages, int rep) {
+  constexpr auto mode = salias::Mode::FifoMpsc;
+  constexpr std::size_t group = 256;
+  auto cfg = make_config("gaps-" + std::to_string(::getpid()) + "-" + std::to_string(rep), 1);
+  cfg.profile = P;
+  cfg.publication_window = group * salias::frame::frame_len(kPayloadSize);
+  auto channel = salias::Channel<mode>::create(cfg).value();
+  auto pub = channel.publisher().value();
+  auto sub = channel.subscriber().value();
+  std::array<std::optional<salias::PublishClaim<mode>>, group> claims;
+  std::uint64_t seen = 0;
+  bool valid = true;
+  pin_cpu(0);
+  const auto start = monotonic_ns();
+  while (seen < messages) {
+    const auto count = std::min<std::uint64_t>(group, messages - seen);
+    for (std::size_t i = 0; i < count; ++i) {
+      auto& claim = claims[i].emplace(pub.try_claim(kPayloadSize).value());
+      const Payload data{seen + i};
+      std::memcpy(claim.payload().data(), &data, sizeof(data));
+    }
+    for (std::size_t i = 1; i < count; i += 2) {
+      if (!pub.commit(std::move(*claims[i]))) throw std::runtime_error("commit failed");
+    }
+    if (sub.try_recv()) {
+      throw std::runtime_error("read beyond uncommitted claim");
+    }
+    for (std::size_t i = 0; i < count; i += 2) {
+      if (!pub.commit(std::move(*claims[i]))) throw std::runtime_error("commit failed");
+    }
+    const auto got = sub.template poll<8, group>([&](const salias::Message& m) noexcept {
+      std::uint64_t seq;
+      std::memcpy(&seq, m.payload.data(), sizeof(seq));
+      valid = valid && seq == seen && m.sequence == seen;
+      ++seen;
+    });
+    if (!valid || got != count) {
+      throw std::runtime_error("incorrect delivery after out-of-order commits");
+    }
+  }
+  const double ns = static_cast<double>(monotonic_ns() - start) / static_cast<double>(seen);
+  return {.ns_per_msg = ns, .mmsgs = 1000.0 / ns};
+}
+
 template <salias::Mode M, bool Batch = false>
 Sample run_4p(std::uint64_t messages_per_producer, int rep) {
   constexpr std::uint32_t kProducers = 4;
   auto created = salias::Channel<M>::create(make_config(
-      "hotpath-4p-" + std::to_string(::getpid()) + "-" + std::to_string(rep), M,
+      "hotpath-4p-" + std::to_string(::getpid()) + "-" + std::to_string(rep),
       kProducers));
   if (!created) {
     std::cerr << "create failed\n";
@@ -392,9 +435,9 @@ Sample run_4p(std::uint64_t messages_per_producer, int rep) {
   std::vector<salias::Publisher<M>> publishers;
   publishers.reserve(kProducers);
   for (std::uint32_t i = 0; i < kProducers; ++i) {
-    publishers.push_back(channel.publisher());
+    publishers.push_back(channel.publisher().value());
   }
-  auto subscriber = channel.subscriber();
+  auto subscriber = channel.subscriber().value();
   std::atomic<bool> start{false};
   std::atomic<bool> failed{false};
   std::atomic<std::uint64_t> backpressure{0};
@@ -427,7 +470,7 @@ Sample run_4p(std::uint64_t messages_per_producer, int rep) {
   if constexpr (Batch) {
     std::uint64_t got = 0;
     while (got < total && !failed.load(std::memory_order_relaxed)) {
-      subscriber.poll(256, [&](const salias::Message& message) noexcept {
+      subscriber.template poll<32, 256>([&](const salias::Message& message) noexcept {
         Payload received{};
         std::memcpy(&received, message.payload.data(), sizeof(received));
         const auto id = static_cast<std::uint32_t>(received.seq >> 48);
@@ -522,6 +565,7 @@ int main(int argc, char** argv) {
       only = argv[++i];
     }
   }
+  if (reps < 1 || messages < 4) return 2;
   std::cout << "INFO threads=" << std::thread::hardware_concurrency()
             << " messages=" << messages << " payload=" << kPayloadSize
             << " ring=" << kRingCapacity << " reps=" << reps << " warmup=1\n";
@@ -562,6 +606,16 @@ int main(int argc, char** argv) {
   if (selected("fifo_spsc_roundtrip")) {
     repeat("fifo_spsc_roundtrip", reps, [&](int rep) {
       return run_spsc_roundtrip<salias::Mode::FifoMpsc>(messages, rep);
+    });
+  }
+  if (selected("fifo_commit_gaps")) {
+    repeat("fifo_commit_gaps", reps, [&](int rep) {
+      return run_commit_gaps<salias::Profile::Throughput>(messages, rep);
+    });
+  }
+  if (selected("low_latency_commit_gaps")) {
+    repeat("low_latency_commit_gaps", reps, [&](int rep) {
+      return run_commit_gaps<salias::Profile::LowLatency>(messages, rep);
     });
   }
   if (selected("fifo_4p1c")) {

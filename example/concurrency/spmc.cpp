@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <thread>
 
-#include "../quote.hpp"
+#include "example/quote.hpp"
 
 namespace {
 
@@ -41,7 +41,7 @@ int main() {
   const std::string name = salias_demo::unique_name("salias-example-concurrency-spmc");
   auto channel = salias_demo::unwrap(Channel::create(name), "create");
 
-  auto publisher = salias_demo::unwrap(channel.publisher(0), "publisher(0)");
+  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher()");
   auto strategy = salias_demo::unwrap(channel.subscriber(0), "subscriber(0)");
   auto monitor = salias_demo::unwrap(channel.subscriber(1), "subscriber(1)");
 

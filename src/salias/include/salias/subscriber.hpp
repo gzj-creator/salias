@@ -1,15 +1,8 @@
 /**
  * @file src/salias/include/salias/subscriber.hpp
- * @brief salias 公共 API 的订阅端：单条/批量接收与轮询接口。
- * @details 位于 L7 公共外观层，Subscriber 是消费者侧的用户入口，封装 L3 flow 层的
- *          consumer 引擎。提供三种接收路径：
- *          - try_recv()：非阻塞单条接收，返回借用视图，需配合 release() 释放环空间。
- *          - recv()：阻塞等待一条可读消息（经 L4 wait strategy 自旋/退避）。
- *          - poll()：批量轮询，分函数指针回调和模板 callable 两种重载。
- *          模板 callable 重载内联于头文件，避免跨 .so 边界的每消息间接调用，
- *          且按批（kChunk=32）累积进度后统一 flush，减少对生产者的可见进度更新频率，
- *          降低缓存行争用。fanout 模式下每个 Subscriber 携带独立订阅索引，实现多消费者
- *          各自独立消费进度。通过 std::shared_ptr<SubscriberEndpoint> 共享底层通道状态。
+ * @brief 单条借用、复制接收和批量轮询。
+ * @details 每个订阅者独立消费。端点副本共用游标，须串行使用。
+ *          poll 回调和复制接收自动确认进度。借用视图由调用者显式 release。
  */
 #pragma once
 
@@ -41,7 +34,7 @@ class Subscriber;
 
 /**
  * @brief 订阅端，从通道读取消息的消费者接口。
- * @details 封装 L3 flow 层 consumer 引擎，通过 shared_ptr<SubscriberEndpoint> 共享
+ * @details 封装通道接收端，通过 shared_ptr<SubscriberEndpoint> 共享
  *          通道状态。每个端点持有带 generation 的订阅注册；Subscriber 拷贝共享同一注册，
  *          最后一个副本析构时注销并释放槽位。接收到的 Message 为借用视图，
  *          需通过 release() 释放对应环空间以供生产者回收复用。
@@ -51,13 +44,10 @@ class Subscriber<M, RawPayloadSchema> {
  public:
   Subscriber() noexcept = default;
 
-  /// 批量轮询使用的 C 风格函数指针回调类型；user 为透传的用户上下文指针。
-  using PollCallback = void (*)(const Message& message, void* user) noexcept;
-
   /**
    * @brief 非阻塞尝试接收一条已提交消息。
    * @return 已提交消息的借用视图，或当前无可读消息时返回 std::nullopt。
-   * @note 返回的 Message 需后续通过 release() 释放环空间。
+   * @note 在同一端点继续读取前先 release。回调内不可再次接收或确认同一端点。
    *       LatestMpmc 在同一 producer ring 有未释放借用时跳过该 ring，仍可读取其他 ring。
    */
   std::optional<Message> try_recv() noexcept;
@@ -68,7 +58,11 @@ class Subscriber<M, RawPayloadSchema> {
    * @note Lagged 会推进到保留窗口起点，但不返回或借用消息；调用方重试即可接收。
    *       Reliable 订阅端保持背压语义，不会生成 Lagged。无效端点返回 BadConfig。
    */
-  Result<std::optional<Message>> try_recv_checked() noexcept;
+  Result<std::optional<Message>> try_recv_checked() noexcept
+    requires(M == Mode::LatestMpmc)
+  {
+    return receive_checked();
+  }
 
   /**
    * @brief 按固定类型复制接收一条消息，并自动释放共享 ring 槽位。
@@ -80,7 +74,7 @@ class Subscriber<M, RawPayloadSchema> {
    */
   template <detail::WireMessage T>
   Result<std::optional<T>> try_recv_copy() noexcept {
-    auto received = try_recv_checked();
+    auto received = receive_checked();
     if (!received) {
       return std::unexpected(received.error());
     }
@@ -92,9 +86,11 @@ class Subscriber<M, RawPayloadSchema> {
   }
 
   /// @return DropOldest 端点已观测到的淘汰条数；Reliable 端点始终为 0。
-  std::uint64_t lagged_messages() const noexcept;
+  std::uint64_t lagged_messages() const noexcept
+    requires(M == Mode::LatestMpmc);
   /// @return DropOldest 端点主动跳过的保留消息条数；Reliable 端点始终为 0。
-  std::uint64_t skipped_messages() const noexcept;
+  std::uint64_t skipped_messages() const noexcept
+    requires(M == Mode::LatestMpmc);
   /// @return 此端点在当前进程中跳过的过期消息数。
   std::uint64_t expired_messages() const noexcept;
 
@@ -103,16 +99,17 @@ class Subscriber<M, RawPayloadSchema> {
    * @return 推进的消息条数（淘汰 + 主动跳过），或 BackPressured / BadConfig。
    * @note 有未释放借用或淘汰竞争时返回 BackPressured，不改变进度或计数。
    *       仅支持 LatestMpmc 的 DropOldest 订阅端；Reliable 端点、非法索引、无效端点和
-   *       其他模式返回 BadConfig。
+   *       可靠通道不提供该操作。
    *       仅对该 ring 的已发布快照生效，后续写入仍可能淘汰目标帧。
    */
-  Result<std::uint64_t> skip_to_latest(std::uint32_t producer_id = 0) noexcept;
+  Result<std::uint64_t> skip_to_latest(std::uint32_t producer_id = 0) noexcept
+    requires(M == Mode::LatestMpmc);
 
   /**
    * @brief 阻塞等待直到有一条已提交消息可读，并返回借用的 payload 视图。
-   * @return 可读消息的借用视图（始终有效，因会等待至有消息）。
+   * @return 有效端点等待并返回可读消息。默认构造或移出的端点直接返回空 Message。
    * @note 调用者处理完后必须通过 release() 释放消息占用的环形空间。
-   *       内部经 L4 wait strategy（自旋 + 退避）等待生产者发布。
+   *       内部先自旋再等待通知。该调用没有超时或取消，需自行控制退出时用 poll 或 try_recv。
    */
   Message recv() noexcept;
 
@@ -142,62 +139,42 @@ class Subscriber<M, RawPayloadSchema> {
    */
   void release(const Message& message) noexcept;
 
-  /**
-   * @brief 批量轮询最多 max_messages 条消息，并在回调返回后自动释放每条消息。
-   * @param max_messages 单次轮询的最大消息数上限。
-   * @param callback 每条消息的回调函数指针。
-   * @param user 透传给回调的用户上下文指针。
-   * @return 实际处理的消息数。
-   * @note callback 收到的 payload 只在当前回调期间有效，调用者不能在回调后继续持有。
-   *       LatestMpmc 按最多 32 条的内部批次 pin，整批回调完成后统一释放。
-   */
-  std::size_t poll(std::uint32_t max_messages, PollCallback callback, void* user) noexcept;
-
-  /**
-   * @brief 使用不抛异常的 C++ callable 批量轮询消息。
-   * @tparam Handler 可调用对象类型，须满足 noexcept 且接受 const Message&。
-   * @param max_messages 单次轮询的最大消息数上限。
-   * @param handler 每条消息的处理器，以转发引用传入。
-   * @return 实际处理的消息数。
-   * @note handler 在头文件循环内内联执行，避免跨 .so 边界的每消息间接调用；
-   *       进度按批 flush（fetch_batch + flush_batch），减少对生产者的可见进度更新。
-   *       LatestMpmc 按最多 32 条的内部批次 pin，整批回调完成后统一释放。
-   */
-  template <class Handler>
-  std::size_t poll(std::uint32_t max_messages, Handler&& handler) noexcept {
-    using HandlerType = std::remove_reference_t<Handler>;
-    // 编译期校验 handler 签名：必须 noexcept 且接受 const Message&，
-    // 保证热路径中不会抛出异常（核心引擎全程 noexcept 约束）。
-    static_assert(std::is_nothrow_invocable_v<HandlerType&, const Message&>,
-                  "Subscriber::poll handler must be noexcept and accept const Message&");
-    if (max_messages == 0) {
-      return 0;
+  /// 一次最多处理 MaxMessages 条，每 Chunk 条确认一次，未满也会返回。
+  /// 省略总数时等于 Chunk。全部省略时 Throughput / Latest 为 32，LowLatency 为 8。
+  /// 消息只在回调期间可用。不要在回调中手动 release 或重入同一端点。
+  template <std::uint32_t Chunk, std::uint32_t MaxMessages = Chunk, class Handler>
+    requires(Chunk > 0 && MaxMessages > 0 && requires(Handler& handle, const Message& msg) {
+      { handle(msg) } noexcept;
+    })
+  std::size_t poll(Handler&& handler) noexcept {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
+      if (!handler) return 0;
     }
-    // 按批处理，每批最多 kChunk 条；用栈上缓冲区暂存，统一 fetch 后逐条回调再 flush。
-    constexpr std::uint32_t kChunk = 32;
-    detail::PollMessageBuffer<kChunk> storage;
-    Message* buffer = storage.data();
-    std::size_t consumed = 0;
-    while (consumed < max_messages) {
-      // 计算本批应取条数：剩余需求与 kChunk 取较小值。
-      const std::uint32_t remaining =
-          static_cast<std::uint32_t>(std::min<std::size_t>(kChunk, max_messages - consumed));
-      const std::size_t got = fetch_batch(buffer, remaining);
-      if (got == 0) {
-        break;  // 本批无可读消息，提前结束轮询。
-      }
-      for (std::size_t i = 0; i < got; ++i) {
-        handler(buffer[i]);
-      }
-      // 整批处理完毕后再 flush 消费进度，减少对生产者进度字段的写次数（缓存行争用）。
+    constexpr auto count = std::min(Chunk, MaxMessages);
+    detail::PollMessageBuffer<count> storage;
+    auto* messages = storage.data();
+    std::uint32_t total = 0;
+    while (total < MaxMessages) {
+      const auto limit = std::min(count, MaxMessages - total);
+      const auto got = fetch_batch(messages, limit);
+      if (!got) break;
+      for (std::size_t i = 0; i < got; ++i) handler(std::as_const(messages[i]));
       flush_batch();
-      consumed += got;
+      total += static_cast<std::uint32_t>(got);
     }
-    return consumed;
+    return total;
+  }
+
+  template <class Handler>
+    requires requires(Handler& handle, const Message& msg) { { handle(msg) } noexcept; }
+  std::size_t poll(Handler&& handler) noexcept {
+    return low_latency() ? poll<8>(handler) : poll<32>(handler);
   }
 
  private:
+  Result<std::optional<Message>> receive_checked() noexcept;
   bool valid() const noexcept;
+  bool low_latency() const noexcept;
 
   template <detail::WireMessage T>
   Result<T> copy_received(const Message& message) noexcept {
@@ -242,6 +219,20 @@ class Subscriber<M, Schema> {
 
   Subscriber() noexcept = default;
 
+  /// 逐条复制出已校验 schema 的值，确认时机与变长消息的 poll 相同。
+  template <std::uint32_t... Limits, class Handler>
+    requires(sizeof...(Limits) <= 2 && ((Limits > 0) && ...) &&
+             requires(Handler& handle, const T& value) { { handle(value) } noexcept; })
+  std::size_t poll(Handler&& handler) noexcept {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
+      if (!handler) return 0;
+    }
+    return subscriber_.template poll<Limits...>([&](const Message& msg) noexcept {
+      const T value = detail::copy_from_bytes<T>(msg.payload);
+      handler(value);
+    });
+  }
+
   Result<std::optional<T>> try_recv_copy() noexcept {
     auto received = subscriber_.try_recv_checked_fixed(sizeof(T));
     if (!received) {
@@ -266,11 +257,14 @@ class Subscriber<M, Schema> {
     return Result<T>{std::in_place, value};
   }
 
-  std::uint64_t lagged_messages() const noexcept { return subscriber_.lagged_messages(); }
-  std::uint64_t skipped_messages() const noexcept { return subscriber_.skipped_messages(); }
+  std::uint64_t lagged_messages() const noexcept
+    requires(M == Mode::LatestMpmc) { return subscriber_.lagged_messages(); }
+  std::uint64_t skipped_messages() const noexcept
+    requires(M == Mode::LatestMpmc) { return subscriber_.skipped_messages(); }
   std::uint64_t expired_messages() const noexcept { return subscriber_.expired_messages(); }
 
-  Result<std::uint64_t> skip_to_latest(std::uint32_t producer_id = 0) noexcept {
+  Result<std::uint64_t> skip_to_latest(std::uint32_t producer_id = 0) noexcept
+    requires(M == Mode::LatestMpmc) {
     return subscriber_.skip_to_latest_fixed(producer_id, sizeof(T));
   }
 
@@ -283,12 +277,5 @@ class Subscriber<M, Schema> {
   template <Mode, class>
   friend class Channel;
 };
-
-using FifoMpscSubscriber = Subscriber<Mode::FifoMpsc>;        ///< FIFO MPSC 订阅端别名。
-using FifoMpmcSubscriber = Subscriber<Mode::FifoMpmc>;  ///< FIFO 多生产者多消费者广播订阅端别名。
-using OrderedMpscSubscriber = Subscriber<Mode::OrderedMpsc>;  ///< 保序 MPSC 订阅端别名。
-using OrderedMpmcSubscriber =
-    Subscriber<Mode::OrderedMpmc>;  ///< 保序多生产者多消费者广播订阅端别名。
-using LatestMpmcSubscriber = Subscriber<Mode::LatestMpmc>;  ///< 丢旧 fanout 订阅端别名。
 
 }  // namespace salias

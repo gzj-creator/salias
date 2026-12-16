@@ -1,69 +1,14 @@
-# 8 - L4 等待策略层
+# 轮询与阻塞等待
 
-> 上层文档：`3-layered-architecture-overview.md`
-> 一句话职责：为低延迟通道提供可内联的忙轮询等待策略，并显式标识提交路径是否需要唤醒。
+`poll`、`try_recv` 和 `try_recv_copy` 不等待下一条消息。
+通用及 Latest 还提供阻塞接收，公共通道使用 [AdaptiveFutex](../src/core/wait/futex_wait.hpp)。
 
-**技术栈**：C++23。namespace `salias::wait`，目录 `core/wait/`。
+- 前 64 次检查优先轮询。仍为空时，订阅端登记一次性通知，记下共享等待字的值，再扫描数据。
+- 发送端在通知已激活时推进等待字，发现有效等待者则唤醒。接收端只在等待字仍与快照相等时等待。
+  消息若正好在扫描与等待之间到达，值的变化会阻止读者错过发布。
+- Linux 单次 futex 等待上限为 1 ms，非 Linux 使用短时休眠并重新扫描。这个上限只控制一次等待，
+  阻塞接收本身没有超时。需要取消的循环应使用非阻塞接口。
+- 内部 [SpinPause](../src/core/wait/spin_pause.hpp) 在空读时执行一次 CPU 暂停并返回外层扫描，
+  不启用等待字通知。固定槽只提供非阻塞接收。
 
----
-
-## 1. 当前范围
-
-L4 只保留 `SpinPause`：等待期间循环读取共享等待字，并在每轮调用架构对应的 CPU relax 指令。
-当前双模引擎面向独占核、低延迟 IPC，不提供阻塞等待后端、运行时策略切换或退避策略族。
-
-```cpp
-template <class S>
-concept WaitStrategy = requires(S strategy, std::uint32_t* word, std::uint32_t expected) {
-  { strategy.wait(word, expected) } -> std::same_as<void>;
-  { strategy.wake(word) } -> std::same_as<void>;
-  { strategy.reset() } -> std::same_as<void>;
-  { strategy.needs_wake() } -> std::convertible_to<bool>;
-};
-```
-
-`needs_wake()` 是提交热路径的关键契约。`SpinPause::needs_wake()` 恒为 `false`，因此 `commit` 在编译期消除
-等待字的 `fetch_add` 与 `wake()` 调用，FIFO 模式不会因此引入额外共享 RMW。
-
----
-
-## 2. SpinPause
-
-`SpinPause` 的行为：
-
-- `wait`：当等待字仍等于期望值时持续忙轮询，并调用 `cpu_relax()`。
-- `wake`：空操作，因为等待方始终在轮询。
-- `reset`：空操作，无内部退避状态。
-- `needs_wake`：返回 `false`。
-
-`cpu_relax()` 在 x86 使用 pause 指令，在 AArch64 使用 yield 指令，降低紧循环对执行资源的争用；它不让线程
-进入睡眠，也不保证调度器让出 CPU。
-
----
-
-## 3. 与通道层的契约
-
-生产者提交顺序为：
-
-1. release-store 已提交帧元数据；
-2. 仅当 `wait.needs_wake()` 为真时更新等待字并调用 `wake()`。
-
-消费者在未发现可消费帧时调用 `wait()`，重新观察生产者可见位置或序列。FIFO 与 ordered 模式共用该契约，
-但排序与背压语义属于 L5，不由等待策略决定。
-
----
-
-## 4. 验证
-
-- 单元测试确认 `SpinPause` 提交不会修改等待字。
-- TSan 覆盖 FIFO、ordered、single 与 fanout 并发路径。
-- Release 汇编检查 FIFO 发布模板不包含共享 RMW 指令；ordered 模板只保留全局序列分配所需的 RMW。
-- IPC 性能 harness 使用忙轮询消费者，与 Aeron `BusySpinIdleStrategy` 对齐。
-
----
-
-## 5. 验收标准
-
-- `SpinPause::needs_wake()` 恒为 `false`，提交路径不产生通知流量。
-- 等待策略接口可静态内联，无虚调用和运行时分派。
-- sanitizer 与 IPC 冒烟测试覆盖所有五种公共通道模式。
+[等待测试](../tests/platform/futex_wait_test.cpp) · [通道测试](../tests/api/channel_api_test.cpp)

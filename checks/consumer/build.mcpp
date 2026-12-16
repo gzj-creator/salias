@@ -1,0 +1,15 @@
+#include <algorithm>
+#include <string>
+#include <string_view>
+
+import mcpp;
+
+int main() {
+  // 此示例也位于仓库内，与库一样避开 GCC 16 对非 ASCII 头路径的模块扫描。
+  const std::string path = mcpp::manifest_dir();
+  if (std::string_view(mcpp::compiler()) == "gcc" &&
+      std::ranges::any_of(path, [](unsigned char ch) { return ch >= 128; })) {
+    mcpp::rerun_if_changed("../../tools/mcpp/headers.specs");
+    mcpp::cxxflag(("-specs=" + path + "/../../tools/mcpp/headers.specs").c_str());
+  }
+}

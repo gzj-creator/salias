@@ -121,6 +121,13 @@ def engine_order(round_number, cell_index, group_index=0):
     return first, second
 
 
+def round_pairs(cells, round_number, group_index):
+    """Rotate the run order without changing a cell's ABBA phase."""
+    for position in range(len(cells)):
+        index = (position + round_number) % len(cells)
+        yield cells[index], engine_order(round_number, index, group_index)
+
+
 def run_case(args, case, number, output):
     if available_kib() < 1024 * 1024:
         raise RuntimeError("Less than 1 GiB MemAvailable; refusing the next case")
@@ -222,6 +229,8 @@ def run_case(args, case, number, output):
                     "--cpu-base", str(layout["worker_cpu_base"]),
                     "--cpu-stride", "1",
                 ]
+        elif args.salias_engine == "fixed":
+            command = [str(args.salias_client), "--scenario", "fixed", "--name", name, *common]
         else:
             command = [
                 str(args.salias_client),
@@ -271,6 +280,12 @@ def run_case(args, case, number, output):
         if len(results) != 1:
             raise RuntimeError(f"Expected one RESULT line: {prefix}")
         result = results[0]
+        if case["engine"] == "salias":
+            if args.salias_engine == "fast":
+                if result.get("library") != "fast-ring":
+                    raise RuntimeError(f"Wrong Fast Ring client: {prefix}")
+            elif result.get("scenario") != args.salias_engine:
+                raise RuntimeError(f"Wrong Salias channel: {prefix}")
         expected_published, expected_delivered, expected_samples = expected_counts(
             case["kind"], producers, consumers, messages_per_producer, sample_rate
         )
@@ -286,7 +301,8 @@ def run_case(args, case, number, output):
         elif consumers_detail and [int(item["consumer"]) for item in consumers_detail] != list(
                 range(consumers)):
             raise RuntimeError(f"Subscriber result mismatch: {prefix}")
-        if int(result["producers"]) != producers or int(result["consumers"]) != consumers:
+        if (int(result["producers"]) != producers or int(result["consumers"]) != consumers or
+                int(result["payload"]) != case["payload"]):
             raise RuntimeError(f"Topology result mismatch: {prefix}")
         if int(result["rate_per_producer"]) != rate_per_producer:
             raise RuntimeError(f"Rate mismatch: {prefix}")
@@ -507,6 +523,10 @@ def write_environment(args, output):
         "tag": subprocess.check_output(
             ["git", "describe", "--tags", "--always", "--dirty"], cwd=ROOT, text=True
         ).strip(),
+        "source_sha256": {
+            path.relative_to(ROOT).as_posix(): digest(path) for path in sorted((ROOT / "src").rglob("*"))
+            if path.is_file()
+        },
         "hostname": platform.node(),
         "kernel": platform.release(),
         "machine": platform.machine(),
@@ -550,7 +570,7 @@ def write_environment(args, output):
             "Salias fast ring stores 1 MiB of payload data per producer for SPSC/SPMC and "
             "256 KiB for MPSC/MPMC producers, plus fixed-slot metadata; Aeron uses 1 MiB "
             "terms in a multi-term log, so total mapped capacities differ"
-            if args.salias_engine == "fast" else
+            if args.salias_engine in ("fast", "fixed") else
             "Salias 1 MiB per-producer ring versus Aeron 1 MiB term in a multi-term "
             "log; total mapped capacities differ"
         ),
@@ -595,6 +615,10 @@ def validate_args(parser, args):
         parser.error("--latency-sample-rate must be in [1, 1024]")
     if args.throughput_messages_per_producer < 100_000:
         parser.error("--throughput-messages-per-producer must be at least 100000")
+    if args.salias_engine in ("fast", "fixed") and set(args.payloads) - {64, 256}:
+        parser.error("fixed-slot payloads must be 64 or 256 bytes")
+    if args.verify == "full" and any(payload % 8 for payload in args.payloads):
+        parser.error("full verification requires payloads divisible by 8")
     if any(payload < 16 or payload > 1024 for payload in args.payloads):
         parser.error("payloads must be in [16, 1024]")
     if args.cooldown < 0.25:
@@ -603,10 +627,14 @@ def validate_args(parser, args):
     if args.salias_engine == "fast":
         paths.extend([args.fast_throughput_client, args.fast_latency_client])
     for path in paths:
+        if path is None:
+            parser.error("fast requires both --fast-throughput-client and --fast-latency-client")
         if not path.is_file():
             parser.error(f"missing executable: {path}")
     if any(not os.access(path, os.X_OK) for path in paths):
         parser.error("comparison clients must be executable")
+    if len(set(args.topologies)) != len(args.topologies) or len(set(args.payloads)) != len(args.payloads):
+        parser.error("duplicate topology or payload")
     if args.output.exists() and any(args.output.iterdir()):
         parser.error("--output must be absent or empty")
 
@@ -616,16 +644,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument(
         "--salias-client", type=Path,
-        default=ROOT / "build/release/bench/salias_ipc_compare",
+        required=True,
     )
-    parser.add_argument("--salias-engine", choices=["fifo", "fast"], default="fifo")
+    parser.add_argument("--salias-engine", choices=["fifo", "fixed", "fast"], default="fifo")
     parser.add_argument(
         "--fast-throughput-client", type=Path,
-        default=ROOT / "build/release/bench/salias_fast_ring_compare",
+        default=None,
     )
     parser.add_argument(
         "--fast-latency-client", type=Path,
-        default=ROOT / "build/release/bench/salias_fast_ring_latency",
+        default=None,
     )
     parser.add_argument("--aeron-client", type=Path, required=True)
     parser.add_argument("--aeron-driver", type=Path, required=True)
@@ -670,10 +698,8 @@ def main():
 
     for group_number in range(args.groups):
         for round_number in range(args.rounds + 1):
-            offset = round_number % len(cells)
-            for cell_index, (topology, kind, payload, origin) in enumerate(
-                    cells[offset:] + cells[:offset]):
-                engines = engine_order(round_number, cell_index, group_number)
+            for (topology, kind, payload, origin), engines in round_pairs(
+                    cells, round_number, group_number):
                 for order_index, engine in enumerate(engines):
                     number += 1
                     case = {

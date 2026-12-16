@@ -17,7 +17,7 @@
 #include <cstring>
 #include <thread>
 
-#include "../quote.hpp"
+#include "example/quote.hpp"
 
 int main() {
   using Channel = salias::FixedChannel<salias::FixedTopology::Spsc, salias_demo::QuoteSchema, 1024>;
@@ -27,8 +27,8 @@ int main() {
   const std::string name = salias_demo::unique_name("salias-example-concurrency-spsc");
   auto channel = salias_demo::unwrap(Channel::create(name), "create");
 
-  auto publisher = salias_demo::unwrap(channel.publisher(0), "publisher(0)");
-  auto subscriber = salias_demo::unwrap(channel.subscriber(0), "subscriber(0)");
+  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher()");
+  auto subscriber = salias_demo::unwrap(channel.subscriber(), "subscriber()");
 
   constexpr std::uint32_t kCount = 4;
   for (std::uint32_t i = 0; i < kCount; ++i) {

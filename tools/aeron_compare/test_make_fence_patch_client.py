@@ -73,7 +73,7 @@ class FencePatchTest(unittest.TestCase):
         self.output.mkdir(parents=True)
         (self.output / "existing").write_text("keep")
         with self.assertRaisesRegex(PatchError, "not empty"):
-            build(FROZEN_CLIENT, self.output)
+            build(Path(__file__), self.output)
 
     def test_digest_inconsistency_removes_partial_artifact(self):
         if not FROZEN_CLIENT.is_file():

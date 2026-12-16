@@ -28,7 +28,7 @@ def source_constants():
         raise ValueError("frame_len changed; update the layout analysis before using it")
     if "producer_pos_ = tail + need;" not in channel.read_text():
         raise ValueError("Claim position stepping changed; recheck wrap semantics")
-    if "return {base_ + (pos & mask()), len};" not in ring_impl.read_text():
+    if "return {mapping_.as_ptr() + (pos & (capacity() - 1)), len};" not in ring.read_text():
         raise ValueError("Ring slicing changed; recheck contiguous boundary access")
     mapping_text = mapping.read_text()
     if ("const std::size_t mapped_len = size * 2;" not in mapping_text or
