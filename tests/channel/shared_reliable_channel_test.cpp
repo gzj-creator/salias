@@ -107,7 +107,7 @@ class SharedReliableProbeTest : public ::testing::TestWithParam<std::tuple<bool,
         });
       }
     }
-    auto mapping = salias::platform::Mapping::create({.size = 4096});
+    auto mapping = salias::platform::Mapping::create({.size = 16384});
     ASSERT_TRUE(mapping);
     auto ring = salias::ring::MagicRing::create(std::move(*mapping));
     ASSERT_TRUE(ring);
@@ -203,7 +203,7 @@ TEST_P(SharedReliableProbeTest, HealthyProgressRefreshesWithoutProbes) {
     ASSERT_EQ(publish(tx), 1u);
     ASSERT_EQ(probes(), 0u);
   }
-  EXPECT_GT(visible_, 4096u);
+  EXPECT_GT(visible_, 16384u);
 }
 
 TEST_P(SharedReliableProbeTest, HealthyProgressWithBothWindowsAvoidsProbes) {
@@ -540,7 +540,7 @@ void commit_one_frame(std::uint32_t& wait_word, Wait strategy) {
       .position = &consumer_position,
       .sequence = &consumer_sequence,
   });
-  auto mapping = salias::platform::Mapping::create({.size = 4096});
+  auto mapping = salias::platform::Mapping::create({.size = 16384});
   ASSERT_TRUE(mapping);
   auto ring = salias::ring::MagicRing::create(std::move(*mapping));
   ASSERT_TRUE(ring);

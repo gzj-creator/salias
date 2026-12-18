@@ -1,118 +1,441 @@
-/**
- * @file src/salias/include/salias/latest_channel.hpp
- * @brief 静态配置容量与丢旧水位的 IPC fanout 通道。
- */
 #pragma once
 
+#include <array>
+#include <bit>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
-#include "salias/channel.hpp"
+#include "salias/config.hpp"
+#include "salias/detail/ring/var_latest_mpmc_ring.hpp"
+#include "salias/error.hpp"
+#include "salias/message.hpp"
 
 namespace salias {
+enum class LatestTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };
+enum class OpenMode : std::uint8_t { ReadOnly, ReadWrite };
 
-/**
- * @brief 保留每个 producer 最新窗口的 IPC fanout 通道。
- * @tparam Capacity 每个 producer ring 的字节容量，须符合 Channel 容量约束。
- * @tparam HighWatermarkPercent 环内保留窗口占容量的百分比，默认 90%。
- * @tparam Schema 固定消息 schema；默认 RawPayloadSchema 表示变长 raw payload。
- *
- * 默认订阅者可跳过已移出保留窗口的旧消息；也可为指定订阅者选择 Reliable，
- * 此时其未读消息不会被覆盖，慢订阅者会对生产者施加背压。消费者正在借用的 Message
- * 会被 pin，在 release 前生产者不会覆盖其 payload；pin 暂时阻止写入时仍返回 BackPressured。
- * 保留水位按完整帧计算（含 8 字节帧头与对齐），单帧超出水位返回 MessageTooLarge。
- * 同一订阅端每个 producer ring 同时最多持有一个单条借用或一批 poll 借用。
- * Config::publication_window 必须为 0，因为 LatestMpmc 使用保留水位而非消费者游标背压；
- * 可用 Config::publication_window_messages 进一步限制保留帧数。
- * 若保留水位连一条 Schema 消息都放不下，创建时返回 BadConfig。
- */
-template <std::size_t Capacity, std::uint32_t HighWatermarkPercent = 90,
-          class Schema = RawPayloadSchema>
-class LatestMpmcChannel {
-  static_assert(Capacity > 0, "LatestMpmcChannel capacity must be greater than zero");
-  static_assert(HighWatermarkPercent > 0 && HighWatermarkPercent <= 100,
-                "LatestMpmcChannel watermark must be in [1, 100]");
-  static_assert(std::is_same_v<Schema, RawPayloadSchema> || detail::WireSchema<Schema>,
-                "LatestMpmcChannel Schema must be RawPayloadSchema or a valid WireSchema");
+namespace detail {
+Error map_fixed_ring_error(ring::FastRingError error) noexcept;
 
-  using ChannelType = Channel<Mode::LatestMpmc, Schema>;
-
- public:
-  /**
-   * @brief 创建通道；容量与丢旧水位由模板参数固定。
-   * @param config 设置名称、发布和订阅数量、消息数窗口及大页。
-   *        字节容量和水位由模板指定。保留默认 profile，publication_window 须为 0。
-   */
-  static Result<LatestMpmcChannel> create(const Config& config) {
-    auto channel = create_channel(config);
-    if (!channel) return std::unexpected(channel.error());
-    return LatestMpmcChannel(std::move(*channel));
-  }
-
-  /**
-   * @brief 连接通道，并校验共享容量与本类型模板参数一致。
-   */
-  static Result<LatestMpmcChannel> connect(std::string_view name) {
-    auto channel = connect_channel(name);
-    if (!channel) {
-      return std::unexpected(channel.error());
-    }
-    if (channel->capacity() != Capacity ||
-        channel->high_watermark_percent() != HighWatermarkPercent) {
-      return std::unexpected(Error::BadConfig);
-    }
-    return LatestMpmcChannel(std::move(*channel));
-  }
-
-  LatestMpmcChannel(LatestMpmcChannel&&) noexcept = default;
-  LatestMpmcChannel& operator=(LatestMpmcChannel&&) noexcept = default;
-  LatestMpmcChannel(const LatestMpmcChannel&) = default;
-  LatestMpmcChannel& operator=(const LatestMpmcChannel&) = default;
-
-  /// @return 当前存活的已注册订阅槽数量。
-  std::uint32_t connected_consumer_count() const noexcept {
-    return channel_.connected_consumer_count();
-  }
-
-  /// @return 创建绑定到该通道的丢旧发布端。
-  [[nodiscard]] auto publisher() noexcept { return channel_.publisher(); }
-
-  /// 默认跳过保留窗口外的旧消息。选 Reliable 时，慢读者会对发布者施加背压。
-  /// 槽位耗尽返回 NoSubscriberSlots，分配失败返回 OutOfMemory。
-  [[nodiscard]] auto subscriber(SubscriptionPolicy policy = SubscriptionPolicy::DropOldest) noexcept {
-    return channel_.subscribe(policy);
-  }
-
-  /// @return 编译期固定的 ring 容量。
-  static constexpr std::size_t capacity() noexcept { return Capacity; }
-
-  /// @return 编译期固定的丢旧水位比例。
-  static constexpr std::uint32_t high_watermark_percent() noexcept { return HighWatermarkPercent; }
-
- private:
-  static Result<ChannelType> create_channel(const Config& config) {
-    if constexpr (std::is_same_v<Schema, RawPayloadSchema>) {
-      return ChannelType::create_with_schema(config, detail::kRawPayloadSchema, Capacity,
-                                             HighWatermarkPercent);
-    } else {
-      return ChannelType::create_with_schema(config, Capacity, HighWatermarkPercent);
-    }
-  }
-
-  static Result<ChannelType> connect_channel(std::string_view name) {
-    if constexpr (std::is_same_v<Schema, RawPayloadSchema>) {
-      return ChannelType::connect_with_schema(name, detail::kRawPayloadSchema);
-    } else {
-      return ChannelType::connect_with_schema(name);
-    }
-  }
-
-  explicit LatestMpmcChannel(ChannelType channel) noexcept : channel_(std::move(channel)) {}
-
-  ChannelType channel_;
+struct LatestLayout {
+  SchemaDescriptor schema;
+  LatestTopology topology;
+  std::size_t capacity;
+  std::size_t producers;
+  std::size_t storage_size;
 };
 
+// 具名控制段和每个映射由端点共同保活。只读连接只能取只读视图。
+class LatestSharedSegment {
+ public:
+  static Result<std::shared_ptr<LatestSharedSegment>> open(std::string_view name,
+                                                           LatestLayout layout, OpenMode mode,
+                                                           std::optional<HugePage> create);
+  ~LatestSharedSegment();
+  LatestSharedSegment(const LatestSharedSegment&) = delete;
+  LatestSharedSegment& operator=(const LatestSharedSegment&) = delete;
+  std::span<const std::byte> storage() const noexcept;
+  std::span<std::byte> writable_storage() const noexcept;
+  std::span<const std::span<const std::byte>> data() const noexcept;
+  std::span<const std::span<std::byte>> writable_data() const noexcept;
+  void publish_ready() noexcept;
+  Result<std::uint32_t> acquire(std::size_t lane) noexcept;
+  void release(std::size_t lane, std::uint32_t pid) noexcept;
+
+ private:
+  LatestSharedSegment();
+  struct State;
+  std::unique_ptr<State> state_;
+};
+
+template <class Ring>
+struct LatestWriter {
+  std::shared_ptr<LatestSharedSegment> segment;
+  std::size_t lane;
+  std::uint32_t pid;
+  typename Ring::Producer producer;
+
+  LatestWriter(std::shared_ptr<LatestSharedSegment> owner, std::size_t index, std::uint32_t id,
+               typename Ring::Producer writer) noexcept
+      : segment(std::move(owner)), lane(index), pid(id), producer(std::move(writer)) {}
+  ~LatestWriter() { segment->release(lane, pid); }
+};
+
+template <class Schema>
+struct LatestFormat {
+  using T = typename Schema::message_type;
+  static constexpr auto schema = schema_descriptor<Schema>();
+  template <std::size_t Capacity, std::size_t Producers, bool Single>
+  using Ring = std::conditional_t<Single, ring::LatestSpmcRing<sizeof(T), Capacity>,
+                                  ring::LatestMpmcRing<sizeof(T), Capacity, Producers>>;
+};
+
+template <>
+struct LatestFormat<RawPayloadSchema> {
+  using T = std::span<const std::byte>;
+  static constexpr auto schema = kRawPayloadSchema;
+  template <std::size_t Capacity, std::size_t Producers, bool Single>
+  using Ring = std::conditional_t<Single, ring::VarLatestSpmcRing<Capacity>,
+                                  ring::VarLatestMpmcRing<Capacity, Producers>>;
+};
+
+}  // namespace detail
+
+template <LatestTopology Topology, class Schema, std::size_t Capacity,
+          std::size_t ProducerCount =
+              (Topology == LatestTopology::Spsc || Topology == LatestTopology::Spmc ? 1 : 2)>
+class LatestChannel;
+
+template <class Ring, class Schema>
+class LatestPublisher;
+
+// 预留区只属于写端，commit 才会原子复制到可覆盖的共享槽。放弃预留只取消本地操作。
+template <class Ring>
+class LatestPublishClaim {
+ public:
+  LatestPublishClaim(LatestPublishClaim&&) noexcept = default;
+  LatestPublishClaim& operator=(LatestPublishClaim&& other) noexcept {
+    if (this != &other) {
+      if (owner_) owner_->producer.cancel();
+      owner_ = std::move(other.owner_);
+      bytes_ = other.bytes_;
+    }
+    return *this;
+  }
+  ~LatestPublishClaim() {
+    if (owner_) owner_->producer.cancel();
+  }
+  std::span<std::byte> payload() noexcept { return owner_ ? bytes_ : std::span<std::byte>{}; }
+
+ private:
+  LatestPublishClaim(std::shared_ptr<detail::LatestWriter<Ring>> owner, std::span<std::byte> bytes)
+      : owner_(std::move(owner)), bytes_(bytes) {}
+  std::shared_ptr<detail::LatestWriter<Ring>> owner_;
+  std::span<std::byte> bytes_;
+  template <class, class>
+  friend class LatestPublisher;
+};
+
+template <class Ring, class Schema>
+class LatestPublisher {
+  static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
+  using WriterState = detail::LatestWriter<Ring>;
+
+ public:
+  using T = typename detail::LatestFormat<Schema>::T;
+  using Claim = LatestPublishClaim<Ring>;
+  LatestPublisher(LatestPublisher&&) noexcept = default;
+  LatestPublisher& operator=(LatestPublisher&&) noexcept = default;
+
+  template <class U>
+    requires(!kRaw && std::same_as<std::remove_cvref_t<U>, T>)
+  Result<void> send(U&& value) noexcept {
+    return push(detail::as_bytes(value));
+  }
+  Result<void> send(std::span<const std::byte> bytes) noexcept
+    requires kRaw
+  {
+    return push(bytes);
+  }
+
+  Result<Claim> try_claim() noexcept
+    requires(!kRaw)
+  {
+    return reserve();
+  }
+  Result<Claim> try_claim(std::size_t size) noexcept
+    requires kRaw
+  {
+    return reserve(size);
+  }
+  Result<void> commit(Claim&& claim) noexcept {
+    if (!state_ || claim.owner_ != state_) return std::unexpected(Error::BadConfig);
+    auto result = state_->producer.commit();
+    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    claim.owner_.reset();
+    return {};
+  }
+
+  template <class Writer>
+    requires(!kRaw &&
+             requires(Writer& writer) {
+               { writer(std::span<std::byte>{}) } noexcept -> std::same_as<void>;
+             })
+  Result<void> try_publish(Writer&& writer) noexcept {
+    return publish(writer);
+  }
+  template <class Writer>
+    requires(kRaw &&
+             requires(Writer& writer) {
+               { writer(std::span<std::byte>{}) } noexcept -> std::same_as<void>;
+             })
+  Result<void> try_publish(std::size_t size, Writer&& writer) noexcept {
+    return publish(writer, size);
+  }
+
+ private:
+  explicit LatestPublisher(std::shared_ptr<WriterState> state) : state_(std::move(state)) {}
+  Result<void> push(std::span<const std::byte> bytes) noexcept {
+    if (!state_) return std::unexpected(Error::BadConfig);
+    auto result = state_->producer.try_push(bytes);
+    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    return {};
+  }
+  template <class... Size>
+  Result<Claim> reserve(Size... size) noexcept {
+    if (!state_) return std::unexpected(Error::BadConfig);
+    try {
+      auto result = state_->producer.try_claim(size...);
+      if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+      return Claim(state_, *result);
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory);
+    }
+  }
+  template <class Writer, class... Size>
+  Result<void> publish(Writer& writer, Size... size) noexcept {
+    if constexpr (std::is_pointer_v<Writer>) {
+      if (!writer) return std::unexpected(Error::BadConfig);
+    }
+    auto claim = reserve(size...);
+    if (!claim) return std::unexpected(claim.error());
+    writer(claim->payload());
+    return commit(std::move(*claim));
+  }
+  std::shared_ptr<WriterState> state_;
+  template <LatestTopology, class, std::size_t, std::size_t>
+  friend class LatestChannel;
+};
+
+template <class Ring, class Schema>
+class LatestSubscriber {
+  static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
+
+ public:
+  using T = typename detail::LatestFormat<Schema>::T;
+  LatestSubscriber(LatestSubscriber&&) noexcept = default;
+  LatestSubscriber& operator=(LatestSubscriber&&) noexcept = default;
+
+  Result<std::optional<T>> try_recv_copy() noexcept
+    requires(!kRaw)
+  {
+    std::array<std::byte, sizeof(T)> bytes;
+    auto read = copy(bytes);
+    if (!read) return std::unexpected(read.error());
+    if (!*read) return std::optional<T>{};
+    const T value = std::bit_cast<T>(bytes);
+    return std::optional<T>{value};
+  }
+  // 成功时返回正文长度（含零长度）。缓冲区不足时游标停留在当前帧。
+  Result<std::optional<std::size_t>> try_recv_copy(std::span<std::byte> dest) noexcept
+    requires kRaw
+  {
+    return copy(dest);
+  }
+
+  template <std::size_t MaxMessages = 32, class Handler>
+    requires(!kRaw && MaxMessages > 0 &&
+             requires(Handler& handle, const T& value) {
+               { handle(value) } noexcept;
+             })
+  std::size_t poll(Handler&& handler) noexcept {
+    std::array<std::byte, sizeof(T)> bytes;
+    return drain<MaxMessages>(bytes, handler);
+  }
+  template <std::size_t MaxMessages = 32, class Handler>
+    requires(kRaw && MaxMessages > 0 &&
+             requires(Handler& handle, const T& bytes) {
+               { handle(bytes) } noexcept;
+             })
+  std::size_t poll(std::span<std::byte> dest, Handler&& handler) noexcept {
+    return drain<MaxMessages>(dest, handler);
+  }
+
+  std::uint64_t lagged_messages() const noexcept {
+    return owner_ ? consumer_.lagged_messages() : 0;
+  }
+  std::uint64_t skipped_messages() const noexcept {
+    return owner_ ? consumer_.skipped_messages() : 0;
+  }
+  Result<std::uint64_t> skip_to_latest() noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    return consumer_.skip_to_latest();
+  }
+  Result<std::uint64_t> skip_to_latest(std::size_t index) noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    if constexpr (requires { consumer_.skip_to_latest(index); }) {
+      auto result = consumer_.skip_to_latest(index);
+      if (!result) return std::unexpected(Error::BadConfig);
+      return *result;
+    } else {
+      if (index != 0) return std::unexpected(Error::BadConfig);
+      return consumer_.skip_to_latest();
+    }
+  }
+  Result<std::uint64_t> lagged_messages(std::size_t index) const noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    if constexpr (requires { consumer_.lagged_messages(index); }) {
+      auto result = consumer_.lagged_messages(index);
+      if (!result) return std::unexpected(Error::BadConfig);
+      return *result;
+    } else {
+      if (index != 0) return std::unexpected(Error::BadConfig);
+      return consumer_.lagged_messages();
+    }
+  }
+
+ private:
+  LatestSubscriber(std::shared_ptr<detail::LatestSharedSegment> owner,
+                   typename Ring::Consumer consumer)
+      : owner_(std::move(owner)), consumer_(std::move(consumer)) {}
+  Result<std::optional<std::size_t>> copy(std::span<std::byte> dest) noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    auto read = consumer_.try_read_copy(dest);
+    if (read) return std::optional<std::size_t>{*read};
+    if (read.error() == ring::FastRingError::Empty) return std::optional<std::size_t>{};
+    return std::unexpected(detail::map_fixed_ring_error(read.error()));
+  }
+  template <std::size_t Limit, class Handler>
+  std::size_t drain(std::span<std::byte> dest, Handler& handler) noexcept {
+    if (!owner_) return 0;
+    if constexpr (std::is_pointer_v<Handler>) {
+      if (!handler) return 0;
+    }
+    std::size_t received = 0;
+    // 每条 lane 至多重试一次，持续覆盖时也能及时返回。
+    std::size_t retries = Ring::producer_count();
+    while (received < Limit) {
+      auto read = consumer_.try_read_copy(dest);
+      if (!read) {
+        if (read.error() != ring::FastRingError::Lagged || !retries) break;
+        --retries;
+        continue;
+      }
+      if constexpr (kRaw) {
+        const std::span<const std::byte> bytes = dest.first(*read);
+        handler(bytes);
+      } else {
+        const T value = detail::copy_from_bytes<T>(dest);
+        handler(value);
+      }
+      ++received;
+    }
+    return received;
+  }
+  std::shared_ptr<detail::LatestSharedSegment> owner_;
+  typename Ring::Consumer consumer_;
+  template <LatestTopology, class, std::size_t, std::size_t>
+  friend class LatestChannel;
+};
+
+// Capacity 对 WireSchema 表示每 lane 槽数，对 RawPayloadSchema 表示每 lane 字节数。
+template <LatestTopology Topology, class Schema, std::size_t Capacity, std::size_t ProducerCount>
+class LatestChannel {
+  static constexpr bool kSingle =
+      Topology == LatestTopology::Spsc || Topology == LatestTopology::Spmc;
+  static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
+  static_assert(kSingle || Topology == LatestTopology::Mpsc || Topology == LatestTopology::Mpmc);
+  static_assert(ProducerCount > 0 && ProducerCount <= UINT32_MAX &&
+                (!kSingle || ProducerCount == 1));
+  static_assert(kRaw || detail::WireSchema<Schema>);
+  using Format = detail::LatestFormat<Schema>;
+  using Segment = detail::LatestSharedSegment;
+
+ public:
+  using T = typename Format::T;
+  using SchemaType = Schema;
+  using Ring = typename Format::template Ring<Capacity, ProducerCount, kSingle>;
+  using Publisher = LatestPublisher<Ring, Schema>;
+  using Subscriber = LatestSubscriber<Ring, Schema>;
+
+  /// 创建读写映射。每个发布者独占一个从 0 开始的索引。
+  static Result<LatestChannel> create(std::string_view name, HugePage huge = HugePage::None) {
+    return open(name, OpenMode::ReadWrite, huge);
+  }
+  /// 默认只读。跨进程发布须显式选择 ReadWrite。
+  static Result<LatestChannel> connect(std::string_view name, OpenMode mode = OpenMode::ReadOnly) {
+    return open(name, mode, std::nullopt);
+  }
+  static constexpr std::size_t capacity() noexcept { return Capacity; }
+  static constexpr std::size_t producer_count() noexcept { return ProducerCount; }
+  Result<Publisher> publisher() noexcept
+    requires kSingle
+  {
+    return open_publisher(0);
+  }
+  Result<Publisher> publisher(std::size_t index) noexcept
+    requires(!kSingle)
+  {
+    return open_publisher(index);
+  }
+  /// 独立读者从各 lane 的已提交尾开始，进度和计数全部在本地。
+  Result<Subscriber> subscriber() const noexcept {
+    if (!segment_) return std::unexpected(Error::BadConfig);
+    return Subscriber(segment_, ring_.consumer());
+  }
+
+ private:
+  LatestChannel(std::shared_ptr<Segment> segment, Ring ring)
+      : segment_(std::move(segment)), ring_(std::move(ring)) {}
+  static Result<LatestChannel> open(std::string_view name, OpenMode mode,
+                                    std::optional<HugePage> huge) {
+    constexpr detail::LatestLayout layout{Format::schema, Topology, Capacity, ProducerCount,
+                                          Ring::required_storage_size()};
+    try {
+      auto segment = Segment::open(name, layout, mode, huge);
+      if (!segment) return std::unexpected(segment.error());
+      auto attach = [&](auto storage, auto... data) {
+        if constexpr (std::is_const_v<typename decltype(storage)::element_type>) {
+          return Ring::attach(storage, data...);
+        } else {
+          return huge ? Ring::create(storage, data...) : Ring::attach_writable(storage, data...);
+        }
+      };
+      auto bind = [&](auto storage, auto data) {
+        if constexpr (!kRaw)
+          return attach(storage);
+        else if constexpr (kSingle)
+          return attach(storage, data.front());
+        else
+          return attach(storage, data);
+      };
+      auto ring = mode == OpenMode::ReadOnly
+                      ? bind((*segment)->storage(), (*segment)->data())
+                      : bind((*segment)->writable_storage(), (*segment)->writable_data());
+      if (!ring) return std::unexpected(detail::map_fixed_ring_error(ring.error()));
+      if (huge) (*segment)->publish_ready();
+      return LatestChannel(std::move(*segment), std::move(*ring));
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory);
+    }
+  }
+  Result<Publisher> open_publisher(std::size_t index) noexcept {
+    if (!segment_ || index >= ProducerCount) return std::unexpected(Error::BadConfig);
+    auto pid = segment_->acquire(index);
+    if (!pid) return std::unexpected(pid.error());
+    try {
+      auto producer = [&] {
+        if constexpr (kSingle)
+          return ring_.producer();
+        else
+          return ring_.producer(index).value();
+      }();
+      return Publisher(
+          std::make_shared<detail::LatestWriter<Ring>>(segment_, index, *pid, std::move(producer)));
+    } catch (const std::bad_alloc&) {
+      segment_->release(index, *pid);
+      return std::unexpected(Error::OutOfMemory);
+    }
+  }
+  std::shared_ptr<Segment> segment_;
+  Ring ring_;
+};
 }  // namespace salias

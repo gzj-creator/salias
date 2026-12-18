@@ -119,7 +119,7 @@ class Publisher<M, RawPayloadSchema> {
    * @param payload_len 期望的负载字节数。
    * @retval PublishClaim 预留成功，用户写入后需调用 Publisher::commit()。
    * @retval Error::BackPressured 字节/消息数流控窗口达上限，或环形缓冲已满。
-   * @retval Error::MessageTooLarge payload_len 超过环容量，或 LatestMpmc 单帧超过保留水位。
+   * @retval Error::MessageTooLarge payload_len 超过环容量。
    * @note 成功后调用方必须写入 payload 并调用 Publisher::commit() 发布消息。
    */
   Result<PublishClaim<M>> try_claim(std::size_t payload_len) noexcept;
@@ -148,7 +148,7 @@ class Publisher<M, RawPayloadSchema> {
    * @param payload 待发布的字节视图。可传入字节容器，长度为零时发送空消息。
    * @return 发布成功返回空结果，失败返回对应错误。
    * @retval Error::BackPressured 字节/消息数流控窗口达上限，或当前无法复用环空间。
-   * @retval Error::MessageTooLarge payload 超过环容量，或 LatestMpmc 单帧超过保留水位。
+   * @retval Error::MessageTooLarge payload 超过环容量。
    */
   Result<void> send(std::span<const std::byte> payload) noexcept;
 

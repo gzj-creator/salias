@@ -52,11 +52,11 @@ int main() {
     return 6;
   }
 
-  using LatestChannel = salias::LatestMpmcChannel<4096, 75, InstallFixedSchema>;
+  using LatestChannel = salias::LatestChannel<salias::LatestTopology::Spmc, InstallFixedSchema, 4096>;
   salias::Config latest_config;
   latest_config.name = "install-consumer-latest-" + std::to_string(::getpid());
-  auto latest = LatestChannel::create(latest_config);
-  if (!latest || latest->capacity() != 4096 || latest->high_watermark_percent() != 75) {
+  auto latest = LatestChannel::create(latest_config.name);
+  if (!latest || latest->capacity() != 4096) {
     return 7;
   }
   auto latest_publisher = latest->publisher();

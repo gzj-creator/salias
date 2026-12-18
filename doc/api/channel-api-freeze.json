@@ -1,25 +1,25 @@
 {
-  "aggregate_sha256": "583c9368b0126807e9f94ce026f5f5d98962a0f4470dcad99667abc2ce97f33a",
+  "aggregate_sha256": "b5350e67efcdfbf2931c132e646b3f26f4a4a8a7d1f6a3fe1edd0bb32db14ebf",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
-    "core": 20,
+    "core": 24,
     "extras": 0,
-    "removed": 34
+    "removed": 36
   },
-  "basis_commit": "b4ed95dd9410f557f1d40f9be5b314c3d38d70e4",
+  "basis_commit": "89cbabbe262f5ad63a3ce77394b875574b173bc5",
   "files": [
     {
       "path": "build.mcpp",
-      "sha256": "aaf62707e4acff6dbffa3aa35393b63232336f1431ed7b8e7a9bf17d614b661e"
+      "sha256": "534f30930603b0e8ca812aa75cbd14028cd1f1b446f7c47333de53c9431518b9"
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "899692374da18b53947e13672e9b5e282162ffc3e5d5d7bcc4e3666f76e73e5e"
+      "sha256": "a6dc10568f2428d69050471c7d3729611c4b89e7d85f2beeb70ee18bcab2b48e"
     },
     {
       "path": "mcpp.toml",
-      "sha256": "4e33e0279fb7aac44ecc98bceec09aa8f9e0944250609d9b9c1b5cb588f6c144"
+      "sha256": "5e4d0d8bb6ba41dca4fd81500fa0657e4492bd9eb6c6cdd7c53d89a79148d192"
     },
     {
       "path": "src/core/channel/hybrid_detail.hpp",
@@ -27,7 +27,7 @@
     },
     {
       "path": "src/core/channel/shared_hybrid_mpsc.hpp",
-      "sha256": "92dccd5827002bd30f611a0fef5676774e8e6ff041a28eadb31fe3bb3c2e8662"
+      "sha256": "89601b9ec1e0ecc9cb9420ec356ab44f4b3b2f783504db0ce83b6c0e4cd789aa"
     },
     {
       "path": "src/core/frame/codec.hpp",
@@ -59,7 +59,7 @@
     },
     {
       "path": "src/core/platform/mapping.hpp",
-      "sha256": "e6ef6533815b1cbaa5eb6282d004f8d76b0ea3e309bbd4dafdacd81df7960d6e"
+      "sha256": "14572db3950be3e002d73cc32ee256b731a23bdd5a96b399790604ffe607064c"
     },
     {
       "path": "src/core/platform/monotonic_clock.hpp",
@@ -91,19 +91,19 @@
     },
     {
       "path": "src/salias.cppm",
-      "sha256": "9c4e386263437fa8f6c555aad824281436ba80941f2cdce43f84febcec923189"
+      "sha256": "7b35fd706f1e03c97012130155bde3205ba443167fa2ba0b07dfb5ea7e3c352b"
     },
     {
       "path": "src/salias/include/salias/channel.hpp",
-      "sha256": "c5247632a18343c66585f23f556bfbe302b7844413336b1c918ba2c77cb8aaa5"
+      "sha256": "07a3bd277fba02a8963be8f3482ad119f47a9d7c3f8b7e7cd9b714e257d3d97a"
     },
     {
       "path": "src/salias/include/salias/config.hpp",
-      "sha256": "e7ea34f21ace792286535b51a87edee2ab292b72e8f34ffc3313da1c78eff1af"
+      "sha256": "a96abc240975a745dbdc8b9122d3ec098c4b419f653c1bac192f4ac459d643ab"
     },
     {
       "path": "src/salias/include/salias/detail/channel/error.hpp",
-      "sha256": "838252def6903950a07bf4bfc1aa6d5c80e59be73bc087f5b0f046028d83a4b6"
+      "sha256": "83312d5139b759e874ad9949fafb7f62cdb6c0423cacfa7a75a48e541334fd4e"
     },
     {
       "path": "src/salias/include/salias/detail/channel/message.hpp",
@@ -123,7 +123,7 @@
     },
     {
       "path": "src/salias/include/salias/detail/ring/fast_ring_error.hpp",
-      "sha256": "8a9305147aa732e462884e389a6ac34282031d6b0725409bfad345693c95e31d"
+      "sha256": "9dd2d1243afdfa3e1d6264dd9d08f17230efcbba226bb2b3e849b2531fb2db00"
     },
     {
       "path": "src/salias/include/salias/detail/ring/fast_ring_layout.hpp",
@@ -138,8 +138,24 @@
       "sha256": "e7a576c673eae93b4a60cdeaf04842808d43de3a5b965dd5f0353b2c617ede40"
     },
     {
+      "path": "src/salias/include/salias/detail/ring/latest_mpmc_ring.hpp",
+      "sha256": "15e7c6608fb807052566391d3d66f1d432d97ffda27de35d5d963eb475dfdb37"
+    },
+    {
+      "path": "src/salias/include/salias/detail/ring/latest_spmc_ring.hpp",
+      "sha256": "afaa43d0ab71eb0f2596064f61243226115ad87ca25538586d82ec4f04eb881f"
+    },
+    {
+      "path": "src/salias/include/salias/detail/ring/var_latest_mpmc_ring.hpp",
+      "sha256": "0f678783203a59c5b873c9ffe26756c67ff06d9540164183e260170b6e4bcff1"
+    },
+    {
+      "path": "src/salias/include/salias/detail/ring/var_latest_spmc_ring.hpp",
+      "sha256": "2cfd6561a3dfca7f9b77aa56f0c4c0b953c4807409c59e58d1ab2067b71fab9e"
+    },
+    {
       "path": "src/salias/include/salias/error.hpp",
-      "sha256": "4f2ea13e780c1e62bae331f93064065ed12c34ae7c44012eca91c9fdfe01f207"
+      "sha256": "8f2dad128d534e65df4326448614c7eebc392425376b2b19d9fc00d00620ff3c"
     },
     {
       "path": "src/salias/include/salias/fixed_channel.hpp",
@@ -147,7 +163,7 @@
     },
     {
       "path": "src/salias/include/salias/latest_channel.hpp",
-      "sha256": "65d07cce7eb710604dec238dbc609189fd4c211d7c1bb72f3b0bf1881eda9633"
+      "sha256": "a86c022e8b2a08b80ecb41c1ef3755bc59f3859cde6950ba31ea788a0b8fd399"
     },
     {
       "path": "src/salias/include/salias/message.hpp",
@@ -155,7 +171,7 @@
     },
     {
       "path": "src/salias/include/salias/publisher.hpp",
-      "sha256": "79c1d07adbcd77df96851be7cdd1d06a77cba4a4bbcdc2d7090e36a25e2ea0c1"
+      "sha256": "fc00ad5cdcc95b28b69c9f0cde9c746ad567079c1180b3205afcec410377950f"
     },
     {
       "path": "src/salias/include/salias/salias.hpp",
@@ -163,16 +179,16 @@
     },
     {
       "path": "src/salias/include/salias/subscriber.hpp",
-      "sha256": "32e95c0fd6a4e11cf0c65c887f03467b86895ad66d064ffbf0db854c89882eb7"
+      "sha256": "2f66ab019988894efc8cdd2c3e39a355301e51171540adc21a53665b0a5124a1"
     }
   ],
-  "freeze_date": "2026-12-16",
+  "freeze_date": "2026-12-19",
   "module_export_counts": {
-    "core": 20,
+    "core": 24,
     "extras": 0
   },
   "release_tag": "v7.0.0",
   "schema_version": 1,
-  "state": "v7_unified_endpoints",
+  "state": "latest_ring_split",
   "wire_protocol_version": 16
 }

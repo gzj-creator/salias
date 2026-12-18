@@ -4,11 +4,11 @@
 |---|---|
 | [mcpp.toml](../mcpp.toml)、[build.mcpp](../build.mcpp) | 库、测试依赖、示例、压测和 Linux IPC 对照目标 |
 | [src/salias/include/salias](../src/salias/include/salias) | 公共头文件，应用只需包含 `<salias/salias.hpp>` |
-| [src/salias.cppm](../src/salias.cppm) | `import salias;`，与伞头导出相同的 20 个公共名称 |
-| [src/salias/src](../src/salias/src) | 通用和固定槽通道的创建、连接、布局校验和生命周期管理 |
-| [src/core/channel](../src/core/channel) | 变长环的预留、提交、接收、背压、订阅注册与 Latest 保留策略 |
+| [src/salias.cppm](../src/salias.cppm) | `import salias;`，与伞头导出相同的 24 个公共名称 |
+| [src/salias/src](../src/salias/src) | 三种通道的创建、连接、布局校验和生命周期管理 |
+| [src/core/channel](../src/core/channel) | 变长环的预留、提交、接收、背压和订阅注册 |
 | [src/core](../src/core) | 平台映射、双映射环、帧编解码和等待策略 |
-| [salias/detail](../src/salias/include/salias/detail) | 公共模板依赖的固定槽环、消息结构和轮询存储，属于实现细节 |
+| [salias/detail](../src/salias/include/salias/detail) | 公共模板依赖的固定槽环、Latest 环、消息结构和轮询存储，属于实现细节 |
 | [tests](../tests) | mcpp 自动发现的 API、通道、帧、平台、环和工具测试 |
 | [checks](../checks) | 下游依赖、模块、打包、压力和命令行检查 |
 | [example](../example) | 通用、Latest、跨进程和固定槽示例 |

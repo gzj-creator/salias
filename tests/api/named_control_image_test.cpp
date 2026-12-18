@@ -53,10 +53,9 @@ void expect_control_image(salias::Config config) {
   write_field(expected, 24, std::uint64_t{0});  // Variable-size raw payload.
   write_field(expected, 32, std::uint32_t{1});  // Published ready flag.
   const auto window = config.publication_window != 0 ? config.publication_window :
-      config.profile == salias::Profile::LowLatency ? std::min<std::size_t>(8192, config.capacity - 8)
+      config.profile == salias::Profile::LowLatency ? std::min<std::size_t>(256 * 1024, config.capacity - 8)
                                                     : config.capacity;
   write_field(expected, 48, static_cast<std::uint64_t>(window));
-  write_field(expected, 56, std::uint32_t{0});  // Watermark only applies to Latest.
   write_field(expected, 64, static_cast<std::uint64_t>(config.publication_window_messages));
   write_field(expected, 88, std::uint64_t{0});  // Raw schema id.
   write_field(expected, 96, std::uint32_t{0});  // Raw schema version.
@@ -66,19 +65,6 @@ void expect_control_image(salias::Config config) {
   write_field(expected, 105, static_cast<std::uint8_t>(config.profile));
   write_field(expected, 512, config.num_producers);
   write_field(expected, 768, config.num_consumers);
-
-  constexpr std::uint64_t kUnbounded = std::numeric_limits<std::uint64_t>::max();
-  for (std::size_t consumer = 0; consumer < 8; ++consumer) {
-    write_field(expected, 896 + consumer * 64 + 12,
-                salias::channel::consumer_registration::kReliablePolicy);
-  }
-  for (std::size_t producer = 0; producer < 16; ++producer) {
-    const std::size_t slot = 1920 + producer * 768;
-    write_field(expected, slot + 40, kUnbounded);
-    for (std::size_t consumer = 0; consumer < 8; ++consumer) {
-      write_field(expected, slot + 256 + consumer * 64 + 32, kUnbounded);
-    }
-  }
 
   const auto name = control_name(config.name);
   const int descriptor = ::shm_open(name.c_str(), O_RDONLY, 0);
@@ -100,7 +86,7 @@ void expect_control_image(salias::Config config) {
 TEST(NamedControlImageTest, FifoMpscStartsWithV16Defaults) {
   expect_control_image<salias::Mode::FifoMpsc>(salias::Config{
       .name = "named-image-mpsc-" + std::to_string(::getpid()),
-      .capacity = 4096,
+      .capacity = 16384,
       .publication_window = 4096,
       .publication_window_messages = 32,
   });
@@ -109,7 +95,7 @@ TEST(NamedControlImageTest, FifoMpscStartsWithV16Defaults) {
 TEST(NamedControlImageTest, FifoMpmcStartsWithV16Defaults) {
   expect_control_image<salias::Mode::FifoMpmc>(salias::Config{
       .name = "named-image-mpmc-" + std::to_string(::getpid()),
-      .capacity = 8192,
+      .capacity = 32768,
       .num_producers = 2,
       .num_consumers = 3,
   });
@@ -120,7 +106,7 @@ TEST(NamedControlImageTest, FifoMpmcStartsWithV16Defaults) {
 TEST(NamedControlImageTest, LowLatencyStoresTheResolvedWindowAndProtocol) {
   expect_control_image<salias::Mode::OrderedMpsc>(salias::Config{
       .name = "named-image-low-" + std::to_string(::getpid()),
-      .capacity = 4096,
+      .capacity = 16384,
       .profile = salias::Profile::LowLatency,
   });
 }

@@ -1,6 +1,6 @@
 # simple：通用 Channel 入门与语义示例
 
-本目录使用通用 `Channel`，底层是每个 producer 一个 `MagicRing`。它支持变长 payload、动态订阅、
+可靠示例使用通用 `Channel`，底层是每个 producer 一个 `MagicRing`。它支持变长 payload、动态订阅、
 TTL、恢复和跨 producer 全局有序；代价是每帧需要变长 frame 扫描，热路径成本高于固定槽 `Fast*Ring`。
 示例文件名直接使用完整的 `Mode` 值，例如 `FifoMpsc` 对应 `fifo_mpsc.cpp`。
 
@@ -11,25 +11,14 @@ TTL、恢复和跨 producer 全局有序；代价是每帧需要变长 frame 扫
 | `fifo_mpsc_subscriber.cpp` + `fifo_mpsc_publisher.cpp` | 两个进程通过具名共享内存通信 | 一端 `create()`、另一端 `connect()`，支持变长文本 |
 | `fifo_mpmc.cpp` | 一份消息同时送给多个订阅者 | 每个订阅者独立 cursor，fanout 不是竞争消费 |
 | `ordered_mpmc.cpp` | 多 producer 全序，同时 fanout 给多个订阅者 | 共享全局序号，每个订阅者按相同顺序交付 |
-| `latest_mpmc.cpp` | 读者只关心最新值，旧值可丢 | 有界保留窗口，默认 DropOldest 不拖住 producer |
+| `latest_mpmc.cpp` | 读者只关心最新值，旧值可丢 | 定长槽覆盖，读端报告 `Lagged` |
 
-## 为什么没有 LatestSpsc、LatestSpmc 或 OrderedSpsc
+## 单写者和多写者
 
-公开的 `Mode` 只有 `FifoMpsc`、`FifoMpmc`、`OrderedMpsc`、`OrderedMpmc` 和 `LatestMpmc`，
-不存在 `LatestSpsc`、`LatestSpmc`、`OrderedSpsc` 或 `OrderedSpmc` 类型。`Mpsc`/`Mpmc` 表示能力上限，
-创建时仍可把 `num_producers` 或 `num_consumers` 配成 1：
-
-| 需要的能力 | 可用入口 | 说明 |
-|---|---|---|
-| 单 producer、单 consumer 的 Latest | `LatestMpmcChannel`，两个数量都配为 1 | Latest 只提供 Mpmc 模式，但仍可配置单 producer/consumer |
-| 单 producer、多 consumer 的 Latest | `LatestMpmcChannel`，`num_producers=1` | 多个订阅者各自追赶最新窗口 |
-| 单 producer、单 consumer 的 Ordered | 优先 `FifoMpsc`，`num_producers=1` | 单 producer 下 FIFO 已经是全序；`OrderedMpsc` 也可配置 1P1S，但会多付全局序号成本 |
-| 单 producer、多 consumer 的 Ordered | 优先 `FifoMpmc`，`num_producers=1` | 单 producer 下 FIFO 已经是全序；确需 Ordered API 时用 `OrderedMpmc` |
-| 多 producer 的 Ordered | `OrderedMpsc` 或 `OrderedMpmc` | 分别对应单 consumer 和多 consumer fanout |
-
-所以示例只提供一个 `latest_mpmc.cpp`，但它也能覆盖 1P1S、1PNS 等“SPSC/SPMC 形状”的 Latest 用法；
-Ordered 由 `ordered_mpsc.cpp` 和 `ordered_mpmc.cpp` 分别覆盖单 consumer 与多 consumer fanout，
-单 producer 的 SPSC/SPMC 使用 FIFO 即可。
+单写者可靠交付可用 `Mode::FifoSpsc` 或 `FifoSpmc`，`num_producers` 设为 1。
+多写者需要全局序号时用 `OrderedMpsc` 或 `OrderedMpmc`。
+`LatestTopology` 支持 `Spsc`、`Spmc`、`Mpsc`、`Mpmc`。前两种使用 `publisher()`，
+后两种使用 `publisher(index)`。四种拓扑均使用 `subscriber()` 获取独立的本地游标。
 
 ## FIFO MPSC：提交顺序不等于全局顺序
 
@@ -92,5 +81,5 @@ producer 1 的全局序号更晚但先 commit，两个订阅者仍会等待 prod
 mcpp run --release --features examples salias_example_simple_latest_mpmc
 ```
 
-示例发送 3000 条、读取最新窗口，输出保留条数、最后一条序号和淘汰计数。默认 `DropOldest`
-订阅者会跳过已淘汰消息；需要每条都不能丢时改用 `SubscriptionPolicy::Reliable` 或 FIFO `Channel`。
+示例先发送 3000 条行情，读者落后超过 1024 个槽，首次读取返回 `Lagged`。
+重试读到序号 2999 的行情，`lagged_messages()` 为 2999。需要可靠收全量时用 FIFO `Channel`。

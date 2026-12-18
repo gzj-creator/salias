@@ -20,7 +20,7 @@ int main() {
     salias::Config config;
     config.name = "salias-mcpp-core-" +
                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    config.capacity = 4096;
+    config.capacity = 16384;
     auto channel = salias::Channel<salias::Mode::FifoMpsc>::create(config);
     if (!channel) {
       return 1;

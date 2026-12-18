@@ -7,10 +7,13 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
 
@@ -48,28 +51,14 @@ class Subscriber<M, RawPayloadSchema> {
    * @brief 非阻塞尝试接收一条已提交消息。
    * @return 已提交消息的借用视图，或当前无可读消息时返回 std::nullopt。
    * @note 在同一端点继续读取前先 release。回调内不可再次接收或确认同一端点。
-   *       LatestMpmc 在同一 producer ring 有未释放借用时跳过该 ring，仍可读取其他 ring。
    */
   std::optional<Message> try_recv() noexcept;
-
-  /**
-   * @brief 显式报告 DropOldest 订阅端丢旧的非阻塞接收。
-   * @return Message、成功但为空（暂无消息），或 Error::Lagged / Error::BadConfig。
-   * @note Lagged 会推进到保留窗口起点，但不返回或借用消息；调用方重试即可接收。
-   *       Reliable 订阅端保持背压语义，不会生成 Lagged。无效端点返回 BadConfig。
-   */
-  Result<std::optional<Message>> try_recv_checked() noexcept
-    requires(M == Mode::LatestMpmc)
-  {
-    return receive_checked();
-  }
 
   /**
    * @brief 按固定类型复制接收一条消息，并自动释放共享 ring 槽位。
    * @tparam T 可按对象表示复制的固定大小消息类型。
    * @return 本地拥有的 T；无消息时返回空 optional。
    * @retval Error::PayloadSizeMismatch payload 大小与 sizeof(T) 不一致；该消息已被消费并释放。
-   * @retval Error::Lagged LatestMpmc 丢旧订阅端检测到游标落后于保留窗口。
    * @note 该接口不为消息分配堆内存，但会产生一次 payload memcpy。T 及其成员不得包含进程内指针。
    */
   template <detail::WireMessage T>
@@ -85,25 +74,8 @@ class Subscriber<M, RawPayloadSchema> {
     return copy_received<T>(**received);
   }
 
-  /// @return DropOldest 端点已观测到的淘汰条数；Reliable 端点始终为 0。
-  std::uint64_t lagged_messages() const noexcept
-    requires(M == Mode::LatestMpmc);
-  /// @return DropOldest 端点主动跳过的保留消息条数；Reliable 端点始终为 0。
-  std::uint64_t skipped_messages() const noexcept
-    requires(M == Mode::LatestMpmc);
   /// @return 此端点在当前进程中跳过的过期消息数。
   std::uint64_t expired_messages() const noexcept;
-
-  /**
-   * @brief 将 DropOldest 订阅端的指定 producer ring 推进到最新已提交帧，保留该帧未读。
-   * @return 推进的消息条数（淘汰 + 主动跳过），或 BackPressured / BadConfig。
-   * @note 有未释放借用或淘汰竞争时返回 BackPressured，不改变进度或计数。
-   *       仅支持 LatestMpmc 的 DropOldest 订阅端；Reliable 端点、非法索引、无效端点和
-   *       可靠通道不提供该操作。
-   *       仅对该 ring 的已发布快照生效，后续写入仍可能淘汰目标帧。
-   */
-  Result<std::uint64_t> skip_to_latest(std::uint32_t producer_id = 0) noexcept
-    requires(M == Mode::LatestMpmc);
 
   /**
    * @brief 阻塞等待直到有一条已提交消息可读，并返回借用的 payload 视图。
@@ -140,7 +112,7 @@ class Subscriber<M, RawPayloadSchema> {
   void release(const Message& message) noexcept;
 
   /// 一次最多处理 MaxMessages 条，每 Chunk 条确认一次，未满也会返回。
-  /// 省略总数时等于 Chunk。全部省略时 Throughput / Latest 为 32，LowLatency 为 8。
+  /// 省略总数时等于 Chunk。全部省略时 Throughput 为 32，LowLatency 为 8。
   /// 消息只在回调期间可用。不要在回调中手动 release 或重入同一端点。
   template <std::uint32_t Chunk, std::uint32_t MaxMessages = Chunk, class Handler>
     requires(Chunk > 0 && MaxMessages > 0 && requires(Handler& handle, const Message& msg) {
@@ -150,6 +122,7 @@ class Subscriber<M, RawPayloadSchema> {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
       if (!handler) return 0;
     }
+    if (!endpoint_ || empty_low_latency()) return 0;
     constexpr auto count = std::min(Chunk, MaxMessages);
     detail::PollMessageBuffer<count> storage;
     auto* messages = storage.data();
@@ -168,13 +141,12 @@ class Subscriber<M, RawPayloadSchema> {
   template <class Handler>
     requires requires(Handler& handle, const Message& msg) { { handle(msg) } noexcept; }
   std::size_t poll(Handler&& handler) noexcept {
-    return low_latency() ? poll<8>(handler) : poll<32>(handler);
+    return !lanes_.empty() ? poll<8>(handler) : poll<32>(handler);
   }
 
  private:
   Result<std::optional<Message>> receive_checked() noexcept;
   bool valid() const noexcept;
-  bool low_latency() const noexcept;
 
   template <detail::WireMessage T>
   Result<T> copy_received(const Message& message) noexcept {
@@ -200,9 +172,34 @@ class Subscriber<M, RawPayloadSchema> {
 
   Result<std::optional<Message>> try_recv_checked_fixed(std::uint32_t payload_size) noexcept;
   Message recv_fixed(std::uint32_t payload_size) noexcept;
-  Result<std::uint64_t> skip_to_latest_fixed(std::uint32_t producer_id,
-                                             std::uint32_t payload_size) noexcept;
 
+  // 端点及其副本共用 Rx 的本地游标。晚加入且前方仍有提交缺口时交给 Rx 校验。
+  struct PollLane {
+    std::byte* base;
+    std::size_t mask;
+    const std::uint64_t* position;
+    const std::uint64_t* bound;
+  };
+  friend struct SubscriberEndpoint<M>;
+
+  bool empty_low_latency() const noexcept {
+    if (lanes_.empty()) return false;
+    if (std::atomic_ref(*registration_).load(std::memory_order_acquire) != token_) return true;
+    const auto stopped = [](const PollLane& lane) noexcept {
+      if (*lane.bound != std::numeric_limits<std::uint64_t>::max()) return false;
+      auto* header = reinterpret_cast<std::uint64_t*>(lane.base + (*lane.position & lane.mask));
+      return std::atomic_ref(*header).load(std::memory_order_acquire) == 0;
+    };
+    if constexpr (M == Mode::FifoSpsc || M == Mode::FifoSpmc) {
+      return stopped(lanes_.front());
+    } else {
+      return std::all_of(lanes_.begin(), lanes_.end(), stopped);
+    }
+  }
+
+  std::uint64_t* registration_ = nullptr;
+  std::uint64_t token_ = 0;
+  std::span<const PollLane> lanes_;
   std::shared_ptr<SubscriberEndpoint<M>> endpoint_;  ///< 共享通道状态的订阅端句柄。
 
   template <Mode, class>
@@ -257,16 +254,7 @@ class Subscriber<M, Schema> {
     return Result<T>{std::in_place, value};
   }
 
-  std::uint64_t lagged_messages() const noexcept
-    requires(M == Mode::LatestMpmc) { return subscriber_.lagged_messages(); }
-  std::uint64_t skipped_messages() const noexcept
-    requires(M == Mode::LatestMpmc) { return subscriber_.skipped_messages(); }
   std::uint64_t expired_messages() const noexcept { return subscriber_.expired_messages(); }
-
-  Result<std::uint64_t> skip_to_latest(std::uint32_t producer_id = 0) noexcept
-    requires(M == Mode::LatestMpmc) {
-    return subscriber_.skip_to_latest_fixed(producer_id, sizeof(T));
-  }
 
  private:
   explicit Subscriber(Subscriber<M, RawPayloadSchema> subscriber) noexcept

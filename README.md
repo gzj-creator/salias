@@ -3,10 +3,8 @@
 salias 是一个 C++23 同机共享内存消息库。写入和读取进程通过名称连接，无需单独运行消息服务。
 只用 **mcpp** 构建和管理依赖，支持头文件和 `import salias;` 两种写法。
 
-**v7.0.0 升级提示**　`Channel` 和 `LatestMpmcChannel` 的共享内存协议从 v15 升至 v16。
-请先排空旧消息，停止同一通道的参与进程，统一重编并重建通道。新旧进程混连会得到
-`Error::VersionMismatch`。`FixedChannel` 的控制段仍为 v1，应用也要按新接口重编。
-详见[迁移表](doc/migration/channel-api-convergence.md)和[实测报告](doc/v7-integration.md)。
+**从 v7.0.0 迁移**　原 `LatestMpmcChannel` 迁移到 `LatestChannel`，两端需要统一重编并重建最新窗口。
+可靠交付使用 `Channel`，多读者可各自订阅。详见[迁移表](doc/migration/channel-api-convergence.md)。
 
 ## 快速开始
 
@@ -58,25 +56,28 @@ int main() {
 |---|---|---|
 | 变长数据、动态订阅、TTL 或全局顺序 | `Channel<Mode>` 或 `Channel<Mode, Schema>` | 排序方式和订阅人数 |
 | 固定大小、参与者固定、每个写者内部有序 | `FixedChannel<Topology, Schema, Slots>` | 拓扑与每个写者的槽数 |
-| 只需一段最近历史，读者可以落后 | `LatestMpmcChannel<Bytes, Watermark, Schema>` | 每环字节容量与保留水位，水位默认 90% |
+| 读者可以落后，写者持续发布 | `LatestChannel<LatestTopology, Schema, Capacity>` | 拓扑、每个写者的槽数或字节数 |
 
-- 通用场景从 `Mode::FifoMpsc` 开始。多个读者都要收全量时用 `FifoMpmc`。
+- 单写者用 `Mode::FifoSpsc` 或 `FifoSpmc`。多写者用 `FifoMpsc` 或 `FifoMpmc`。
   需要跨写者全局顺序时换成 `OrderedMpsc` 或 `OrderedMpmc`。
 - 固定槽有 `Spsc`、`Mpsc`、`Spmc` 和 `Mpmc` 四种拓扑。
   只有一个发布者或订阅者时直接调用 `publisher()` 或 `subscriber()`，有多个时各自传独占索引。
-- Latest 默认允许丢旧。某个订阅者需保留全部未读数据时，用
-  `subscriber(salias::SubscriptionPolicy::Reliable)`。慢速可靠读者会给发布者施加背压。
+- Latest 支持四种拓扑。每个订阅者持有本地游标，默认只读连接。`Spsc` 和 `Spmc` 使用 `publisher()`，
+  `Mpsc` 和 `Mpmc` 使用 `publisher(index)`。跨进程发布要用 `connect(name, salias::OpenMode::ReadWrite)`。
 - 所有多订阅模式都广播消息，每位订阅者有自己的进度。要让多个线程分摊处理同一条流，需由应用分工。
 
 沿用上面的 `QuoteSchema`，固定槽和最新窗口可分别这样声明。
 
 ```cpp
 using FastQuotes = salias::FixedChannel<salias::FixedTopology::Spsc, QuoteSchema, 1024>;
-using RecentQuotes = salias::LatestMpmcChannel<1u << 20, 90, QuoteSchema>;
+using RecentQuotes = salias::LatestChannel<salias::LatestTopology::Spmc, QuoteSchema, 1024>;
+using RecentBytes = salias::LatestChannel<salias::LatestTopology::Spmc, salias::RawPayloadSchema, 1u << 20>;
 ```
 
 固定槽使用 `FastQuotes::create("fast-quotes")`，Latest 使用
-`RecentQuotes::create({.name = "recent-quotes"})`。上例的端点、发送和轮询代码可直接复用。
+`RecentQuotes::create("recent-quotes")`。上例的端点、发送和轮询代码可直接复用。
+变长 Latest 用 `sub->try_recv_copy(buffer)` 或 `sub->poll(buffer, handler)` 读取到调用方缓冲区。
+单条读取遇到 `Error::Lagged` 时游标已恢复，重试即可。
 类型化通道要求两端约定相同的消息类型布局、非零 ID 和版本，消息对象不能携带进程内指针。
 
 ## 常用操作
@@ -84,19 +85,19 @@ using RecentQuotes = salias::LatestMpmcChannel<1u << 20, 90, QuoteSchema>;
 | 目的 | 调用 | 要点 |
 |---|---|---|
 | 发送一个值或一段字节 | `pub->send(value)` | 返回 `Result<void>`，成功只检查一次 |
-| 同步填写共享区 | `pub->try_publish(writer)` | 变长通道在回调前加正文长度，成功预留才执行回调 |
-| 延后提交 | `pub->try_claim()` 和 `pub->commit(std::move(*claim))` | 手动预留必须提交，变长通道需传长度 |
+| 同步填写正文 | `pub->try_publish(writer)` | 变长通道在回调前加正文长度，成功预留才执行回调 |
+| 延后提交 | `pub->try_claim()` 和 `pub->commit(std::move(*claim))` | 变长通道需传长度，Latest 在提交时从本地预留区复制 |
 | 批量消费 | `sub->poll(handler)` | 回调须为 `noexcept`，空队列立即返回 0 |
 | 单条复制接收 | `sub->try_recv_copy()` | 返回 `Result<std::optional<T>>`，空值表示暂无消息 |
-| 借用变长正文 | `sub->try_recv()` 和 `sub->release(*msg)` | 释放后不可再访问正文 |
+| 可靠 `Channel` 借用变长正文 | `sub->try_recv()` 和 `sub->release(*msg)` | 释放后不可再访问正文 |
 
 一般无需指定轮询参数。需要控制每次的工作量时，`poll<8>(handler)` 最多读 8 条，
-`poll<8, 64>(handler)` 每块最多 8 条、整次最多 64 条。每块处理后确认进度。
+`Channel` 和 `FixedChannel` 还支持 `poll<8, 64>(handler)`，每块最多 8 条、整次最多 64 条。每块处理后确认进度。
 端点由一个线程串行使用。背压时重试，其他错误按 `result.error()` 处理。
 
 通用可靠通道默认用 `Profile::Throughput`。短请求应答可以在创建时加
-`.profile = salias::Profile::LowLatency`。默认每环在途窗口最多 8 KiB，每条 64 B 消息含帧头占
-72 B，一环最多积压 113 条。大消息需要检查 `publication_window`。
+`.profile = salias::Profile::LowLatency`。默认每环在途窗口为 `min(256 KiB, capacity - 8)`，每条 64 B 消息含帧头占
+72 B，默认 1 MiB 环最多积压 3,640 条。大消息需要检查 `publication_window`。
 详见[接口与边界](doc/11-L7-api.md)。
 
 ## 在本仓库构建与验证
@@ -106,6 +107,7 @@ mcpp build --release
 mcpp test
 mcpp run --release --features examples salias_example_simple_fifo_mpsc
 mcpp run --release --features benchmarks salias_bench_channel_stress
+mcpp run --release --features benchmarks salias_latest_ring_bench
 ```
 
 默认只构建库，测试由 mcpp 自动发现并解析 `compat.gtest`。外部项目无需手动填写头文件目录。

@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
   "api": "salias-channel",
-  "baseline_date": "2026-12-16",
+  "baseline_date": "2026-12-19",
   "baseline_version": "7.0.0",
-  "current_api_state": "v7_unified_endpoints",
+  "current_api_state": "latest_ring_split",
   "removal_metadata": {
     "approved_by": "repository owner",
     "approved_on": "2026-10-31",
@@ -44,17 +44,21 @@
     "FixedSubscriber",
     "FixedTopology",
     "HugePage",
-    "LatestMpmcChannel",
+    "LatestChannel",
+    "LatestPublishClaim",
+    "LatestPublisher",
+    "LatestSubscriber",
+    "LatestTopology",
     "Message",
     "Mode",
+    "OpenMode",
     "Profile",
     "PublishClaim",
     "Publisher",
     "RawPayloadSchema",
     "Result",
     "Schema",
-    "Subscriber",
-    "SubscriptionPolicy"
+    "Subscriber"
   ],
   "extras_module_exports": [],
   "symbols": [
@@ -62,16 +66,16 @@
       "name": "salias::Config",
       "kind": "struct",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "line": 55, "declaration": "struct Config {"},
+      "location": {"file": "src/salias/include/salias/config.hpp", "line": 49, "declaration": "struct Config {"},
       "replacement": "salias::Config (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
-      "notes": "Shared Channel and LatestMpmc creation configuration."
+      "notes": "Creation configuration for reliable Channel."
     },
     {
       "name": "salias::Mode",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "line": 28, "declaration": "enum class Mode {"},
+      "location": {"file": "src/salias/include/salias/config.hpp", "line": 27, "declaration": "enum class Mode {"},
       "replacement": "salias::Mode (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "members": [
@@ -79,14 +83,16 @@
         {"name": "FifoMpmc", "status": "core"},
         {"name": "OrderedMpsc", "status": "core"},
         {"name": "OrderedMpmc", "status": "core"},
-        {"name": "LatestMpmc", "status": "core"}
+        {"name": "FifoSpsc", "status": "core"},
+        {"name": "FifoSpmc", "status": "core"},
+        {"name": "LatestMpmc", "status": "removed"}
       ]
     },
     {
       "name": "salias::Profile",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "declaration": "enum class Profile : std::uint8_t {", "line": 49},
+      "location": {"file": "src/salias/include/salias/config.hpp", "declaration": "enum class Profile : std::uint8_t {", "line": 43},
       "replacement": "salias::Profile",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "members": [
@@ -97,16 +103,16 @@
     {
       "name": "salias::SubscriptionPolicy",
       "kind": "enum",
-      "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "line": 41, "declaration": "enum class SubscriptionPolicy : std::uint32_t { Reliable = 0, DropOldest = 1 };"},
-      "replacement": "salias::SubscriptionPolicy (self)",
-      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
+      "status": "removed",
+      "previous_location": {"file": "src/salias/include/salias/config.hpp", "line": 41, "declaration": "enum class SubscriptionPolicy : std::uint32_t { Reliable = 0, DropOldest = 1 };"},
+      "replacement": "salias::Channel for reliable delivery or salias::LatestChannel for overwrite delivery",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false}
     },
     {
       "name": "salias::HugePage",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/config.hpp", "line": 46, "declaration": "enum class HugePage { None, Size2MB, Size1GB };"},
+      "location": {"file": "src/salias/include/salias/config.hpp", "line": 40, "declaration": "enum class HugePage { None, Size2MB, Size1GB };"},
       "replacement": "salias::HugePage (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
@@ -141,7 +147,7 @@
       "location": {"file": "src/salias/include/salias/message.hpp", "line": 31, "declaration": "struct RawPayloadSchema final {};"},
       "replacement": "salias::RawPayloadSchema (self; raw payload mode of Channel)",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
-      "notes": "Supporting marker for Channel<Mode>; raw and typed are one product, not two."
+      "notes": "Selects variable-length payloads for Channel and LatestChannel."
     },
     {
       "name": "salias::Schema",
@@ -156,7 +162,7 @@
       "name": "salias::Channel",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/channel.hpp", "line": 44, "declaration": "class Channel<M, RawPayloadSchema> {"},
+      "location": {"file": "src/salias/include/salias/channel.hpp", "line": 42, "declaration": "class Channel<M, RawPayloadSchema> {"},
       "replacement": "salias::Channel<Mode> or salias::Channel<Mode, Schema> (canonical generic entry)",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Canonical dynamic reliable stream; raw and typed payload modes share the same ordering, topology, backpressure and subscription semantics."
@@ -165,14 +171,9 @@
       "name": "salias::Channel<Mode::LatestMpmc>",
       "kind": "specialization_path",
       "status": "removed",
-      "location": {"file": "src/salias/include/salias/channel.hpp", "line": 57, "declaration": "static Result<Channel> create(const Config& config)"},
-      "secondary_locations": [
-        {"file": "src/salias/include/salias/channel.hpp", "line": 70, "declaration": "static Result<Channel> connect(std::string_view name)"},
-        {"file": "src/salias/include/salias/latest_channel.hpp", "line": 34, "declaration": "class LatestMpmcChannel {"}
-      ],
-      "replacement": "salias::LatestMpmcChannel<Capacity, HighWatermarkPercent, Schema> (omit Schema for raw payload)",
-      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
-      "notes": "Direct create/connect factories are disabled for Mode::LatestMpmc. The wrapper owns static capacity, watermark and optional schema validation."
+      "previous_location": {"file": "src/salias/include/salias/channel.hpp", "line": 57, "declaration": "static Result<Channel> create(const Config& config)"},
+      "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false}
     },
     {
       "name": "salias::Publisher",
@@ -187,7 +188,7 @@
       "name": "salias::Subscriber",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 43, "declaration": "class Subscriber<M, RawPayloadSchema> {"},
+      "location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 46, "declaration": "class Subscriber<M, RawPayloadSchema> {"},
       "replacement": "salias::Subscriber<Mode, Schema> (self)",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "notes": "Endpoint returned by a channel; not a product-selection entry."
@@ -256,13 +257,70 @@
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
     {
-      "name": "salias::LatestMpmcChannel",
+      "name": "salias::LatestTopology",
+      "kind": "enum",
+      "status": "core",
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 22, "declaration": "enum class LatestTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"},
+      "replacement": "salias::LatestTopology",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
+      "members": [
+        {"name": "Spsc", "status": "core"},
+        {"name": "Mpsc", "status": "core"},
+        {"name": "Spmc", "status": "core"},
+        {"name": "Mpmc", "status": "core"}
+      ]
+    },
+    {
+      "name": "salias::OpenMode",
+      "kind": "enum",
+      "status": "core",
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 23, "declaration": "enum class OpenMode : std::uint8_t { ReadOnly, ReadWrite };"},
+      "replacement": "salias::OpenMode",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
+      "members": [
+        {"name": "ReadOnly", "status": "core"},
+        {"name": "ReadWrite", "status": "core"}
+      ]
+    },
+    {
+      "name": "salias::LatestChannel",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 34, "declaration": "class LatestMpmcChannel {"},
-      "replacement": "salias::LatestMpmcChannel<Capacity, HighWatermarkPercent, Schema> (omit Schema for raw payload)",
-      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
-      "notes": "Canonical latest fanout wrapper with static capacity/watermark checks and optional schema-bound payloads."
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 341, "declaration": "class LatestChannel {"},
+      "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
+    },
+    {
+      "name": "salias::LatestPublisher",
+      "kind": "class_template",
+      "status": "core",
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 128, "declaration": "class LatestPublisher {"},
+      "replacement": "salias::LatestPublisher",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
+    },
+    {
+      "name": "salias::LatestSubscriber",
+      "kind": "class_template",
+      "status": "core",
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 219, "declaration": "class LatestSubscriber {"},
+      "replacement": "salias::LatestSubscriber",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
+    },
+    {
+      "name": "salias::LatestPublishClaim",
+      "kind": "class_template",
+      "status": "core",
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 102, "declaration": "class LatestPublishClaim {"},
+      "replacement": "salias::LatestPublishClaim",
+      "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
+    },
+    {
+      "name": "salias::LatestMpmcChannel",
+      "kind": "class_template",
+      "status": "removed",
+      "previous_location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 34, "declaration": "class LatestMpmcChannel {"},
+      "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
+      "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false}
     },
     {
       "name": "salias::FifoMpscChannel",
@@ -340,7 +398,7 @@
       "name": "salias::LatestMpmcPublisher",
       "kind": "endpoint_alias",
       "status": "removed",
-      "replacement": "salias::Publisher<salias::Mode::LatestMpmc>",
+      "replacement": "LatestChannel::Publisher",
       "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "previous_location": {"file": "src/salias/include/salias/publisher.hpp", "line": 289, "declaration": "using LatestMpmcPublisher = Publisher<Mode::LatestMpmc>;"},
       "notes": "Removed in v7.0.0."
@@ -385,7 +443,7 @@
       "name": "salias::LatestMpmcSubscriber",
       "kind": "endpoint_alias",
       "status": "removed",
-      "replacement": "salias::Subscriber<salias::Mode::LatestMpmc>",
+      "replacement": "LatestChannel::Subscriber",
       "exports": {"header": false, "umbrella": false, "module": false, "mcpp": false},
       "previous_location": {"file": "src/salias/include/salias/subscriber.hpp", "line": 292, "declaration": "using LatestMpmcSubscriber = Subscriber<Mode::LatestMpmc>;"},
       "notes": "Removed in v7.0.0."
@@ -566,6 +624,7 @@
     "salias::LatestByKeyMessage",
     "salias::LatestByKeyPublisher",
     "salias::LatestByKeySubscriber",
+    "salias::LatestMpmcChannel",
     "salias::LatestMpmcPublisher",
     "salias::LatestMpmcSubscriber",
     "salias::OrderedMpmcChannel",
@@ -579,6 +638,7 @@
     "salias::PrioritySubscriber",
     "salias::PriorityWaitPolicy",
     "salias::Ringbuffer",
+    "salias::SubscriptionPolicy",
     "salias::extras::LatestByKeyChannel",
     "salias::extras::LatestByKeyMessage",
     "salias::extras::LatestByKeyPublisher",

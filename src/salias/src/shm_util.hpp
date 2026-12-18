@@ -123,8 +123,15 @@ inline void close_if_open(int fd) noexcept {
   }
 }
 
+// Darwin 的 shm_open 已自动设置 FD_CLOEXEC，并拒绝显式 O_CLOEXEC。
+#if defined(__APPLE__)
+inline constexpr int kShmCloseOnExec = 0;
+#else
+inline constexpr int kShmCloseOnExec = O_CLOEXEC;
+#endif
+
 inline int create_sized_shm(const std::string& name, std::size_t size) noexcept {
-  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | kShmCloseOnExec, 0600);
   if (fd < 0) {
     return -1;
   }

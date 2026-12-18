@@ -31,8 +31,6 @@ template <Mode M>
 struct ChannelState;
 template <Mode M, class Schema>
 class Channel;
-template <std::size_t Capacity, std::uint32_t HighWatermarkPercent, class Schema>
-class LatestMpmcChannel;
 
 /**
  * @brief 具名 IPC 通道句柄，连接生产者与消费者的核心抽象。
@@ -54,8 +52,7 @@ class Channel<M, RawPayloadSchema> {
    * @note 模板参数 M 决定排序与拓扑，Config::profile 选择提交协议。
    *       创建成功后该进程成为通道 owner，负责初始化共享元数据。
    */
-  static Result<Channel> create(const Config& config)
-    requires(M != Mode::LatestMpmc);
+  static Result<Channel> create(const Config& config);
 
   /**
    * @brief 连接已有或即将创建的具名 IPC 通道。
@@ -67,8 +64,7 @@ class Channel<M, RawPayloadSchema> {
    * @note 会有限等待 owner 发布 ready 标记，并在映射环形区前校验共享元数据。
    *       连接者不拥有共享段，仅映射并附加为生产者/消费者。
    */
-  static Result<Channel> connect(std::string_view name)
-    requires(M != Mode::LatestMpmc);
+  static Result<Channel> connect(std::string_view name);
 
   /// @brief 移动构造通道句柄；底层共享状态保持有效。
   Channel(Channel&&) noexcept = default;
@@ -85,11 +81,7 @@ class Channel<M, RawPayloadSchema> {
 
   /// 从注册时的预留尾开始接收。耗尽返回 NoSubscriberSlots，分配失败返回 OutOfMemory。
   /// 同一端点及其副本须串行使用，最后一个副本析构时注销。
-  [[nodiscard]] Result<Subscriber<M>> subscriber() noexcept
-    requires(M != Mode::LatestMpmc)
-  {
-    return subscribe(SubscriptionPolicy::Reliable);
-  }
+  [[nodiscard]] Result<Subscriber<M>> subscriber() noexcept;
 
   /**
    * @brief 返回当前仍存活的已注册订阅者数量。
@@ -108,11 +100,7 @@ class Channel<M, RawPayloadSchema> {
   [[nodiscard]] std::size_t publication_window() const noexcept;
 
  private:
-  Result<Subscriber<M>> subscribe(SubscriptionPolicy policy) noexcept;
-  std::uint32_t high_watermark_percent() const noexcept;
-
-  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema,
-                                            std::size_t capacity, std::uint32_t watermark);
+  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema);
   static Result<Channel> connect_with_schema(std::string_view name,
                                              detail::SchemaDescriptor schema);
 
@@ -123,8 +111,6 @@ class Channel<M, RawPayloadSchema> {
 
   template <Mode, class>
   friend class Channel;
-  template <std::size_t, std::uint32_t, class>
-  friend class LatestMpmcChannel;
 };
 
 /** @brief 固定消息 schema 的通道外观，只暴露类型化 publisher/subscriber。 */
@@ -134,16 +120,18 @@ class Channel<M, Schema> {
   using T = typename Schema::message_type;
 
   /// 按 Schema 绑定消息布局。窗口放不下一条普通帧时返回 BadConfig。
-  static Result<Channel> create(const Config& config)
-    requires(M != Mode::LatestMpmc)
-  {
-    return create_with_schema(config, config.capacity, 0);
+  static Result<Channel> create(const Config& config) {
+    auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
+        config, detail::schema_descriptor<Schema>());
+    if (!raw) return std::unexpected(raw.error());
+    return Channel(std::move(*raw));
   }
 
-  static Result<Channel> connect(std::string_view name)
-    requires(M != Mode::LatestMpmc)
-  {
-    return connect_with_schema(name);
+  static Result<Channel> connect(std::string_view name) {
+    auto raw = Channel<M, RawPayloadSchema>::connect_with_schema(
+        name, detail::schema_descriptor<Schema>());
+    if (!raw) return std::unexpected(raw.error());
+    return Channel(std::move(*raw));
   }
 
   Channel(Channel&&) noexcept = default;
@@ -159,10 +147,10 @@ class Channel<M, Schema> {
   }
 
   /// 订阅本类型的消息。只返回本地值，不要求手动释放。
-  [[nodiscard]] Result<Subscriber<M, Schema>> subscriber() noexcept
-    requires(M != Mode::LatestMpmc)
-  {
-    return subscribe(SubscriptionPolicy::Reliable);
+  [[nodiscard]] Result<Subscriber<M, Schema>> subscriber() noexcept {
+    auto raw = channel_.subscriber();
+    if (!raw) return std::unexpected(raw.error());
+    return Subscriber<M, Schema>(std::move(*raw));
   }
 
   std::uint32_t connected_consumer_count() const noexcept {
@@ -176,41 +164,9 @@ class Channel<M, Schema> {
   }
 
  private:
-  std::uint32_t high_watermark_percent() const noexcept {
-    return channel_.high_watermark_percent();
-  }
-
-  Result<Subscriber<M, Schema>> subscribe(SubscriptionPolicy policy) noexcept {
-    auto raw = channel_.subscribe(policy);
-    if (!raw) return std::unexpected(raw.error());
-    return Subscriber<M, Schema>(std::move(*raw));
-  }
-
-  static Result<Channel> create_with_schema(const Config& config, std::size_t capacity,
-                                            std::uint32_t watermark) {
-    auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
-        config, detail::schema_descriptor<Schema>(), capacity, watermark);
-    if (!raw) {
-      return std::unexpected(raw.error());
-    }
-    return Channel(std::move(*raw));
-  }
-
-  static Result<Channel> connect_with_schema(std::string_view name) {
-    auto raw = Channel<M, RawPayloadSchema>::connect_with_schema(
-        name, detail::schema_descriptor<Schema>());
-    if (!raw) {
-      return std::unexpected(raw.error());
-    }
-    return Channel(std::move(*raw));
-  }
-
   explicit Channel(Channel<M, RawPayloadSchema> channel) noexcept : channel_(std::move(channel)) {}
 
   Channel<M, RawPayloadSchema> channel_;
-
-  template <std::size_t, std::uint32_t, class>
-  friend class LatestMpmcChannel;
 };
 
 }  // namespace salias

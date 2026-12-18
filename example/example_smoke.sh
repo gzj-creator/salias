@@ -58,5 +58,5 @@ run_mpsc() {
   grep -q 'received\[37\]: mpsc-smoke #36$' "${log}"
 }
 
-run_mpsc low-latency 8192
+run_mpsc low-latency 262144
 run_mpsc throughput 1048576

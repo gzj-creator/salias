@@ -38,14 +38,23 @@ concept DefaultEndpoints = requires(C& c) { c.publisher(); c.subscriber(); };
 
 static_assert(SendsBytes<Pub> && !HasOffer<Pub>);
 static_assert(!ContextPoll<Sub> && !ChecksLag<Sub>);
-static_assert(ChecksLag<salias::Subscriber<salias::Mode::LatestMpmc>>);
+using LS = salias::LatestChannel<salias::LatestTopology::Spsc, Schema, 8>;
+using LM = salias::LatestChannel<salias::LatestTopology::Mpsc, Schema, 8>;
+using LF = salias::LatestChannel<salias::LatestTopology::Spmc, Schema, 8>;
+using LB = salias::LatestChannel<salias::LatestTopology::Mpmc, Schema, 8>;
+static_assert(DefaultEndpoints<LS> && DefaultEndpoints<LF>);
+static_assert(!DefaultEndpoints<LM> && !DefaultEndpoints<LB>);
+static_assert(IndexedPublisher<LM> && IndexedPublisher<LB>);
+static_assert(!IndexedPublisher<LS> && !IndexedPublisher<LF>);
+static_assert(!IndexedSubscriber<LM> && !IndexedSubscriber<LB>);
+static_assert(!IndexedSubscriber<LS> && !IndexedSubscriber<LF>);
 static_assert(DefaultEndpoints<Raw> && DefaultEndpoints<Fixed> && !DefaultEndpoints<Many>);
 static_assert(!IndexedPublisher<Fixed> && !IndexedSubscriber<Fixed>);
 static_assert(IndexedPublisher<Many> && IndexedSubscriber<Many>);
 template <class C>
 concept HasResultAlias = requires { typename C::CreateResult; };
 static_assert(!HasResultAlias<Fixed>);
-static_assert(!HasResultAlias<salias::LatestMpmcChannel<4096>>);
+static_assert(!HasResultAlias<LB>);
 
 template <class P, class Value>
 concept CanSend = requires(P& pub, Value value) {
@@ -62,7 +71,11 @@ concept SupportsLatest = requires(S& sub) {
   sub.skip_to_latest();
 };
 static_assert(!SupportsLatest<Sub> && !SupportsLatest<salias::Subscriber<salias::Mode::FifoMpsc, Schema>>);
-static_assert(SupportsLatest<salias::Subscriber<salias::Mode::LatestMpmc, Schema>>);
+static_assert(SupportsLatest<LS::Subscriber> && SupportsLatest<LM::Subscriber>);
+static_assert(SupportsLatest<LF::Subscriber> && SupportsLatest<LB::Subscriber>);
+static_assert(CanSend<LS::Publisher, std::uint64_t> && !CanSend<LS::Publisher, double>);
+static_assert(DefaultEndpoints<salias::Channel<salias::Mode::FifoSpsc>>);
+static_assert(DefaultEndpoints<salias::Channel<salias::Mode::FifoSpmc>>);
 }  // namespace
 
 int main() {}

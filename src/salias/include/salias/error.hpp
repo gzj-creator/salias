@@ -24,7 +24,7 @@ enum class Error {
   VersionMismatch,  ///< 共享元数据版本不匹配，创建者与连接者协议版本不一致。
   BackPressured,  ///< 生产者遭遇背压：环形缓冲或字节/消息数流控窗口已满。
   MessageTooLarge,  ///< 对齐后的单帧超过有效窗口或保留容量。
-  Lagged,  ///< LatestMpmc 的 DropOldest 订阅端观测到丢旧，已推进到可读窗口。
+  Lagged,  ///< LatestChannel 订阅端观测到丢旧，已推进到可读窗口。
   PlatformFail,       ///< 平台层失败（mmap/memfd_create/huge page 等系统调用出错）。
   BadConfig,          ///< 配置非法（name 为空、容量或端点数量不合法等）。
   OutOfMemory,        ///< 创建或连接通道时的动态内存分配失败。

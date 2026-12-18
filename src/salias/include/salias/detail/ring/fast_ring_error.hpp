@@ -24,6 +24,8 @@ enum class FastRingError {
   NoOutstandingClaim,
   NoOutstandingRead,
   PayloadSizeMismatch,
+  Lagged,
+  MessageTooLarge,
 };
 
 }  // namespace salias::ring

@@ -31,7 +31,7 @@ struct Payload {
 
 salias::Config config_for(std::string_view suffix, Profile profile = Profile::Throughput) {
   return {.name = "profile-" + std::to_string(::getpid()) + "-" + std::string(suffix),
-          .capacity = 4096, .profile = profile};
+          .capacity = 16384, .profile = profile};
 }
 
 std::array<std::byte, sizeof(Payload)> encode(Payload payload) {
@@ -124,7 +124,7 @@ TEST(ProfileTest, PollChunkIsIndependentOfCallLimitAndFlushesAfterCallbacks) {
   auto pub = channel.publisher().value();
   auto sub = channel.subscriber().value();
   for (unsigned i = 0; i < 8; ++i) {
-    auto claim = pub.try_claim(504);  // 8 帧填满 4 KiB 环。
+    auto claim = pub.try_claim(2040);  // 8 帧填满 16 KiB 环。
     ASSERT_TRUE(claim);
     claim->payload()[0] = static_cast<std::byte>(i);
     ASSERT_TRUE(pub.commit(std::move(*claim)));
@@ -134,9 +134,9 @@ TEST(ProfileTest, PollChunkIsIndependentOfCallLimitAndFlushesAfterCallbacks) {
     EXPECT_EQ(msg.sequence, seen);
     EXPECT_EQ(msg.payload[0], static_cast<std::byte>(seen));
     if (seen < 3) {
-      EXPECT_FALSE(pub.try_claim(504));
+      EXPECT_FALSE(pub.try_claim(2040));
     } else if (seen == 3) {
-      auto claim = pub.try_claim(504);
+      auto claim = pub.try_claim(2040);
       ASSERT_TRUE(claim);
       claim->payload()[0] = std::byte{8};
       ASSERT_TRUE(pub.commit(std::move(*claim)));
@@ -159,7 +159,7 @@ TEST(ProfileTest, VariableLengthsSurviveBatchPaddingAndDoubleMapping) {
   auto sub = channel.subscriber().value();
 
   // 在环尾前 16 字节开始，第一条消息的正文跨越双映射边界。
-  auto padding = pub.try_claim(4072);
+  auto padding = pub.try_claim(16360);
   ASSERT_TRUE(padding);
   ASSERT_TRUE(pub.commit(std::move(*padding)));
   ASSERT_EQ(sub.poll<1>([](const salias::Message&) noexcept {}), 1u);
@@ -171,7 +171,7 @@ TEST(ProfileTest, VariableLengthsSurviveBatchPaddingAndDoubleMapping) {
   ASSERT_TRUE(pub.send(std::span(data).first(1)));
   unsigned seen = 0;
   const std::array<std::size_t, 5> sizes{13, 13, 13, 0, 1};
-  std::uint64_t position = 4080;
+  std::uint64_t position = 16368;
   EXPECT_EQ((sub.poll<4, 9>([&](const salias::Message& msg) noexcept {
     ASSERT_LT(seen, sizes.size());
     EXPECT_EQ(msg.sequence, seen + 1);
@@ -454,7 +454,7 @@ TEST(ProfileTest, ConnectUsesCreatorProfileAndDefaultChunk) {
   {
     auto owner = Fifo::create(cfg).value();
     auto peer = Fifo::connect(cfg.name).value();
-    EXPECT_EQ(owner.publication_window(), 8192u);
+    EXPECT_EQ(owner.publication_window(), 256u * 1024);
     EXPECT_EQ(peer.publication_window(), owner.publication_window());
     EXPECT_EQ(peer.profile(), Profile::LowLatency);
     auto pub = owner.publisher().value();
@@ -546,13 +546,13 @@ TEST(ProfileTest, LowLatencyReservesOneStopHeaderAndNeverReadsStalePayloadAsAFra
   EXPECT_EQ(invalid.error(), salias::Error::BadConfig);
   cfg.publication_window = 0;
   auto channel = Fifo::create(cfg).value();
-  EXPECT_EQ(channel.publication_window(), 4088u);
+  EXPECT_EQ(channel.publication_window(), 16376u);
   auto pub = channel.publisher().value();
   auto sub = channel.subscriber().value();
   std::uint64_t seq = 0;
   for (int round = 0; round < 128; ++round) {
     // 让下一轮的末端正好落在旧 payload 内，伪造与期望序号完全相同的旧帧头。
-    auto big = pub.try_claim(4080);
+    auto big = pub.try_claim(16368);
     ASSERT_TRUE(big);
     const auto fake = (static_cast<std::uint32_t>(seq + 2) << 8) | 0x0bu;
     const std::array<std::uint32_t, 2> header{0, fake};
@@ -562,7 +562,7 @@ TEST(ProfileTest, LowLatencyReservesOneStopHeaderAndNeverReadsStalePayloadAsAFra
     auto first = sub.try_recv();
     ASSERT_TRUE(first);
     EXPECT_EQ(first->sequence, seq++);
-    EXPECT_EQ(first->payload.size(), 4080u);
+    EXPECT_EQ(first->payload.size(), 16368u);
     EXPECT_EQ(pub.try_claim(0).error(), salias::Error::BackPressured);
     sub.release(*first);
     ASSERT_TRUE(pub.send(encode({0, 7})));
@@ -721,7 +721,7 @@ TEST(ProfileTest, TypedLowLatencyPreservesSchemaAndMessageWindow) {
   auto owner = Typed::create(config).value();
   auto peer = Typed::connect(config.name).value();
   ASSERT_EQ(peer.profile(), Profile::LowLatency);
-  EXPECT_EQ(peer.publication_window(), 4088u);
+  EXPECT_EQ(peer.publication_window(), 16376u);
   EXPECT_EQ(Fifo::connect(config.name).error(), salias::Error::SchemaMismatch);
   auto pub = peer.publisher().value();
   auto sub = owner.subscriber().value();
@@ -731,7 +731,6 @@ TEST(ProfileTest, TypedLowLatencyPreservesSchemaAndMessageWindow) {
   EXPECT_EQ(sub.expired_messages(), 1u);
   ASSERT_TRUE(pub.send(Payload{0, 2}));
   ASSERT_EQ(sub.try_recv_copy().value().value().sequence, 2u);
-  EXPECT_EQ(salias::LatestMpmcChannel<4096>::create(config).error(), salias::Error::BadConfig);
   config.profile = static_cast<Profile>(42);
   EXPECT_EQ(Fifo::create(config).error(), salias::Error::BadConfig);
 }
@@ -793,7 +792,6 @@ using Stream = salias::Channel<salias::Mode::FifoMpsc, PayloadSchema>;
 template <class C>
 concept HasTrySubscriber = requires(C& channel) { channel.try_subscriber(); };
 static_assert(!HasTrySubscriber<Stream> && !HasTrySubscriber<Fifo>);
-static_assert(!HasTrySubscriber<salias::LatestMpmcChannel<4096>>);
 static_assert(std::same_as<decltype(std::declval<Fifo&>().publisher()),
                            salias::Result<salias::Publisher<salias::Mode::FifoMpsc>>>);
 static_assert(std::same_as<decltype(std::declval<Fifo&>().subscriber()),
@@ -830,7 +828,7 @@ TEST(ProfileTest, LowLatencyLateJoinOverAnUncommittedFrameCannotReadOldBody) {
   auto pub = channel.publisher().value();
   auto sub = channel.subscriber().value();
   {
-    auto large = pub.try_claim(4080).value();
+    auto large = pub.try_claim(16368).value();
     std::memset(large.payload().data(), 0xff, large.payload().size());
     const std::array<std::uint32_t, 2> fake{0, (2u << 8) | 11u};
     std::memcpy(large.payload().data(), fake.data(), sizeof(fake));
@@ -891,22 +889,13 @@ TEST(ProfileTest, TypedChannelMustBeAbleToCarryOneWholeMessage) {
     ASSERT_TRUE(pub.send(Payload{3, 4}));
     EXPECT_EQ(sub.try_recv_copy().value().value().sequence, 4u);
   }
-  config.profile = Profile::Throughput;
-  config.publication_window = 0;
-  using Large = salias::Schema<std::array<std::byte, 42>, 502, 2>;
-  using Latest = salias::LatestMpmcChannel<4096, 1, Large>;
-  auto too_large = Latest::create(config);
-  ASSERT_FALSE(too_large);
-  EXPECT_EQ(too_large.error(), salias::Error::BadConfig);
-  using Fits = salias::LatestMpmcChannel<4096, 1, salias::Schema<std::array<std::byte, 32>, 502, 3>>;
-  EXPECT_TRUE(Fits::create(config));
 }
 
 // 即使一批恰好读到可见尾，也必须先归还整块，且不能把低延迟帧头作为普通尾部。
 TEST(ProfileTest, PollAtTailReleasesEveryRingAndResumesAfterMultiFrameBursts) {
   for (auto profile : {Profile::Throughput, Profile::LowLatency}) {
     auto cfg = config_for("burst-at-tail", profile);
-    cfg.capacity = 8192;
+    cfg.capacity = 16384;
     cfg.publication_window = 4096;
     cfg.num_producers = 2;
     cfg.num_consumers = 3;
@@ -934,4 +923,52 @@ TEST(ProfileTest, PollAtTailReleasesEveryRingAndResumesAfterMultiFrameBursts) {
     }
   }
 }
+TEST(ProfileTest, SingleProducerModesValidateCountsAndReuseTheCursorAcrossCopies) {
+  using One = salias::Channel<salias::Mode::FifoSpsc>;
+  using Many = salias::Channel<salias::Mode::FifoSpmc>;
+  for (const auto profile : {Profile::Throughput, Profile::LowLatency}) {
+    auto cfg = config_for("single-producer", profile);
+    cfg.num_producers = 2;
+    EXPECT_EQ(One::create(cfg).error(), salias::Error::BadConfig);
+    EXPECT_EQ(Many::create(cfg).error(), salias::Error::BadConfig);
+    cfg.num_producers = 1;
+    cfg.num_consumers = 2;
+    EXPECT_EQ(One::create(cfg).error(), salias::Error::BadConfig);
+    cfg.publication_window_messages = 1;
+    {
+      auto channel = Many::create(cfg).value();
+      EXPECT_EQ(One::connect(cfg.name).error(), salias::Error::BadConfig);
+      auto pub = channel.publisher().value();
+      auto first = channel.subscriber().value();
+      auto second = channel.subscriber().value();
+      auto copy = first;
+      ASSERT_TRUE(pub.send(encode({0, 42})));
+      auto check = [](const salias::Message& msg) noexcept {
+        EXPECT_EQ(decode(msg.payload).sequence, 42u);
+      };
+      EXPECT_EQ(first.poll(check), 1u);
+      EXPECT_EQ(copy.poll(check), 0u);
+      EXPECT_EQ(pub.send({}).error(), salias::Error::BackPressured);
+      EXPECT_EQ(second.poll(check), 1u);
+      ASSERT_TRUE(pub.send(encode({0, 42})));
+      EXPECT_EQ(copy.poll(check), 1u);
+      EXPECT_EQ(first.poll(check), 0u);
+    }
+    cfg.num_consumers = 1;
+    auto single = One::create(cfg).value();
+    auto pub = single.publisher().value();
+    auto sub = single.subscriber().value();
+    auto copy = sub;
+    for (unsigned i = 0; i < 3000; ++i) {
+      EXPECT_EQ(copy.poll([](auto&) noexcept {}), 0u);
+      ASSERT_TRUE(pub.send(encode({0, i})));
+      EXPECT_EQ(pub.send({}).error(), salias::Error::BackPressured);
+      auto& reader = (i & 1) ? sub : copy;
+      ASSERT_EQ(reader.poll([&](const salias::Message& msg) noexcept {
+        EXPECT_EQ(decode(msg.payload).sequence, i);
+      }), 1u);
+    }
+  }
+}
+
 }  // namespace

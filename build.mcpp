@@ -11,6 +11,14 @@ int main() {
     mcpp::warning("The IPC comparison programs require Linux.");
     return 1;
   }
+  // Clang 23 对 GoogleTest 1.17 的字符转换发出诊断。只将第三方头视作系统头。
+  if (std::string_view(mcpp::compiler()) == "clang" || std::string_view(mcpp::compiler()) == "llvm") {
+    mcpp::cxxflag("--system-header-prefix=gtest/");
+  }
+  // Darwin lld 在 ASan 下无法正确展开分配失败时的 C++ 异常栈。
+  if (std::string_view(mcpp::target_os()) == "macos" && std::string_view(mcpp::profile()) == "asan") {
+    mcpp::link_flag("-fuse-ld=/usr/bin/ld");
+  }
   const fs::path root = mcpp::manifest_dir();
   const auto ascii = [](const fs::path& path) {
     return std::ranges::none_of(path.native(), [](unsigned char ch) { return ch >= 128; });

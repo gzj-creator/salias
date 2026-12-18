@@ -31,6 +31,12 @@ namespace {
 
 inline constexpr std::uint64_t kFixedMagic = 0x53414C4649584544ull;  // "SALFIXED"
 inline constexpr std::uint32_t kFixedVersion = 1;
+#if defined(__APPLE__)
+// Darwin 限制 shm 名称为 31 字节，fstat 返回按页取整的大小。
+inline constexpr auto kFixedPrefix = "/salias-f-";
+#else
+inline constexpr auto kFixedPrefix = "/salias-fixed-";
+#endif
 inline constexpr std::size_t kControlSize = 4096;
 struct alignas(64) Control {
   std::uint64_t magic = 0;
@@ -71,11 +77,11 @@ static_assert(kFixedVersion == 1);
 static_assert(kControlSize == 4096);
 
 std::string control_name(std::string_view name) {
-  return "/salias-fixed-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-c";
+  return kFixedPrefix + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-c";
 }
 
 std::string ring_shm_name(std::string_view name) {
-  return "/salias-fixed-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-r";
+  return kFixedPrefix + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-r";
 }
 
 std::string huge_ring_path(std::string_view name) {
@@ -245,13 +251,18 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
   auto state = std::make_shared<State>();
   std::byte* control = nullptr;
   for (int open_attempt = 0; open_attempt < 100000 && control == nullptr; ++open_attempt) {
-    const int fd = ::shm_open(control_path.c_str(), O_RDWR | O_CLOEXEC, 0600);
+    const int fd = ::shm_open(control_path.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
     if (fd < 0) {
       std::this_thread::yield();
       continue;
     }
     struct stat status {};
-    if (::fstat(fd, &status) != 0 || status.st_size != static_cast<off_t>(kControlSize)) {
+#if defined(__APPLE__)
+    const auto file_size = mapping_size_for(kControlSize, HugePage::None);
+#else
+    constexpr auto file_size = kControlSize;
+#endif
+    if (::fstat(fd, &status) != 0 || status.st_size != static_cast<off_t>(file_size)) {
       shm_detail::close_if_open(fd);
       std::this_thread::yield();
       continue;
@@ -304,7 +315,7 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
   const std::string data_path =
       *huge == HugePage::None ? ring_shm_name(name) : huge_ring_path(name);
   const int ring_fd = *huge == HugePage::None
-                          ? ::shm_open(data_path.c_str(), O_RDWR | O_CLOEXEC, 0600)
+                          ? ::shm_open(data_path.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600)
                           : ::open(data_path.c_str(), O_RDWR | O_CLOEXEC);
   if (ring_fd < 0) {
     return std::unexpected(Error::NotFound);
@@ -351,6 +362,10 @@ Error map_fixed_ring_error(ring::FastRingError error) noexcept {
       return Error::Ok;
     case ring::FastRingError::BackPressured:
       return Error::BackPressured;
+    case ring::FastRingError::Lagged:
+      return Error::Lagged;
+    case ring::FastRingError::MessageTooLarge:
+      return Error::MessageTooLarge;
     case ring::FastRingError::PayloadSizeMismatch:
       return Error::PayloadSizeMismatch;
     case ring::FastRingError::BadMagic:

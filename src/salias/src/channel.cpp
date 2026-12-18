@@ -66,7 +66,7 @@ inline constexpr std::size_t kMaxConsumers = 8;   // 单 channel 最大 consumer
 // 非法端点哨兵值，用于标记未分配或无效的 producer/consumer id。
 inline constexpr std::uint32_t kInvalidEndpoint = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint64_t kDeadProcessStartToken = std::numeric_limits<std::uint64_t>::max();
-inline constexpr std::size_t kLowLatencyWindow = 8192;
+inline constexpr std::size_t kLowLatencyWindow = 256 * 1024;
 inline constexpr std::uint32_t kReady = 1;
 inline constexpr std::uint32_t kRetired = 2;
 
@@ -94,7 +94,6 @@ struct alignas(64) NamedPositionSlot {
 struct alignas(64) NamedConsumerSlot {
   std::uint64_t state = 0;  ///< 注册代际与阶段，原子发布。
   std::uint32_t pid = 0;    ///< 注册该订阅者的进程 ID。
-  std::uint32_t delivery_policy = channel::consumer_registration::kReliablePolicy;
   std::uint64_t process_start = 0;  ///< 进程启动标识，用于识别 PID 复用。
   std::uint64_t notification_ticket = 0;  ///< Adaptive one-shot registration token。
   std::byte pad[64 - (3 * sizeof(std::uint64_t) + 2 * sizeof(std::uint32_t))]{};
@@ -108,10 +107,6 @@ struct alignas(64) NamedConsumerCursorSlot {
   std::uint64_t sequence = 0;          ///< consumer 已消费到的序列号。
   std::uint64_t message_sequence = 0;  ///< consumer 已消费消息数(per producer)。
   std::uint64_t generation = 0;        ///< 游标所属的订阅代际。
-  std::uint64_t lease_start = std::numeric_limits<std::uint64_t>::max();  ///< 借用区间起点。
-  std::uint64_t lease_end = 0;  ///< 借用区间末端；仅在 lease_start 有效时读取。
-  std::uint64_t lagged_messages = 0;   ///< 该 consumer 在此 ring 观测到的淘汰消息数。
-  std::uint64_t skipped_messages = 0;  ///< 该 consumer 在此 ring 主动跳过的消息数。
 };
 
 /// @brief 单个 producer 的共享状态槽，双 cache line 对齐。
@@ -123,11 +118,9 @@ struct alignas(kCacheLineGuard) NamedProducerSlot {
   std::uint64_t local_sequence = 0;  ///< 本地已 claim 的序列号（可能尚未发布）。
   std::uint64_t reservation_position = 0;  ///< 当前 producer 已预留到的写尾。
   std::uint64_t reservation_sequence = 0;  ///< reservation_position 对应的下一序列号。
-  std::uint64_t retained_position = 0;     ///< 丢旧模式下最早仍可读取的帧位置。
-  std::uint64_t retention_intent = std::numeric_limits<std::uint64_t>::max();  ///< 计划淘汰位置。
+  std::byte reserved[16]{};  // 保持 v16 可靠通道的消息计数偏移。
   std::uint64_t reservation_message_sequence = 0;  ///< producer 已预留消息数。
-  std::uint64_t retained_message_sequence = 0;     ///< 最早保留帧对应的消息数。
-  std::byte hot_pad[kCacheLineGuard - 8 * sizeof(std::uint64_t)]{};  ///< 隔离发布热游标。
+  std::byte hot_pad[kCacheLineGuard - 7 * sizeof(std::uint64_t)]{};  ///< 隔离发布热游标。
 
   alignas(kCacheLineGuard) std::uint32_t producer_pid = 0;  ///< 当前 producer 槽所有者。
   std::uint64_t producer_process_start = 0;                 ///< producer 进程启动标识。
@@ -152,8 +145,8 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t ready;  ///< 就绪标志：创建端置 1（release），连接端等 1（acquire）。
   std::uint32_t wait_word = 0;           ///< 等待策略唤醒字（wait strategy 回填）。
   std::uint32_t notification_enabled = 0;  ///< Adaptive 通知 sticky 开关。
-  std::uint64_t publication_window = 0;  ///< 发布流控窗口（0 表示用 Latest 保留水位）。
-  std::uint32_t high_watermark_percent = 0;      ///< 丢旧模式的保留水位比例。
+  std::uint64_t publication_window = 0;  ///< 发布流控窗口。
+  std::uint32_t reserved = 0;  // v16 可靠通道保留字段。
   std::uint64_t publication_window_messages = 0;  ///< 每 producer ring 的消息数窗口。
   std::uint64_t registration_gate = 0;            ///< 注册订阅者时暂时阻止新 claim。
   std::uint64_t registration_gate_process_start = 0;  ///< gate 所有者进程启动标识。
@@ -194,7 +187,6 @@ static_assert(offsetof(NamedPositionSlot, pad) == 8);
 static_assert(alignof(NamedConsumerSlot) == 64);
 static_assert(offsetof(NamedConsumerSlot, state) == 0);
 static_assert(offsetof(NamedConsumerSlot, pid) == 8);
-static_assert(offsetof(NamedConsumerSlot, delivery_policy) == 12);
 static_assert(offsetof(NamedConsumerSlot, process_start) == 16);
 static_assert(offsetof(NamedConsumerSlot, notification_ticket) == 24);
 static_assert(offsetof(NamedConsumerSlot, pad) == 32);
@@ -204,10 +196,6 @@ static_assert(offsetof(NamedConsumerCursorSlot, position) == 0);
 static_assert(offsetof(NamedConsumerCursorSlot, sequence) == 8);
 static_assert(offsetof(NamedConsumerCursorSlot, message_sequence) == 16);
 static_assert(offsetof(NamedConsumerCursorSlot, generation) == 24);
-static_assert(offsetof(NamedConsumerCursorSlot, lease_start) == 32);
-static_assert(offsetof(NamedConsumerCursorSlot, lease_end) == 40);
-static_assert(offsetof(NamedConsumerCursorSlot, lagged_messages) == 48);
-static_assert(offsetof(NamedConsumerCursorSlot, skipped_messages) == 56);
 
 static_assert(sizeof(NamedProducerSlot) == 768);
 static_assert(alignof(NamedProducerSlot) == 128);
@@ -215,11 +203,8 @@ static_assert(offsetof(NamedProducerSlot, visible_producer_pos) == 0);
 static_assert(offsetof(NamedProducerSlot, local_sequence) == 8);
 static_assert(offsetof(NamedProducerSlot, reservation_position) == 16);
 static_assert(offsetof(NamedProducerSlot, reservation_sequence) == 24);
-static_assert(offsetof(NamedProducerSlot, retained_position) == 32);
-static_assert(offsetof(NamedProducerSlot, retention_intent) == 40);
 static_assert(offsetof(NamedProducerSlot, reservation_message_sequence) == 48);
-static_assert(offsetof(NamedProducerSlot, retained_message_sequence) == 56);
-static_assert(offsetof(NamedProducerSlot, hot_pad) == 64);
+static_assert(offsetof(NamedProducerSlot, hot_pad) == 56);
 static_assert(offsetof(NamedProducerSlot, producer_pid) == 128);
 static_assert(offsetof(NamedProducerSlot, producer_process_start) == 136);
 static_assert(offsetof(NamedProducerSlot, claim_active) == 144);
@@ -237,7 +222,6 @@ static_assert(offsetof(NamedControl, ready) == 32);
 static_assert(offsetof(NamedControl, wait_word) == 36);
 static_assert(offsetof(NamedControl, notification_enabled) == 40);
 static_assert(offsetof(NamedControl, publication_window) == 48);
-static_assert(offsetof(NamedControl, high_watermark_percent) == 56);
 static_assert(offsetof(NamedControl, publication_window_messages) == 64);
 static_assert(offsetof(NamedControl, registration_gate) == 72);
 static_assert(offsetof(NamedControl, registration_gate_process_start) == 80);
@@ -262,22 +246,16 @@ static_assert(kControlSize == 16'384);
 static_assert(kMaxProducers == 16);
 static_assert(kMaxConsumers == 8);
 
-/// @brief 依据 channel 模式推导 ordering 语义。
-/// @details FifoMpsc/FifoMpmc 采用 FIFO 顺序；OrderedMpsc/OrderedMpmc 采用有序（按
-/// 序列号）语义。
+template <Mode M>
+inline constexpr bool kSingleProducer = M == Mode::FifoSpsc || M == Mode::FifoSpmc;
+
 template <Mode M>
 inline constexpr channel::Order kOrdering =
-    M == Mode::FifoMpsc || M == Mode::FifoMpmc || M == Mode::LatestMpmc ? channel::Order::Fifo
-                                                                        : channel::Order::Ordered;
+    M == Mode::OrderedMpsc || M == Mode::OrderedMpmc ? channel::Order::Ordered : channel::Order::Fifo;
 
-/// @brief 依据 channel 模式判断是否为 fanout（多消费者广播）模式。
 template <Mode M>
 inline constexpr bool kFanout =
-    M == Mode::FifoMpmc || M == Mode::OrderedMpmc || M == Mode::LatestMpmc;
-
-/// @brief 依据 channel 模式判断是否启用覆盖旧数据的保留窗口。
-template <Mode M>
-inline constexpr bool kDropOldest = M == Mode::LatestMpmc;
+    M == Mode::FifoSpmc || M == Mode::FifoMpmc || M == Mode::OrderedMpmc;
 
 // 协议由创建者选定，连接者校验有效窗口后复用它。低延迟环始终保留一个空帧头。
 bool valid_profile(Profile profile) noexcept {
@@ -299,28 +277,10 @@ bool is_valid_publication_window(std::uint64_t window, std::uint64_t capacity,
   return window >= frame::kHeaderSize && window <= available;
 }
 
-/// 丢旧水位为容量的静态百分比，必须落在 [1, 100]。
-bool is_valid_high_watermark_percent(std::uint32_t percent) noexcept {
-  return percent >= 1 && percent <= 100;
-}
-
-// 先除后乘，避免容量与水位相乘时溢出。
-std::size_t retention_bytes(std::size_t capacity, std::uint32_t percent) noexcept {
-  return (capacity / 100) * percent + (capacity % 100) * percent / 100;
-}
-
-// 固定类型至少要能发送一条不带 TTL 的消息。带 TTL 的额外开销留到发送时检查。
-template <Mode M>
-bool valid_frame_budget(std::size_t capacity, std::uint64_t window, std::uint32_t watermark,
-                        Profile profile, std::uint32_t payload_size) noexcept {
-  if constexpr (kDropOldest<M>) {
-    return window == 0 && profile == Profile::Throughput &&
-           is_valid_high_watermark_percent(watermark) &&
-           frame::frame_len(payload_size) <= retention_bytes(capacity, watermark);
-  } else {
-    return watermark == 0 && is_valid_publication_window(window, capacity, profile) &&
-           frame::frame_len(payload_size) <= window;
-  }
+bool valid_frame_budget(std::size_t capacity, std::uint64_t window, Profile profile,
+                        std::uint32_t payload_size) noexcept {
+  return is_valid_publication_window(window, capacity, profile) &&
+         frame::frame_len(payload_size) <= window;
 }
 
 /// @brief 读取指定进程启动标识，避免仅凭 PID 将复用后的新进程误认为旧订阅者。
@@ -515,7 +475,7 @@ class ControlMapping {
   /// @note 创建端会先 shm_open 再 ftruncate；连接端必须等文件达到 kControlSize 后再 mmap，
   /// 否则零长映射上的原子读取会触发 SIGBUS。
   static Result<ControlMapping> open(const std::string& name) noexcept {
-    const int fd = ::shm_open(name.c_str(), O_RDWR | O_CLOEXEC, 0600);
+    const int fd = ::shm_open(name.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
     if (fd < 0) {
       return std::unexpected(Error::NotFound);
     }
@@ -615,18 +575,6 @@ Result<std::uint64_t> expiry_deadline(std::chrono::nanoseconds ttl) noexcept {
   return *now + duration;
 }
 
-Error map_receive_error(channel::ReceiveError error) noexcept {
-  switch (error) {
-    case channel::ReceiveError::BadConfig:
-      return Error::BadConfig;
-    case channel::ReceiveError::BackPressured:
-      return Error::BackPressured;
-    case channel::ReceiveError::Lagged:
-      return Error::Lagged;
-  }
-  return Error::BadConfig;
-}
-
 /// @brief 将平台层错误映射为公共 API 层 Error：尺寸非法→BadConfig，其余→PlatformFail。
 Error map_platform_error(platform::PlatformError error) noexcept {
   return error == platform::PlatformError::InvalidSize ? Error::BadConfig : Error::PlatformFail;
@@ -676,7 +624,7 @@ Result<ring::MagicRing> open_named_ring(std::string_view public_name, const std:
                                         std::size_t capacity, NamedRingSpec spec) {
   const int fd = spec.backend == NamedRingBackend::Hugetlbfs
                      ? ::open(huge_ring_path(public_name).c_str(), O_RDWR | O_CLOEXEC)
-                     : ::shm_open(shm_name.c_str(), O_RDWR | O_CLOEXEC, 0600);
+                     : ::shm_open(shm_name.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
   if (fd < 0) {
     return std::unexpected(Error::NotFound);
   }
@@ -717,7 +665,8 @@ Result<ControlMapping> open_control_when_ready(const std::string& name) {
 /// @brief 按 Mode 选定底层 SharedHybridMpscChannel 的 ordering 类型的别名。
 template <Mode M>
 using SharedChannel =
-    channel::SharedHybridMpscChannel<kOrdering<M>, wait::AdaptiveFutex, kDropOldest<M>>;
+    channel::SharedHybridMpscChannel<kOrdering<M>, wait::AdaptiveFutex, kSingleProducer<M>,
+                                     M == Mode::FifoSpsc>;
 
 /// @brief 从控制段提取 channel 级共享状态（全局序列号、consumer sequences 等）。
 /// @param control 控制段引用。
@@ -740,12 +689,11 @@ typename SharedChannel<M>::SharedControl make_shared_control(NamedControl& contr
   shared.publication_window = control.publication_window;
   shared.publish_in_header = control.profile == Profile::LowLatency;
   shared.publication_window_messages = control.publication_window_messages;
-  if constexpr (kDropOldest<M>) {
-    shared.retention_capacity = retention_bytes(control.capacity, control.high_watermark_percent);
-  }
-  shared.consumer_sequences.reserve(control.num_consumers);
-  for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
-    shared.consumer_sequences.push_back(&control.consumer_sequences[consumer_id].value);
+  if constexpr (kOrdering<M> == channel::Order::Ordered) {
+    shared.consumer_sequences.reserve(control.num_consumers);
+    for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
+      shared.consumer_sequences.push_back(&control.consumer_sequences[consumer_id].value);
+    }
   }
   return shared;
 }
@@ -766,31 +714,22 @@ std::vector<typename SharedChannel<M>::ProducerSharedState> make_producer_states
     state.reservation_sequence = &control.producers[producer_id].reservation_sequence;
     state.reservation_message_sequence =
         &control.producers[producer_id].reservation_message_sequence;
-    state.retained_message_sequence = &control.producers[producer_id].retained_message_sequence;
     state.claim_active = &control.producers[producer_id].claim_active;
     state.producer_pid = &control.producers[producer_id].producer_pid;
     state.producer_process_start = &control.producers[producer_id].producer_process_start;
-    state.retained_position = &control.producers[producer_id].retained_position;
-    state.retention_intent = &control.producers[producer_id].retention_intent;
-    state.consumers.reserve(control.num_consumers);
+    if constexpr (M != Mode::FifoSpsc) state.consumers.resize(control.num_consumers);
     for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
-      state.consumers.push_back(typename SharedChannel<M>::ConsumerSharedState{
+      state.consumers[consumer_id] = {
           .position = &control.producers[producer_id].consumers[consumer_id].position,
           .sequence = &control.producers[producer_id].consumers[consumer_id].sequence,
-          .lease_start = &control.producers[producer_id].consumers[consumer_id].lease_start,
-          .lease_end = &control.producers[producer_id].consumers[consumer_id].lease_end,
           .message_sequence =
               &control.producers[producer_id].consumers[consumer_id].message_sequence,
           .process_id = &control.consumers[consumer_id].pid,
           .process_start = &control.consumers[consumer_id].process_start,
-          .delivery_policy = &control.consumers[consumer_id].delivery_policy,
           .registration_state = &control.consumers[consumer_id].state,
           .notification_ticket = &control.consumers[consumer_id].notification_ticket,
           .cursor_generation = &control.producers[producer_id].consumers[consumer_id].generation,
-          .lagged_messages = &control.producers[producer_id].consumers[consumer_id].lagged_messages,
-          .skipped_messages =
-              &control.producers[producer_id].consumers[consumer_id].skipped_messages,
-      });
+      };
     }
     states.push_back(std::move(state));
   }
@@ -933,13 +872,6 @@ class NamedChannelState {
     return static_cast<std::size_t>(control_.control()->publication_window);
   }
 
-  std::uint32_t high_watermark_percent() const noexcept {
-    const NamedControl* control = control_.control();
-    return control == nullptr || control->mode != static_cast<std::uint32_t>(Mode::LatestMpmc)
-               ? 0
-               : control->high_watermark_percent;
-  }
-
   /// 通过共享位图取得第一个空闲发布槽，与上一个所有者的 release 配对。
   std::optional<std::uint32_t> acquire_producer_id() noexcept {
     NamedControl* control = control_.control();
@@ -966,7 +898,7 @@ class NamedChannelState {
         .fetch_and(~(1u << id), std::memory_order_release);
   }
 
-  Result<ConsumerRegistration> acquire_consumer(SubscriptionPolicy policy) noexcept {
+  Result<ConsumerRegistration> acquire_consumer() noexcept {
     NamedControl* control = control_.control();
     if (control == nullptr) {
       return std::unexpected(Error::BadConfig);
@@ -1006,8 +938,6 @@ class NamedChannelState {
             .store(0, std::memory_order_seq_cst);
         clear_consumer_cursors(*control, consumer_id, generation);
         std::atomic_ref<std::uint32_t>(slot.pid).store(0, std::memory_order_relaxed);
-        std::atomic_ref<std::uint32_t>(slot.delivery_policy)
-            .store(channel::consumer_registration::kReliablePolicy, std::memory_order_relaxed);
         std::atomic_ref<std::uint64_t>(slot.process_start).store(0, std::memory_order_relaxed);
         state.store(channel::consumer_registration::make_token(
                         generation, 0, channel::consumer_registration::kFree),
@@ -1025,8 +955,6 @@ class NamedChannelState {
       }
 
       std::atomic_ref<std::uint32_t>(slot.pid).store(pid, std::memory_order_relaxed);
-      std::atomic_ref<std::uint32_t>(slot.delivery_policy)
-          .store(static_cast<std::uint32_t>(policy), std::memory_order_relaxed);
       std::atomic_ref<std::uint64_t>(slot.process_start).store(start, std::memory_order_relaxed);
       std::atomic_ref<std::uint64_t>(slot.notification_ticket)
           .store(0, std::memory_order_seq_cst);
@@ -1057,14 +985,6 @@ class NamedChannelState {
             .store(std::atomic_ref<std::uint64_t>(producer.reservation_message_sequence)
                        .load(std::memory_order_relaxed),
                    std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].lease_start)
-            .store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].lease_end)
-            .store(0, std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].lagged_messages)
-            .store(0, std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].skipped_messages)
-            .store(0, std::memory_order_relaxed);
       }
       if constexpr (kOrdering<M> == channel::Order::Ordered) {
         std::atomic_ref<std::uint64_t>(control->consumer_sequences[consumer_id].value)
@@ -1181,11 +1101,6 @@ class NamedChannelState {
       std::atomic_ref<std::uint64_t>(cursor.message_sequence).store(0, std::memory_order_relaxed);
       std::atomic_ref<std::uint64_t>(cursor.generation)
           .store(generation, std::memory_order_relaxed);
-      std::atomic_ref<std::uint64_t>(cursor.lease_start)
-          .store(std::numeric_limits<std::uint64_t>::max(), std::memory_order_seq_cst);
-      std::atomic_ref<std::uint64_t>(cursor.lease_end).store(0, std::memory_order_relaxed);
-      std::atomic_ref<std::uint64_t>(cursor.lagged_messages).store(0, std::memory_order_relaxed);
-      std::atomic_ref<std::uint64_t>(cursor.skipped_messages).store(0, std::memory_order_relaxed);
     }
     std::atomic_ref<std::uint64_t>(control.consumer_sequences[consumer_id].value)
         .store(0, std::memory_order_relaxed);
@@ -1228,8 +1143,6 @@ class NamedChannelState {
     const auto generation = channel::consumer_registration::generation(token);
     clear_consumer_cursors(*control, consumer_id, generation);
     std::atomic_ref<std::uint32_t>(slot.pid).store(0, std::memory_order_relaxed);
-    std::atomic_ref<std::uint32_t>(slot.delivery_policy)
-        .store(channel::consumer_registration::kReliablePolicy, std::memory_order_relaxed);
     std::atomic_ref<std::uint64_t>(slot.process_start).store(0, std::memory_order_relaxed);
     state.store(channel::consumer_registration::make_token(generation, 0,
                                                            channel::consumer_registration::kFree),
@@ -1265,21 +1178,20 @@ class NamedChannelState {
 /// @note 任意 ring 创建失败时回滚已建段；最后以 release 内存序写 ready=1 唤醒连接端。
 template <Mode M>
 Result<NamedChannelState<M>> create_named_state(const Config& config,
-                                                detail::SchemaDescriptor schema,
-                                                std::size_t capacity, std::uint32_t watermark) {
+                                                detail::SchemaDescriptor schema) {
+  const auto capacity = config.capacity;
+  const auto window = effective_window(config.publication_window, capacity, config.profile);
   // Ordered 共用全局序号，其他环可同时领先。FIFO 仅需对比本环的序号。
   const std::uint32_t sequence_domains =
       kOrdering<M> == channel::Order::Ordered ? config.num_producers : 1;
-  const auto window = kDropOldest<M>
-                          ? config.publication_window
-                          : effective_window(config.publication_window, capacity, config.profile);
   if (!shm_detail::valid_name(config.name) ||
       !is_valid_ring_capacity(capacity) || config.num_producers == 0 ||
       config.num_producers > kMaxProducers || config.num_consumers == 0 ||
       config.num_consumers > kMaxConsumers || (!kFanout<M> && config.num_consumers != 1) ||
-      !valid_frame_budget<M>(capacity, window, watermark, config.profile, schema.payload_size) ||
+      (kSingleProducer<M> && config.num_producers != 1) ||
+      !valid_frame_budget(capacity, window, config.profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
-          sequence_domains, kDropOldest<M> ? capacity : window)) {
+          sequence_domains, window)) {
     return std::unexpected(Error::BadConfig);
   }
 
@@ -1342,7 +1254,6 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
       for (auto& ring : rings) channel::hybrid_detail::initialize_stop(ring, 0);
     }
     control->publication_window_messages = config.publication_window_messages;
-    control->high_watermark_percent = watermark;
     // claim 屏障协议在 ready=1 之前写入，此后不可变。
     control->claim_fence_protocol =
         static_cast<std::uint8_t>(platform::fence::select_channel_protocol());
@@ -1399,10 +1310,11 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
       !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
       control->num_producers > kMaxProducers || control->num_consumers == 0 ||
       control->num_consumers > kMaxConsumers || (!kFanout<M> && control->num_consumers != 1) ||
-      !valid_frame_budget<M>(control->capacity, control->publication_window,
-                             control->high_watermark_percent, control->profile, schema.payload_size) ||
+      (kSingleProducer<M> && control->num_producers != 1) || control->reserved != 0 ||
+      !valid_frame_budget(control->capacity, control->publication_window,
+                          control->profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
-          sequence_domains, kDropOldest<M> ? control->capacity : control->publication_window)) {
+          sequence_domains, control->publication_window)) {
     return std::unexpected(Error::BadConfig);
   }
   const auto ring_spec = named_ring_spec_from_flags(control->flags);
@@ -1442,9 +1354,8 @@ template <Mode M>
 struct ChannelTraits {
   using State = NamedChannelState<M>;  ///< 该模式对应的具名状态类型。
   /// @brief 创建具名 channel。
-  static Result<State> create(const Config& config, detail::SchemaDescriptor schema,
-                              std::size_t capacity, std::uint32_t watermark) {
-    return create_named_state<M>(config, schema, capacity, watermark);
+  static Result<State> create(const Config& config, detail::SchemaDescriptor schema) {
+    return create_named_state<M>(config, schema);
   }
   /// @brief 连接已存在的具名 channel。
   static Result<State> connect(std::string_view name, detail::SchemaDescriptor schema) {
@@ -1502,10 +1413,15 @@ struct SubscriberEndpoint {
                      typename ChannelState<M>::State::ConsumerRegistration registration)
       : state(std::move(state_value)),
         registration(std::move(registration)),
-        rx(state->channel.rx(this->registration.consumer_id(), this->registration.token())) {}
+        rx(state->channel.rx(this->registration.consumer_id(), this->registration.token())) {
+    if (state->channel.profile() == Profile::LowLatency) {
+      for (std::size_t i = 0; i < rx.poll_lanes(); ++i) rx.bind_poll_lane(i, lanes[i]);
+    }
+  }
 
   std::shared_ptr<ChannelState<M>> state;  ///< channel 状态，保活。
   typename ChannelState<M>::State::ConsumerRegistration registration;  ///< 注册槽 RAII 所有权。
+  std::array<typename Subscriber<M>::PollLane, kSingleProducer<M> ? 1 : kMaxProducers> lanes;
   Rx rx;                                                               ///< 接收句柄。
 };
 
@@ -1520,19 +1436,16 @@ Channel<M, RawPayloadSchema>::Channel(std::shared_ptr<ChannelState<M>> state) no
 /// @retval Error 配置非法或平台创建失败。
 /// @note 公共入口校验后再委托 ChannelTraits 创建具名状态。
 template <Mode M>
-Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config)
-  requires(M != Mode::LatestMpmc)
-{
-  return create_with_schema(config, detail::kRawPayloadSchema, config.capacity, 0);
+Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config) {
+  return create_with_schema(config, detail::kRawPayloadSchema);
 }
 
 template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
-    const Config& config, detail::SchemaDescriptor schema, std::size_t capacity,
-    std::uint32_t watermark) {
+    const Config& config, detail::SchemaDescriptor schema) {
   try {
-    if (!is_valid_huge_capacity(capacity, config.huge)) return std::unexpected(Error::BadConfig);
-    auto named = ChannelTraits<M>::create(config, schema, capacity, watermark);
+    if (!is_valid_huge_capacity(config.capacity, config.huge)) return std::unexpected(Error::BadConfig);
+    auto named = ChannelTraits<M>::create(config, schema);
     if (!named) {
       return std::unexpected(named.error());
     }
@@ -1547,9 +1460,7 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
 /// @retval Channel 连接成功。
 /// @retval Error 未找到、版本不匹配或配置非法。
 template <Mode M>
-Result<Channel<M>> Channel<M, RawPayloadSchema>::connect(std::string_view name)
-  requires(M != Mode::LatestMpmc)
-{
+Result<Channel<M>> Channel<M, RawPayloadSchema>::connect(std::string_view name) {
   return connect_with_schema(name, detail::kRawPayloadSchema);
 }
 
@@ -1603,26 +1514,12 @@ std::size_t Channel<M, RawPayloadSchema>::publication_window() const noexcept {
 }
 
 template <Mode M>
-bool Subscriber<M, RawPayloadSchema>::low_latency() const noexcept {
-  return endpoint_ && endpoint_->state->channel.profile() == Profile::LowLatency;
-}
-
-template <Mode M>
-std::uint32_t Channel<M, RawPayloadSchema>::high_watermark_percent() const noexcept {
-  return state_ == nullptr ? 0 : state_->channel.high_watermark_percent();
-}
-
-template <Mode M>
-Result<Subscriber<M>> Channel<M, RawPayloadSchema>::subscribe(SubscriptionPolicy policy) noexcept {
+Result<Subscriber<M>> Channel<M, RawPayloadSchema>::subscriber() noexcept {
   if (state_ == nullptr) {
     return std::unexpected(Error::BadConfig);
   }
-  if ((policy != SubscriptionPolicy::Reliable && policy != SubscriptionPolicy::DropOldest) ||
-      (M != Mode::LatestMpmc && policy == SubscriptionPolicy::DropOldest)) {
-    return std::unexpected(Error::BadConfig);
-  }
   try {
-    auto registration = state_->channel.acquire_consumer(policy);
+    auto registration = state_->channel.acquire_consumer();
     if (!registration) {
       return std::unexpected(registration.error());
     }
@@ -1835,7 +1732,13 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
 template <Mode M>
 Subscriber<M, RawPayloadSchema>::Subscriber(
     std::shared_ptr<SubscriberEndpoint<M>> endpoint) noexcept
-    : endpoint_(std::move(endpoint)) {}
+    : endpoint_(std::move(endpoint)) {
+  if (endpoint_->state->channel.profile() == Profile::LowLatency) {
+    lanes_ = {endpoint_->lanes.data(), endpoint_->rx.poll_lanes()};
+    registration_ = endpoint_->rx.registration_word();
+    token_ = endpoint_->registration.token();
+  }
+}
 
 /// @brief 非阻塞尝试接收一条消息。
 /// @retval Message 收到消息。
@@ -1852,7 +1755,7 @@ Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::receive_checked(
   }
   auto received = endpoint_->rx.try_recv_checked();
   if (!received) {
-    return std::unexpected(map_receive_error(received.error()));
+    return std::unexpected(Error::BadConfig);
   }
   return *received;
 }
@@ -1865,56 +1768,14 @@ Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::try_recv_checked
   }
   auto received = endpoint_->rx.template try_recv_checked_payload<true>(payload_size);
   if (!received) {
-    return std::unexpected(map_receive_error(received.error()));
+    return std::unexpected(Error::BadConfig);
   }
   return *received;
 }
 
 template <Mode M>
-Result<std::uint64_t> Subscriber<M, RawPayloadSchema>::skip_to_latest_fixed(
-    std::uint32_t producer_id, std::uint32_t payload_size) noexcept {
-  if (endpoint_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
-  }
-  auto skipped = endpoint_->rx.template skip_to_latest_payload<true>(producer_id, payload_size);
-  if (!skipped) {
-    return std::unexpected(map_receive_error(skipped.error()));
-  }
-  return *skipped;
-}
-
-template <Mode M>
-std::uint64_t Subscriber<M, RawPayloadSchema>::lagged_messages() const noexcept
-  requires(M == Mode::LatestMpmc)
-{
-  return endpoint_ == nullptr ? 0 : endpoint_->rx.lagged_messages();
-}
-
-template <Mode M>
-std::uint64_t Subscriber<M, RawPayloadSchema>::skipped_messages() const noexcept
-  requires(M == Mode::LatestMpmc)
-{
-  return endpoint_ == nullptr ? 0 : endpoint_->rx.skipped_messages();
-}
-
-template <Mode M>
 std::uint64_t Subscriber<M, RawPayloadSchema>::expired_messages() const noexcept {
   return endpoint_ == nullptr ? 0 : endpoint_->rx.expired_messages();
-}
-
-template <Mode M>
-Result<std::uint64_t> Subscriber<M, RawPayloadSchema>::skip_to_latest(
-    std::uint32_t producer_id) noexcept
-  requires(M == Mode::LatestMpmc)
-{
-  if (endpoint_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
-  }
-  auto skipped = endpoint_->rx.skip_to_latest(producer_id);
-  if (!skipped) {
-    return std::unexpected(map_receive_error(skipped.error()));
-  }
-  return *skipped;
 }
 
 /// @brief 批量接收消息到输出数组，但不刷新消费进度（需配合 flush_batch 提交进度）。
@@ -1968,7 +1829,7 @@ void Subscriber<M, RawPayloadSchema>::release(const Message& message) noexcept {
   }
 }
 
-// 显式实例化五种 channel 模式的全部模板类，使头文件中的声明在本翻译单元落地为符号。
+// 显式实例化六种 channel 模式的全部模板类，使头文件中的声明在本翻译单元落地为符号。
 // 注意：宏体使用反斜杠续行，此处不得在续行行尾追加 // 注释。
 #define SALIAS_INSTANTIATE_MODE(mode)      \
   template class Channel<Mode::mode>;      \
@@ -1976,11 +1837,12 @@ void Subscriber<M, RawPayloadSchema>::release(const Message& message) noexcept {
   template class PublishClaim<Mode::mode>; \
   template class Subscriber<Mode::mode>
 
+SALIAS_INSTANTIATE_MODE(FifoSpsc);
+SALIAS_INSTANTIATE_MODE(FifoSpmc);
 SALIAS_INSTANTIATE_MODE(FifoMpsc);     // 多生产者单消费者，FIFO 顺序。
 SALIAS_INSTANTIATE_MODE(FifoMpmc);     // 多生产者多消费者广播，FIFO 顺序。
 SALIAS_INSTANTIATE_MODE(OrderedMpsc);  // 多生产者单消费者，按序列号有序。
 SALIAS_INSTANTIATE_MODE(OrderedMpmc);  // 多生产者多消费者广播，按序列号有序。
-SALIAS_INSTANTIATE_MODE(LatestMpmc);   // 慢消费者跳过保留窗口外的旧数据。
 
 #undef SALIAS_INSTANTIATE_MODE
 

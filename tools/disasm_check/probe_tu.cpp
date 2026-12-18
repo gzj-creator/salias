@@ -199,7 +199,7 @@ DISASM_PROBE_FIXED_TOPOLOGY(FixedMpmc);
 #undef DISASM_PROBE_FIXED_TOPOLOGY
 
 // ---------------------------------------------------------------------------------------------
-// 附录 A4 publisher.hpp、subscriber.hpp：五种模式的成员模板与 schema-bound 外观。
+// 附录 A4 publisher.hpp、subscriber.hpp：六种模式的成员模板与 schema-bound 外观。
 // raw Publisher/Subscriber/PublishClaim 类本身由 channel.cpp 显式实例化，这里不重复。
 // ---------------------------------------------------------------------------------------------
 
@@ -234,7 +234,8 @@ DISASM_PROBE_CHANNEL_MODE(FifoMpsc);
 DISASM_PROBE_CHANNEL_MODE(FifoMpmc);
 DISASM_PROBE_CHANNEL_MODE(OrderedMpsc);
 DISASM_PROBE_CHANNEL_MODE(OrderedMpmc);
-DISASM_PROBE_CHANNEL_MODE(LatestMpmc);
+DISASM_PROBE_CHANNEL_MODE(FifoSpsc);
+DISASM_PROBE_CHANNEL_MODE(FifoSpmc);
 
 #undef DISASM_PROBE_CHANNEL_MODE
 

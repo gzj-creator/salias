@@ -87,7 +87,11 @@ TEST(FixedChannelTest, CreateUsesExpectedControlAndRingShmNames) {
     hash *= 1099511628211ull;
   }
   constexpr char hex_digits[] = "0123456789abcdef";
+#if defined(__APPLE__)
+  std::string base = "/salias-f-";
+#else
   std::string base = "/salias-fixed-";
+#endif
   for (int shift = 60; shift >= 0; shift -= 4) {
     base.push_back(hex_digits[(hash >> shift) & 0x0fu]);
   }

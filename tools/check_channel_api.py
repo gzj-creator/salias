@@ -28,11 +28,13 @@ REMOVED_TEST = ROOT / "tests/api/removed_api_contract_test.cpp"
 CORE_IMPORT_TEST = ROOT / "checks/modules/core_import.cpp"
 MCPP_IMPORT_TEST = ROOT / "checks/modules/import.cpp"
 FREEZE = ROOT / "doc/api/channel-api-freeze.json"
-FREEZE_STATE = "v7_unified_endpoints"
+FREEZE_STATE = "latest_ring_split"
 REMOVAL_RELEASE_TAG = "v6.0.0"
 FREEZE_RELEASE_TAG = "v7.0.0"
 
 ALIASES = (
+    "SubscriptionPolicy",
+    "LatestMpmcChannel",
     "FifoMpscChannel",
     "FifoMpmcChannel",
     "OrderedMpscChannel",
@@ -73,6 +75,9 @@ REMOVED_ALIAS_NAMES = tuple(f"salias::{name}" for name in ALIASES) + (
     *(f"salias::{name}" for name in V7_REMOVED),
 )
 REMOVED_TYPE_EXPRESSIONS = {
+    "salias::LatestMpmcChannel": "salias::LatestMpmcChannel<16384>",
+    "salias::SubscriptionPolicy": "salias::SubscriptionPolicy",
+    "salias::Mode::LatestMpmc": "decltype(salias::Mode::LatestMpmc)",
     "salias::FifoMpscChannel": "salias::FifoMpscChannel",
     "salias::FifoMpmcChannel": "salias::FifoMpmcChannel",
     "salias::OrderedMpscChannel": "salias::OrderedMpscChannel",
@@ -99,8 +104,8 @@ REMOVED_TYPE_EXPRESSIONS = {
 REMOVED_TYPE_EXPRESSIONS.update({f"salias::{name}": f"salias::{name}" for name in V7_REMOVED})
 NEGATIVE_CONTRACT_TESTS = {REMOVED_TEST}
 CODE_ROOTS = ("src", "tests", "checks/modules", "checks/consumer", "bench", "example")
-EXPECTED_COUNTS = {"core": 20, "compat": 0, "extras": 0, "removed": 34}
-EXPECTED_MODULE_COUNTS = {"core": 20, "extras": 0}
+EXPECTED_COUNTS = {"core": 24, "compat": 0, "extras": 0, "removed": 36}
+EXPECTED_MODULE_COUNTS = {"core": 24, "extras": 0}
 FREEZE_PACKAGING_FILES = ("mcpp.toml", "build.mcpp")
 
 
@@ -431,7 +436,7 @@ def validate_docs(by_name: dict[str, dict]) -> None:
     readme = read(README)
     api = read(API_DOC)
     migration = read(MIGRATION)
-    for name in ("Channel<", "FixedChannel<", "LatestMpmcChannel<", "send(", "poll("):
+    for name in ("Channel<", "FixedChannel<", "LatestChannel<", "send(", "poll("):
         if name not in readme or name not in api:
             fail(f"missing documented API: {name}")
     if "mcpp build" not in readme or "mcpp test" not in readme:

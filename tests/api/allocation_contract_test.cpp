@@ -20,6 +20,7 @@ std::atomic<bool> fail_next_allocation = false;
 std::atomic<std::int64_t> allocations_before_failure = -1;
 std::atomic<std::uint64_t> allocation_count = 0;
 
+using Latest = salias::LatestChannel<salias::LatestTopology::Mpmc, salias::RawPayloadSchema, 16384>;
 struct TypedPayload {
   std::uint64_t id = 0;
   std::uint32_t sequence = 0;
@@ -74,7 +75,7 @@ class FailureInjection {
 
 // Fail each allocation in turn, including vector construction inside the shared engine.
 template <class Channel>
-bool check_create_allocations(const salias::Config& config) {
+bool check_create_allocations(const auto& config) {
   for (std::int64_t budget = 0; budget < 128; ++budget) {
     bool succeeded = false;
     try {
@@ -101,7 +102,11 @@ bool check_create_allocations(const salias::Config& config) {
 }
 
 template <class Channel>
-bool check_connect_allocations(const salias::Config& config) {
+bool check_connect_allocations(const auto& config) {
+  const std::string_view name = [&]() -> std::string_view {
+    if constexpr (requires { config.name; }) return config.name;
+    else return config;
+  }();
   auto owner = Channel::create(config);
   if (!owner) {
     return false;
@@ -109,7 +114,7 @@ bool check_connect_allocations(const salias::Config& config) {
   for (std::int64_t budget = 0; budget < 128; ++budget) {
     try {
       FailureInjection injection(budget);
-      auto channel = Channel::connect(config.name);
+      auto channel = Channel::connect(name);
       if (channel) {
         return true;
       }
@@ -188,7 +193,7 @@ int main() {
   }
 
   salias::Config create_failure_config;
-  create_failure_config.name = std::string(128, 'a');
+  create_failure_config.name = std::string(100, 'a') + std::to_string(::getpid());
 
   fail_next_allocation.store(true, std::memory_order_relaxed);
   auto failed_create = salias::Channel<salias::Mode::FifoMpsc>::create(create_failure_config);
@@ -200,7 +205,7 @@ int main() {
 
   try {
     fail_next_allocation.store(true, std::memory_order_relaxed);
-    auto failed_latest = salias::LatestMpmcChannel<4096>::create(create_failure_config);
+    auto failed_latest = Latest::create(create_failure_config.name);
     fail_next_allocation.store(false, std::memory_order_relaxed);
     if (failed_latest || failed_latest.error() != salias::Error::OutOfMemory) {
       return 4;
@@ -210,10 +215,26 @@ int main() {
     return 5;
   }
 
-  const std::string missing_channel_name(64, 'b');
+  // 使用存活通道，保证 connect 会分配端点状态，即使字符串分配由系统库接管。
+  const auto owner = salias::Channel<salias::Mode::FifoMpsc>::create(create_failure_config);
+  auto latest_owner = Latest::create(create_failure_config.name);
+  if (!owner || !latest_owner) return 28;
+  const auto& connect_name = create_failure_config.name;
+  {
+    FailureInjection failure(0);
+    auto publisher = latest_owner->publisher(0);
+    if (publisher || publisher.error() != salias::Error::OutOfMemory) return 29;
+  }
+  {
+    auto publisher = latest_owner->publisher(0);
+    if (!publisher) return 30;
+    FailureInjection failure(0);
+    auto subscriber = latest_owner->subscriber();
+    if (!subscriber || !publisher->send({}) || subscriber->try_recv_copy({}).value() != 0) return 31;
+  }
 
   fail_next_allocation.store(true, std::memory_order_relaxed);
-  auto failed_connect = salias::Channel<salias::Mode::FifoMpsc>::connect(missing_channel_name);
+  auto failed_connect = salias::Channel<salias::Mode::FifoMpsc>::connect(connect_name);
   fail_next_allocation.store(false, std::memory_order_relaxed);
 
   if (failed_connect || failed_connect.error() != salias::Error::OutOfMemory) {
@@ -221,13 +242,13 @@ int main() {
   }
 
   fail_next_allocation.store(true, std::memory_order_relaxed);
-  auto failed_latest_connect = salias::LatestMpmcChannel<4096>::connect(missing_channel_name);
+  auto failed_latest_connect = Latest::connect(connect_name);
   fail_next_allocation.store(false, std::memory_order_relaxed);
   if (failed_latest_connect || failed_latest_connect.error() != salias::Error::OutOfMemory) {
     return 6;
   }
 
-  create_failure_config.capacity = 4096;
+  create_failure_config.capacity = 16384;
   create_failure_config.num_producers = 2;
   create_failure_config.name = "allocations-" + std::to_string(::getpid()) + std::string(64, 'c');
   if (!check_create_allocations<salias::Channel<salias::Mode::FifoMpsc>>(create_failure_config) ||
@@ -236,7 +257,7 @@ int main() {
           create_failure_config) ||
       !check_create_allocations<salias::Channel<salias::Mode::OrderedMpmc>>(
           create_failure_config) ||
-      !check_create_allocations<salias::LatestMpmcChannel<4096>>(create_failure_config)) {
+      !check_create_allocations<Latest>(create_failure_config.name)) {
     return 7;
   }
   if (!check_connect_allocations<salias::Channel<salias::Mode::FifoMpsc>>(create_failure_config) ||
@@ -245,7 +266,7 @@ int main() {
           create_failure_config) ||
       !check_connect_allocations<salias::Channel<salias::Mode::OrderedMpmc>>(
           create_failure_config) ||
-      !check_connect_allocations<salias::LatestMpmcChannel<4096>>(create_failure_config)) {
+      !check_connect_allocations<Latest>(create_failure_config.name)) {
     return 9;
   }
   if (!check_subscriber_allocations<salias::Channel<salias::Mode::FifoMpsc>>(
@@ -255,14 +276,13 @@ int main() {
       !check_subscriber_allocations<salias::Channel<salias::Mode::OrderedMpsc>>(
           create_failure_config) ||
       !check_subscriber_allocations<salias::Channel<salias::Mode::OrderedMpmc>>(
-          create_failure_config) ||
-      !check_subscriber_allocations<salias::LatestMpmcChannel<4096>>(create_failure_config)) {
+          create_failure_config)) {
     return 8;
   }
 
   salias::Config typed_config;
   typed_config.name = "allocations-typed-" + std::to_string(::getpid());
-  typed_config.capacity = 4096;
+  typed_config.capacity = 16384;
   auto typed_channel = salias::Channel<salias::Mode::FifoMpsc>::create(typed_config);
   if (!typed_channel) {
     return 14;

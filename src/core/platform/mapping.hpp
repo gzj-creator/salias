@@ -59,6 +59,7 @@ class Mapping {
    * @brief 基于已打开的 MAP_SHARED fd 创建双映射。
    * @param fd 调用者持有的已打开共享文件描述符（不被本函数关闭）。
    * @param options 映射选项；size 须不超过 fd backing store 实际长度。
+   * @param read_only 为 true 时两段映射都只申请 PROT_READ。
    * @retval Mapping 创建成功的句柄，内部持有 dup 后的新 fd。
    * @retval PlatformError 校验或映射失败时的错误码。
    * @note 原始 fd 仍归调用者所有；Mapping 通过 dup 独占自身持有的副本。
@@ -67,7 +68,8 @@ class Mapping {
   // 基于已打开的 MAP_SHARED fd 创建双映射；Mapping 持有 dup 后的 fd。
   // 原始 fd 仍归调用者所有，且文件长度必须至少为 options.size。
   // 若 options.huge 非 None，调用者必须保证 fd 已经由匹配的大页后端创建。
-  static CreateResult map_shared_fd(int fd, const MapOptions& options) noexcept;
+  static CreateResult map_shared_fd(int fd, const MapOptions& options,
+                                    bool read_only = false) noexcept;
 
   /// 创建空映射句柄（base_ 为 nullptr，不持有任何资源）。
   // 创建空映射句柄。
@@ -130,7 +132,7 @@ class Mapping {
    */
   // 将已持有的 fd 映射两次到一个连续虚拟地址区间。
   static CreateResult map_owned_fd(int fd, std::size_t size, bool self_check, std::size_t alignment,
-                                   bool huge_requested) noexcept;
+                                   bool huge_requested, bool read_only = false) noexcept;
 
   /**
    * @brief 保存映射成功后的起始地址、逻辑长度和持有 fd。

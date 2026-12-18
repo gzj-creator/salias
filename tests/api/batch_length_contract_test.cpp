@@ -74,9 +74,9 @@ void ipc_roundtrip(salias::Profile profile) {
   {
     salias::Config config;
     config.name = name;
-    config.capacity = 4096;
+    config.capacity = 16384;
     config.profile = profile;
-    constexpr bool fanout = M == salias::Mode::FifoMpmc || M == salias::Mode::OrderedMpmc;
+    constexpr bool fanout = M == salias::Mode::FifoSpmc || M == salias::Mode::FifoMpmc || M == salias::Mode::OrderedMpmc;
     config.num_consumers = fanout ? 2 : 1;
     auto owner = salias::Channel<M>::create(config);
     require(owner.has_value());
@@ -124,6 +124,8 @@ void ipc_roundtrip(salias::Profile profile) {
 int main() {
   try {
     for (auto profile : {salias::Profile::Throughput, salias::Profile::LowLatency}) {
+      ipc_roundtrip<salias::Mode::FifoSpsc>(profile);
+      ipc_roundtrip<salias::Mode::FifoSpmc>(profile);
       ipc_roundtrip<salias::Mode::FifoMpsc>(profile);
       ipc_roundtrip<salias::Mode::FifoMpmc>(profile);
       ipc_roundtrip<salias::Mode::OrderedMpsc>(profile);

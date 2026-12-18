@@ -2,7 +2,7 @@
  * @brief 小型独立契约测试，便于在受限内存下执行 ASan/UBSan。
  */
 #include "salias/channel.hpp"
-#include "salias/latest_channel.hpp"
+#include <exception>
 #include <unistd.h>
 
 #include <array>
@@ -25,7 +25,7 @@ void roundtrip() {
   salias::Config config;
   config.name = "poll-storage-" + std::to_string(::getpid()) + "-" +
                 std::to_string(static_cast<unsigned>(Mode));
-  config.capacity = 4096;
+  config.capacity = 16384;
   auto created = ChannelType::create(config);
   require(created.has_value());
   auto publisher = created->publisher().value();
@@ -67,5 +67,6 @@ int main() {
   roundtrip<salias::Mode::FifoMpmc, salias::Channel<salias::Mode::FifoMpmc>>();
   roundtrip<salias::Mode::OrderedMpsc, salias::Channel<salias::Mode::OrderedMpsc>>();
   roundtrip<salias::Mode::OrderedMpmc, salias::Channel<salias::Mode::OrderedMpmc>>();
-  roundtrip<salias::Mode::LatestMpmc, salias::LatestMpmcChannel<4096>>();
+  roundtrip<salias::Mode::FifoSpsc, salias::Channel<salias::Mode::FifoSpsc>>();
+  roundtrip<salias::Mode::FifoSpmc, salias::Channel<salias::Mode::FifoSpmc>>();
 }

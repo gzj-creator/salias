@@ -16,9 +16,9 @@ bool publish_from_header(const salias::Config& config) {
   return offered.has_value();
 }
 
-bool publish_latest_from_header(const salias::Config& config) {
-  using Channel = salias::LatestMpmcChannel<4096, 75>;
-  auto connected = Channel::connect(config.name);
+bool publish_latest_from_header(std::string_view name) {
+  using Channel = salias::LatestChannel<salias::LatestTopology::Spmc, salias::RawPayloadSchema, 16384>;
+  auto connected = Channel::connect(name, salias::OpenMode::ReadWrite);
   if (!connected) {
     return false;
   }
@@ -39,8 +39,10 @@ bool header_publish(salias::Mode mode, const salias::Config& config) {
       return publish_from_header<salias::Mode::OrderedMpsc>(config);
     case salias::Mode::OrderedMpmc:
       return publish_from_header<salias::Mode::OrderedMpmc>(config);
-    case salias::Mode::LatestMpmc:
-      return publish_latest_from_header(config);
+    case salias::Mode::FifoSpsc:
+      return publish_from_header<salias::Mode::FifoSpsc>(config);
+    case salias::Mode::FifoSpmc:
+      return publish_from_header<salias::Mode::FifoSpmc>(config);
   }
   return false;
 }

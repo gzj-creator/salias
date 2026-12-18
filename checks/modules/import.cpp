@@ -17,6 +17,7 @@ import salias;
 
 #include "checks/modules/typed_schema.hpp"
 
+bool publish_latest_from_header(std::string_view name);
 bool header_publish(salias::Mode mode, const salias::Config& config);
 bool header_typed_publish(std::string_view name, const salias_mcpp::TypedPayload& payload);
 
@@ -34,8 +35,8 @@ void roundtrip() {
   config.name = "salias-mcpp-" + std::to_string(static_cast<int>(M)) + "-" +
                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
   config.profile = salias::Profile::LowLatency;
-  config.capacity = 4096;
-  config.num_producers = 2;
+  config.capacity = 16384;
+  config.num_producers = M == salias::Mode::FifoSpsc || M == salias::Mode::FifoSpmc ? 1 : 2;
   const std::array payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
   {
     salias::Result<salias::Channel<M>> owner = salias::Channel<M>::create(config);
@@ -111,6 +112,8 @@ int main() {
                        salias::Schema<salias_mcpp::TypedPayload, 0x53414C4941534D43ull, 1>>);
     static_assert(std::is_same_v<salias::Channel<salias::Mode::FifoMpsc>,
                                  salias::Channel<salias::Mode::FifoMpsc, salias::RawPayloadSchema>>);
+    roundtrip<salias::Mode::FifoSpsc>();
+    roundtrip<salias::Mode::FifoSpmc>();
     roundtrip<salias::Mode::FifoMpsc>();
     roundtrip<salias::Mode::FifoMpmc>();
     roundtrip<salias::Mode::OrderedMpsc>();
@@ -120,7 +123,7 @@ int main() {
     salias::Config typed_config;
     typed_config.name = "salias-mcpp-schema-" +
                         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    typed_config.capacity = 4096;
+    typed_config.capacity = 16384;
     typed_config.num_producers = 2;
     auto typed_channel = TypedChannel::create(typed_config);
     require(typed_channel.has_value());
@@ -144,7 +147,7 @@ int main() {
     window_config.name =
         "salias-mcpp-message-window-" +
         std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    window_config.capacity = 4096;
+    window_config.capacity = 16384;
     window_config.publication_window_messages = 1;
     auto window_channel = salias::Channel<salias::Mode::FifoMpsc>::create(window_config);
     require(window_channel.has_value());
@@ -161,63 +164,31 @@ int main() {
     auto resumed_window_offer = window_publisher.send(window_payload);
     require(resumed_window_offer.has_value());
 
-    salias::Config latest_config;
-    latest_config.name =
-        "salias-mcpp-latest-typed-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    latest_config.capacity = 8192;
-    latest_config.num_consumers = 2;
-    using LatestChannel = salias::LatestMpmcChannel<4096, 75>;
-    auto latest = LatestChannel::create(latest_config);
-    require(latest.has_value());
-    require(latest->capacity() == 4096 && latest->high_watermark_percent() == 75);
-    auto latest_publisher = latest->publisher().value();
-    auto latest_reliable = latest->subscriber(salias::SubscriptionPolicy::Reliable).value();
-    auto latest_subscriber_result = latest->subscriber(salias::SubscriptionPolicy::DropOldest);
-    require(latest_subscriber_result.has_value());
-    auto latest_subscriber = std::move(*latest_subscriber_result);
-    const std::array latest_payload{std::byte{5}, std::byte{6}};
-    require(latest_publisher.send(latest_payload).has_value());
-    auto reliable_message = latest_reliable.try_recv_checked();
-    require(reliable_message && *reliable_message &&
-            std::ranges::equal((**reliable_message).payload, latest_payload));
-    latest_reliable.release(**reliable_message);
-    auto latest_message = latest_subscriber.try_recv();
-    require(latest_message && std::ranges::equal(latest_message->payload, latest_payload));
-    latest_subscriber.release(*latest_message);
-    latest_reliable = {};
+    using Latest = salias::LatestChannel<salias::LatestTopology::Spmc, salias::RawPayloadSchema, 16384>;
+    auto latest = Latest::create(typed_config.name).value();
+    auto peer = Latest::connect(typed_config.name, salias::OpenMode::ReadOnly).value();
+    require(peer.publisher().error() == salias::Error::BadConfig);
+    auto reader = peer.subscriber().value();
+    require(publish_latest_from_header(typed_config.name));
+    std::array<std::byte, 4> copy{};
+    require(reader.try_recv_copy(copy).value() == 4 && copy.back() == std::byte{4});
 
-    for (std::uint32_t sequence = 0; sequence < 300; ++sequence) {
-      require(latest_publisher.send(latest_payload).has_value());
-    }
-    auto lagged = latest_subscriber.try_recv_checked();
-    require(!lagged && lagged.error() == salias::Error::Lagged);
-    require(latest_subscriber.lagged_messages() == 108);
-    auto skipped = latest_subscriber.skip_to_latest();
-    require(skipped && *skipped == 191);
-    require(latest_subscriber.skipped_messages() == 191);
-    auto checked_latest = latest_subscriber.try_recv_checked();
-    require(checked_latest && *checked_latest && (**checked_latest).sequence == 300);
-    latest_subscriber.release(**checked_latest);
-
-    salias::Config typed_latest_config;
-    typed_latest_config.name =
-        "salias-mcpp-latest-schema-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    typed_latest_config.capacity = 8192;
-    using TypedLatestChannel = salias::LatestMpmcChannel<4096, 75, salias_mcpp::TypedPayloadSchema>;
-    auto typed_latest = TypedLatestChannel::create(typed_latest_config);
-    require(typed_latest.has_value());
-    auto typed_latest_publisher = typed_latest->publisher().value();
-    auto typed_latest_subscriber = typed_latest->subscriber().value();
-    const salias_mcpp::TypedPayload typed_latest_payload{.id = 21, .sequence = 44};
-    require(typed_latest_publisher.send(typed_latest_payload).has_value());
-    auto typed_latest_received = typed_latest_subscriber.try_recv_copy();
-    require(typed_latest_received && *typed_latest_received &&
-            **typed_latest_received == typed_latest_payload);
-    auto raw_latest_connect =
-        salias::LatestMpmcChannel<4096, 75>::connect(typed_latest_config.name);
-    require(!raw_latest_connect && raw_latest_connect.error() == salias::Error::SchemaMismatch);
+    using Recent = salias::LatestChannel<salias::LatestTopology::Mpmc,
+                                         salias_mcpp::TypedPayloadSchema, 8>;
+    const auto key = typed_config.name + "-typed";
+    auto quotes = Recent::create(key).value();
+    salias::LatestPublisher<Recent::Ring, salias_mcpp::TypedPayloadSchema> publisher =
+        quotes.publisher(1).value();
+    salias::LatestSubscriber<Recent::Ring, salias_mcpp::TypedPayloadSchema> subscriber =
+        Recent::connect(key)->subscriber().value();
+    salias::LatestPublishClaim<Recent::Ring> claim = publisher.try_claim().value();
+    std::ranges::fill(claim.payload(), std::byte{});
+    require(publisher.commit(std::move(claim)).has_value());
+    for (unsigned i = 0; i < 20; ++i) require(publisher.send(schema_payload).has_value());
+    require(subscriber.try_recv_copy().error() == salias::Error::Lagged);
+    require(subscriber.lagged_messages() == 20 && subscriber.skip_to_latest().value() == 0);
+    require(subscriber.try_recv_copy().value().value() == schema_payload);
+    require(Latest::connect(key).error() == salias::Error::SchemaMismatch);
 
     using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, salias_mcpp::TypedPayloadSchema, 64>;
     auto fast = Fixed::create(typed_config.name);
@@ -229,7 +200,7 @@ int main() {
       ok = value == schema_payload;
     }) == 1 && ok);
     std::cout << "Module/header IPC, TTL, message windows, claim, batch, poll, checked lag and "
-                 "seek passed for 5 modes\n";
+                 "seek passed for six reliable modes, Latest and Fixed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

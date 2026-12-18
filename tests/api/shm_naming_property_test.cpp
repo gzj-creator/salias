@@ -7,6 +7,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
@@ -22,6 +23,11 @@
 namespace {
 
 using salias::HugePage;
+#if defined(__APPLE__)
+constexpr auto kFixedPrefix = "/salias-f-";
+#else
+constexpr auto kFixedPrefix = "/salias-fixed-";
+#endif
 namespace shm = salias::shm_detail;
 
 constexpr std::uint64_t kSeed = 0x53414c494153ull;
@@ -158,17 +164,18 @@ std::optional<HugePage> huge_from_flags(std::uint32_t flags) noexcept {
 void expect_fixed_mapping_size(std::string_view name, HugePage huge, std::uint64_t page_size) {
   const auto fixed = Fixed::create(name, huge);
   ASSERT_TRUE(fixed);
-  const std::string control = "/salias-fixed-" + reference_hex(reference_name_hash(name)) + "-c";
+  const std::string control = kFixedPrefix + reference_hex(reference_name_hash(name)) + "-c";
   const int fd = ::shm_open(control.c_str(), O_RDONLY, 0);
   ASSERT_GE(fd, 0) << control;
 
   std::uint64_t storage_size = 0;
   std::uint64_t mapping_size = 0;
-  const auto storage_read = ::pread(fd, &storage_size, sizeof(storage_size), 32);
-  const auto mapping_read = ::pread(fd, &mapping_size, sizeof(mapping_size), 64);
+  auto* base = static_cast<std::byte*>(::mmap(nullptr, 128, PROT_READ, MAP_SHARED, fd, 0));
   EXPECT_EQ(::close(fd), 0);
-  ASSERT_EQ(storage_read, static_cast<ssize_t>(sizeof(storage_size)));
-  ASSERT_EQ(mapping_read, static_cast<ssize_t>(sizeof(mapping_size)));
+  ASSERT_NE(base, MAP_FAILED);
+  std::memcpy(&storage_size, base + 32, sizeof(storage_size));
+  std::memcpy(&mapping_size, base + 64, sizeof(mapping_size));
+  EXPECT_EQ(::munmap(base, 128), 0);
   ASSERT_GT(storage_size, 0u);
   EXPECT_EQ(mapping_size, ((storage_size + page_size - 1) / page_size) * page_size);
 }
@@ -194,14 +201,14 @@ TEST(ShmUtilPropertyTest, NamesAndPathsMatchV620) {
     EXPECT_EQ(shm::name_hash(name), hash);
     EXPECT_EQ(shm::encode_hex16(hash), hex);
 
-    const auto channel = Channel::create(salias::Config{.name = name, .capacity = 4096});
+    const auto channel = Channel::create(salias::Config{.name = name, .capacity = 16384});
     ASSERT_TRUE(channel);
     const auto fixed = Fixed::create(name);
     ASSERT_TRUE(fixed);
     expect_shm_object("/salias-" + hex + "-c");
     expect_shm_object("/salias-" + hex + "-r-0");
-    expect_shm_object("/salias-fixed-" + hex + "-c");
-    expect_shm_object("/salias-fixed-" + hex + "-r");
+    expect_shm_object(kFixedPrefix + hex + "-c");
+    expect_shm_object(kFixedPrefix + hex + "-r");
   }
 
   const RestoreHugetlbfsDirectory restore_directory;

@@ -93,6 +93,11 @@ kind = "bin"
 main = "example/simple/ordered_mpsc.cpp"
 required_features = ["examples"]
 
+[targets.salias_latest_ring_bench]
+kind = "bin"
+main = "bench/latest_ring_bench.cpp"
+required_features = ["benchmarks"]
+
 [targets.salias_bench_channel_stress]
 kind = "bin"
 main = "bench/channel_stress.cpp"

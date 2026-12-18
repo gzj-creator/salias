@@ -31,7 +31,7 @@
 - `Spsc` 和 `Spmc` 只有一个 producer，lane FIFO 已经是该通道的全局顺序，不需要额外的 Ordered 模式。
 - `Mpsc` 和 `Mpmc` 有多个 producer，固定槽快路径不建立跨 lane 全局顺序；确实需要全序时改用
   `simple/ordered_mpsc.cpp` 或 `simple/ordered_mpmc.cpp`。
-- 需要保留最新窗口、允许丢旧值时改用 `simple/latest_mpmc.cpp` 的 `LatestMpmcChannel`；固定槽
+- 需要保留最新窗口、允许丢旧值时改用 `simple/latest_mpmc.cpp` 的 `LatestChannel`；固定槽
   `FixedChannel` 不提供 Latest 变体。
 
 ## SPSC：单 producer、单 consumer

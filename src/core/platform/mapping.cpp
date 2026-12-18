@@ -222,7 +222,8 @@ void close_if_open(int fd) noexcept {
 // 这是构造 magic-ring 双映射的核心：先预留 PROT_NONE 连续虚拟地址，
 // 再以 MAP_FIXED 用同一 fd 的 offset 0 替换为两个共享映射别名。
 Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_check,
-                                            std::size_t alignment, bool huge_requested) noexcept {
+                                            std::size_t alignment, bool huge_requested,
+                                            bool read_only) noexcept {
   // 双映射：两段各 size 字节，首尾相接构成 2*size 连续虚拟空间。
   const std::size_t mapped_len = size * 2;
   // 安全性：这里只预留不可访问的虚拟地址区间；不传入既有地址，由内核选择空闲连续洞。
@@ -237,8 +238,9 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
 
   // 安全性：base 指向上面的 PROT_NONE 预留区，且至少覆盖 size 字节。
   // MAP_FIXED 只刻意替换该预留子区间，并映射 fd offset 0。
+  const int protection = read_only ? PROT_READ : PROT_READ | PROT_WRITE;
   void* const first =
-      ::mmap(base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED | kPopulateFlag, fd, 0);
+      ::mmap(base, size, protection, MAP_SHARED | MAP_FIXED | kPopulateFlag, fd, 0);
   if (first == MAP_FAILED || first != base) {
     static_cast<void>(::munmap(base, mapped_len));
     close_if_open(fd);
@@ -250,7 +252,7 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
 
   // 安全性：base + size 仍位于同一段 2*size 预留区间内。
   // 再次映射同一 fd offset 0 会创建同一物理页的第二个虚拟别名。
-  void* const second = ::mmap(base + size, size, PROT_READ | PROT_WRITE,
+  void* const second = ::mmap(base + size, size, protection,
                               MAP_SHARED | MAP_FIXED | kPopulateFlag, fd, 0);
   if (second == MAP_FAILED || second != base + size) {
     static_cast<void>(::munmap(base, mapped_len));
@@ -314,7 +316,8 @@ Mapping::CreateResult Mapping::create(const MapOptions& options) noexcept {
 }
 
 // 基于 dup 后的共享 fd 创建双映射。
-Mapping::CreateResult Mapping::map_shared_fd(int fd, const MapOptions& options) noexcept {
+Mapping::CreateResult Mapping::map_shared_fd(int fd, const MapOptions& options,
+                                              bool read_only) noexcept {
   if (fd < 0 || !is_valid_size(options.size) || !is_valid_huge_size(options.size, options.huge)) {
     return std::unexpected(PlatformError::InvalidSize);
   }
@@ -335,7 +338,7 @@ Mapping::CreateResult Mapping::map_shared_fd(int fd, const MapOptions& options) 
   }
 
   const std::size_t alignment = huge_page_size(options.huge);
-  return map_owned_fd(owned_fd, options.size, false, alignment, options.huge != HugePage::None);
+  return map_owned_fd(owned_fd, options.size, false, alignment, options.huge != HugePage::None, read_only);
 }
 
 // 保存持有映射的起始地址、逻辑长度和 fd。

@@ -1,4 +1,23 @@
-# 从 v6.2.1 升级到 v7.0.0
+# 通道接口迁移
+
+## 从 v7.0.0 迁移到独立 Latest 环
+
+所有使用方统一重编。停止旧 Latest 发布者，处理完要保留的数据，退出各端后重新创建通道。
+新 Latest 使用独立控制段 v1，默认连接只读。可靠 `Channel` 使用 v16，`FixedChannel` 使用自己的 v1。
+
+| 原有入口 | 当前入口 |
+|---|---|
+| `salias::LatestMpmcChannel<Bytes, Watermark, Schema>` | `salias::LatestChannel<salias::LatestTopology::Mpmc, Schema, Slots, Producers>`，定长容量改为槽数 |
+| `salias::LatestMpmcChannel<Bytes, Watermark>` | `salias::LatestChannel<salias::LatestTopology::Mpmc, salias::RawPayloadSchema, Bytes, Producers>`，按约 90% / 80% 批量淘汰 |
+| `create(config)`、`connect(name)` 后发布 | `create(name)` 或 `connect(name, salias::OpenMode::ReadWrite)`，多写者调用 `publisher(index)` |
+| `subscriber(salias::SubscriptionPolicy::DropOldest)` | `subscriber()`。读者从已提交尾开始，可随时加入 |
+| `subscriber(salias::SubscriptionPolicy::Reliable)`、TTL、阻塞或共享正文借用 | 使用独立的 `salias::Channel` 可靠流，单写者可选 `FifoSpsc`、`FifoSpmc` |
+| 变长 `try_recv_checked()`、`release()` | `try_recv_copy(buffer)` 返回有效字节数。`poll(buffer, handler)` 的回调接收本地字节视图 |
+| `skip_to_latest()` 默认跳读第 0 环 | 用 `skip_to_latest(0)` 指定环。无参形式推进所有发布环 |
+
+`LowLatency` 默认窗口调整为 `min(256 KiB, capacity - 8)`。应用可显式传入原来的窗口值。
+
+## 历史版本 v6.2.1 到 v7.0.0
 
 v7 只保留一套调用方式。常用流程是 `create` 或 `connect` → 取得端点 → `send` → `poll`。
 配置发布协议是可选的。头文件与 `import salias;` 同步变更。
@@ -146,15 +165,7 @@ perl -pi -e 's/\bsalias::OrderedMpmcChannel\b/salias::Channel<salias::Mode::Orde
 和 `Error::SequenceExhausted` 名称也随 LatestByKey 删除；枚举数值 10/11 保持空洞，剩余错误码数值
 不变。应用应自行定义所需的错误与同步策略，不要把核心 Channel 的背压语义当作 extras 的兼容替代。
 
-### 直接 latest 工厂（v5.0.0）
+### 直接 Latest 工厂的替换
 
-直接 `Channel<salias::Mode::LatestMpmc>` 的 `create()` / `connect()` 已关闭。raw 和 typed latest
-都必须使用 `LatestMpmcChannel`：
-
-| 已删除路径 | 规范入口 |
-|---|---|
-| `salias::Channel<salias::Mode::LatestMpmc>` 的直接创建/连接 | `salias::LatestMpmcChannel<Capacity, HighWatermarkPercent>` |
-| `salias::Channel<salias::Mode::LatestMpmc, Schema>` 的直接创建/连接 | `salias::LatestMpmcChannel<Capacity, HighWatermarkPercent, Schema>` |
-
-typed 用户必须保留第三个 `Schema` 模板参数。不能为了减少类型而改为 raw payload；该 wrapper
-继续校验 schema ID、版本、payload 大小、固定容量和水位，并保留背压、动态订阅和故障语义。
+早期 `Channel<salias::Mode::LatestMpmc>` 和对应的类型化用法按本文开头的迁移表替换。
+定长类型保留原业务 schema ID 和版本，重新按槽数选择容量。

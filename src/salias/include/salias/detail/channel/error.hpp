@@ -20,8 +20,8 @@ namespace salias::channel {
  */
 enum class ChannelError { Ok = 0, BadConfig, PlatformFail, RingFail };
 
-/// Nonblocking receive/seek failures; an empty successful receive is not an error.
-enum class ReceiveError { BadConfig, BackPressured, Lagged };
+/// Nonblocking receive failures; an empty successful receive is not an error.
+enum class ReceiveError { BadConfig };
 
 /**
  * @brief 发布（claim）失败时的错误码。

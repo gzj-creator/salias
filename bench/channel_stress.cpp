@@ -3,6 +3,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -191,127 +192,107 @@ bool ttl_and_registration(const std::string& name, int round) {
   return sub->expired_messages() == count;
 }
 
-template <std::uint32_t Watermark = 90>
-using Latest = salias::LatestMpmcChannel<1u << 16, Watermark>;
-
-template <std::uint32_t Watermark>
+template <std::size_t Slots>
 bool latest_stream(const std::string& name, int round) {
-  auto channel = Latest<Watermark>::create({.name = name, .num_consumers = 2});
+  using Latest = salias::LatestChannel<salias::LatestTopology::Spmc,
+                                       salias::Schema<Payload, 102, 1>, Slots>;
+  auto channel = Latest::create(name);
   if (!channel) return false;
   auto pub = channel->publisher();
   auto sub = channel->subscriber();
   auto idle = channel->subscriber();
   if (!pub || !sub || !idle) return false;
-  const std::string suffix = "_" + std::to_string(Watermark);
+  const std::string suffix = "_" + std::to_string(Slots);
   auto start = Clock::now();
   for (std::uint32_t i = 0; i < kMessages; ++i) {
     if (!pub->send(Payload{0, i})) return false;
-    auto msg = sub->try_recv();
-    if (!msg || !matches(*msg, 0, i)) return false;
-    sub->release(*msg);
+    auto msg = sub->try_recv_copy();
+    if (!msg || !*msg || (**msg).producer != 0 || (**msg).sequence != i) return false;
   }
   report("latest_immediate" + suffix, round, kMessages, Clock::now() - start);
-
   start = Clock::now();
   for (std::uint32_t i = 0; i < kMessages; ++i) {
     if (!pub->send(Payload{1, i})) return false;
   }
   const auto elapsed = Clock::now() - start;
-  const auto retained = channel->capacity() * Watermark / 100 / (8 + sizeof(Payload));
-  std::uint32_t next = kMessages - retained;
-  while (auto msg = sub->try_recv()) {
-    if (!matches(*msg, 1, next++)) return false;
-    sub->release(*msg);
+  auto gap = sub->try_recv_copy();
+  if (gap || gap.error() != salias::Error::Lagged || sub->lagged_messages() != kMessages - 1) {
+    return false;
   }
-  if (next != kMessages || sub->lagged_messages() != kMessages - retained) return false;
+  auto latest = sub->try_recv_copy();
+  if (!latest || !*latest || (**latest).sequence != kMessages - 1) return false;
   report("latest_idle" + suffix, round, kMessages, elapsed);
 
-  // 一个读者停滞，另一个与发布者并发。利用序号区分允许的淘汰和重复、乱序。
-  std::atomic<bool> failed = false;
   start = Clock::now();
   const auto deadline = start + std::chrono::seconds(15);
-  std::jthread writer([&](std::stop_token stop) {
-    for (std::uint32_t seq = 0; seq < kMessages && !stop.stop_requested();) {
-      auto sent = pub->send(Payload{2, seq});
-      if (sent) {
-        ++seq;
-      } else if (sent.error() == salias::Error::BackPressured) {
-        std::this_thread::yield();
-      } else {
-        failed.store(true);
+  std::atomic<bool> failed = false;
+  std::jthread writer([&] {
+    for (std::uint32_t i = 0; i < kMessages; ++i) {
+      if (!pub->send(Payload{2, i})) {
+        failed = true;
         return;
       }
     }
   });
-  next = 0;
+  std::uint32_t next = 0;
   std::uint32_t received = 0;
   while (next < kMessages) {
-    auto msg = sub->try_recv();
-    if (!msg) {
-      if (failed.load() || Clock::now() >= deadline) return false;
-      std::this_thread::yield();
+    auto msg = sub->try_recv_copy();
+    if (!msg || !*msg) {
+      if ((!msg && msg.error() != salias::Error::Lagged) || failed || Clock::now() >= deadline) {
+        return false;
+      }
       continue;
     }
-    const auto seq = msg->sequence - 2 * kMessages;
-    if (seq < next || seq >= kMessages || !matches(*msg, 2, seq)) return false;
-    next = static_cast<std::uint32_t>(seq) + 1;
+    const auto& body = **msg;
+    if (body.producer != 2 || body.sequence < next || body.sequence >= kMessages) return false;
+    next = body.sequence + 1;
     ++received;
-    sub->release(*msg);
   }
   writer.join();
   report("latest_concurrent" + suffix, round, kMessages, Clock::now() - start);
-  return !failed.load() && received + sub->lagged_messages() == 2 * kMessages - retained;
+  return !failed && received + sub->lagged_messages() == 2 * kMessages - 1;
 }
 
-bool latest_policies(const std::string& name, int round) {
-  constexpr std::uint32_t window = 64;
-  auto channel = Latest<>::create({.name = name, .num_consumers = 2,
-                                   .publication_window_messages = window});
-  if (!channel) return false;
-  auto pub = channel->publisher();
-  auto reader = channel->subscriber();
-  if (!pub || !reader) return false;
-  {
-    auto reliable = channel->subscriber(salias::SubscriptionPolicy::Reliable);
-    if (!reliable) return false;
-    const auto start = Clock::now();
-    for (std::uint32_t i = 0; i < kMessages; ++i) {
-      if (!pub->send(Payload{0, i})) return false;
-      auto msg = reliable->try_recv();
-      if (!msg || !matches(*msg, 0, i)) return false;
-      reliable->release(*msg);
-    }
-    report("latest_reliable", round, kMessages, Clock::now() - start);
-  }
+bool latest_raw(const std::string& name, int round) {
+  using Raw = salias::LatestChannel<salias::LatestTopology::Spmc, salias::RawPayloadSchema, 65536>;
+  auto channel = Raw::create(name).value();
+  auto pub = channel.publisher().value();
+  auto reader = channel.subscriber().value();
+  std::array<std::byte, sizeof(Payload)> buffer;
   auto start = Clock::now();
   for (std::uint32_t i = 0; i < kMessages; ++i) {
-    if (!pub->send(Payload{1, i})) return false;
+    const Payload value{0, i};
+    if (!pub.send(std::as_bytes(std::span{&value, 1}))) return false;
   }
-  report("latest_message_window", round, kMessages, Clock::now() - start);
-  auto lag = reader->try_recv_checked();
-  if (lag || lag.error() != salias::Error::Lagged ||
-      reader->lagged_messages() != 2 * kMessages - window) return false;
+  report("latest_raw_wrap", round, kMessages, Clock::now() - start);
+  auto lag = reader.try_recv_copy(buffer);
+  if (lag || lag.error() != salias::Error::Lagged) return false;
+  auto next = reader.lagged_messages();
   start = Clock::now();
-  for (std::uint32_t i = kMessages - window; i < kMessages; ++i) {
-    auto msg = reader->try_recv_checked();
-    if (!msg || !*msg || !matches(**msg, 1, i)) return false;
-    reader->release(**msg);
+  while (next < kMessages) {
+    auto msg = reader.try_recv_copy(buffer);
+    if (!msg || *msg != sizeof(Payload) || std::bit_cast<Payload>(buffer).sequence != next++) {
+      return false;
+    }
   }
-  report("latest_checked", round, window, Clock::now() - start);
-
+  report("latest_checked", round, kMessages - reader.lagged_messages(), Clock::now() - start);
+  constexpr unsigned window = 64;
   start = Clock::now();
   for (std::uint32_t i = 0; i < kMessages; i += window) {
     for (std::uint32_t j = 0; j < window; ++j) {
-      if (!pub->send(Payload{2, i + j})) return false;
+      const Payload value{2, i + j};
+      if (!pub.send(std::as_bytes(std::span{&value, 1}))) return false;
     }
-    auto skipped = reader->skip_to_latest();
+    auto skipped = reader.skip_to_latest();
     if (!skipped || *skipped != window - 1) return false;
-    auto msg = reader->try_recv();
-    if (!msg || !matches(*msg, 2, i + window - 1)) return false;
-    reader->release(*msg);
+    auto msg = reader.try_recv_copy(buffer);
+    if (!msg || *msg != sizeof(Payload) || std::bit_cast<Payload>(buffer).sequence != i + window - 1) {
+      return false;
+    }
   }
   report("latest_seek", round, kMessages, Clock::now() - start);
-  return reader->skipped_messages() == kMessages - kMessages / window;
+  return reader.skipped_messages() == kMessages - kMessages / window;
 }
 
 }  // namespace
@@ -325,8 +306,8 @@ int main() {
         !copies<256, false>(name, round) || !copies<256, true>(name, round) ||
         !copies<1024, false>(name, round) || !copies<1024, true>(name, round) ||
         !copies<64, false, true>(name, round) || !copies<64, true, true>(name, round) ||
-        !ttl_and_registration(name, round) || !latest_stream<50>(name, round) ||
-        !latest_stream<90>(name, round) || !latest_policies(name, round)) {
+        !ttl_and_registration(name, round) || !latest_stream<64>(name, round) ||
+        !latest_stream<1024>(name, round) || !latest_raw(name, round)) {
       std::cerr << "Channel stress failed in round " << round << '\n';
       return 1;
     }

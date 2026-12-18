@@ -1,8 +1,8 @@
 /** @file tests/api/channel_api_test.cpp
  * @brief salias L7 公共 API（channel 层）的端到端集成测试。
  * @details 本文件位于 L5 channel / L7 salias 公共 API 层，验证各类 channel
- *   （FifoMpsc/OrderedMpsc/FifoMpmc/OrderedMpmc/LatestMpmc）在 claim/commit、offer、
- *   offer_batch、subscriber 轮询与 release 等关键路径上的正确性。覆盖面包括：
+ *   （FifoSpsc/FifoSpmc/FifoMpsc/OrderedMpsc/FifoMpmc/OrderedMpmc）在 claim/commit、send、
+ *   send_batch、subscriber 轮询与 release 等关键路径上的正确性。覆盖面包括：
  *   FIFO 与全局有序两种交付语义、fanout 多消费者广播、生产者/消费者槽位
  *   耗尽与大页对齐校验，以及多进程（fork）共享 producer 槽位的 IPC 场景。
  *   线程/进程模型：单进程内通过 subscriber/publisher 对象操作，跨进程场景
@@ -48,7 +48,6 @@ static_assert(static_cast<std::uint32_t>(salias::Mode::FifoMpsc) == 0);
 static_assert(static_cast<std::uint32_t>(salias::Mode::FifoMpmc) == 1);
 static_assert(static_cast<std::uint32_t>(salias::Mode::OrderedMpsc) == 2);
 static_assert(static_cast<std::uint32_t>(salias::Mode::OrderedMpmc) == 3);
-static_assert(static_cast<std::uint32_t>(salias::Mode::LatestMpmc) == 4);
 
 /// @brief 测试用负载结构体。
 /// @details 模拟一条业务消息：producer 标识来源生产者编号，sequence 标识
@@ -120,12 +119,6 @@ template <class PublisherType, class Value>
 concept CanSendValue =
     requires(PublisherType& publisher, const Value& value) { publisher.send(value); };
 
-template <class ChannelType>
-concept CanCreateChannel = requires(const salias::Config& config) { ChannelType::create(config); };
-
-template <class ChannelType>
-concept CanConnectChannel = requires(std::string_view name) { ChannelType::connect(name); };
-
 static_assert(CanSendTyped<Payload>);
 static_assert(!CanSendTyped<NonTrivialPayload>);
 static_assert(!salias::detail::WireMessage<int&>);
@@ -147,14 +140,6 @@ static_assert(!HasDynamicClaim<TypedFifoPublisher>);
 static_assert(CanSendValue<TypedFifoPublisher, Payload>);
 static_assert(!CanSendValue<TypedFifoPublisher, WiderPayload>);
 static_assert(requires(TypedFifoSubscriber& subscriber) { subscriber.try_recv_copy(); });
-static_assert(!CanCreateChannel<salias::Channel<salias::Mode::LatestMpmc>>);
-static_assert(!CanConnectChannel<salias::Channel<salias::Mode::LatestMpmc>>);
-static_assert(!CanCreateChannel<salias::Channel<salias::Mode::LatestMpmc, PayloadSchema>>);
-static_assert(!CanConnectChannel<salias::Channel<salias::Mode::LatestMpmc, PayloadSchema>>);
-static_assert(CanCreateChannel<salias::LatestMpmcChannel<4096>>);
-static_assert(CanConnectChannel<salias::LatestMpmcChannel<4096>>);
-static_assert(CanCreateChannel<salias::LatestMpmcChannel<4096, 90, PayloadSchema>>);
-static_assert(CanConnectChannel<salias::LatestMpmcChannel<4096, 90, PayloadSchema>>);
 
 /// @brief 生成进程内唯一的共享内存名称。
 /// @param suffix 附加在名称末尾的可读后缀，便于区分不同用例。
@@ -185,12 +170,12 @@ std::string shm_name_for_test(std::string_view name, std::string_view suffix) {
 
 /// @brief 构造一个最小可用的 channel 配置。
 /// @param suffix 用于生成唯一名称的后缀。
-/// @return 默认 capacity 4096、单 producer 单 consumer 的 Config。
+/// @return 默认 capacity 16384、单 producer 单 consumer 的 Config。
 /// @note 调用方可在返回值上覆盖 num_producers/num_consumers/huge 等字段。
 salias::Config config_for(std::string_view suffix) {
   return salias::Config{
       .name = unique_name(suffix),
-      .capacity = 4096,
+      .capacity = 16384,
       .num_producers = 1,
       .num_consumers = 1,
   };
@@ -233,7 +218,7 @@ salias::Message wait_for_message(salias::Subscriber<M>& subscriber) {
 TEST(ChannelApiTest, ConnectDoesNotMapZeroSizedControlSegment) {
   const std::string name = unique_name("zero-sized-control");
   const std::string shm_name = shm_name_for_test(name, "-c");
-  const int fd = ::shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+  const int fd = ::shm_open(shm_name.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
   ASSERT_GE(fd, 0);
   ASSERT_EQ(::close(fd), 0);
 
@@ -448,6 +433,8 @@ void check_schema_bound_roundtrip(std::string_view suffix) {
 }
 
 TEST(ChannelApiTest, SchemaBoundParserWorksForEveryChannelMode) {
+  check_schema_bound_roundtrip<salias::Mode::FifoSpsc>("schema-fifo-spsc");
+  check_schema_bound_roundtrip<salias::Mode::FifoSpmc>("schema-fifo-spmc");
   check_schema_bound_roundtrip<salias::Mode::FifoMpsc>("schema-fifo-mpsc");
   check_schema_bound_roundtrip<salias::Mode::FifoMpmc>("schema-fifo-mpmc");
   check_schema_bound_roundtrip<salias::Mode::OrderedMpsc>("schema-ordered-mpsc");
@@ -475,38 +462,6 @@ TEST(ChannelApiTest, SchemaBoundFanoutCopiesIndependently) {
   ASSERT_TRUE(*second_copy);
   EXPECT_EQ(**first_copy, expected);
   EXPECT_EQ(**second_copy, expected);
-}
-
-TEST(ChannelApiTest, SchemaBoundLatestReportsLagAndSkipsExpiredFrames) {
-  using Channel = salias::LatestMpmcChannel<4096, 50, PayloadSchema>;
-  auto config = config_for("schema-latest-lag-ttl");
-  auto created = Channel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  for (std::uint32_t sequence = 0; sequence < 512; ++sequence) {
-    ASSERT_TRUE(publisher.send(Payload{.producer = 4, .sequence = sequence}));
-  }
-  auto lagged = subscriber.try_recv_copy();
-  ASSERT_FALSE(lagged);
-  EXPECT_EQ(lagged.error(), salias::Error::Lagged);
-  auto skipped = subscriber.skip_to_latest();
-  ASSERT_TRUE(skipped);
-  EXPECT_GT(*skipped, 0u);
-  auto latest = subscriber.try_recv_copy();
-  ASSERT_TRUE(latest);
-  ASSERT_TRUE(*latest);
-  EXPECT_EQ((**latest).producer, 4u);
-  EXPECT_EQ((**latest).sequence, 511u);
-
-  ASSERT_TRUE(
-      publisher.send_for(Payload{.producer = 4, .sequence = 512}, std::chrono::nanoseconds{0}));
-  auto expired = subscriber.try_recv_copy();
-  ASSERT_TRUE(expired);
-  EXPECT_FALSE(*expired);
-  EXPECT_EQ(subscriber.expired_messages(), 1u);
 }
 
 TEST(ChannelApiTest, SchemaBoundChannelConnectsAcrossForkedProcesses) {
@@ -555,26 +510,6 @@ TEST(ChannelApiTest, TypedBlockingReceiveRejectsInvalidSubscriber) {
   auto received = subscriber.recv_copy<Payload>();
   ASSERT_FALSE(received);
   EXPECT_EQ(received.error(), salias::Error::BadConfig);
-}
-
-TEST(ChannelApiTest, TypedBlockingReceiveContinuesAfterLatestReportsLag) {
-  using Channel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("typed-blocking-lag");
-  auto created = Channel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  for (std::uint32_t sequence = 0; sequence < 512; ++sequence) {
-    ASSERT_TRUE(publisher.send(Payload{.producer = 1, .sequence = sequence}));
-  }
-
-  auto received = subscriber.recv_copy<Payload>();
-  ASSERT_TRUE(received);
-  EXPECT_EQ(received->producer, 1u);
-  EXPECT_GT(received->sequence, 0u);
-  EXPECT_LT(received->sequence, 512u);
 }
 
 TEST(ChannelApiTest, TypedCopyRejectsWrongPayloadSizeAndContinues) {
@@ -628,29 +563,6 @@ TEST(ChannelApiTest, FifoMpmcTypedCopyIsIndependentPerSubscriber) {
 
 TEST(ChannelApiTest, OrderedMpmcTypedCopyIsIndependentPerSubscriber) {
   check_typed_fanout_copy<salias::Mode::OrderedMpmc>("typed-ordered-mpmc");
-}
-
-TEST(ChannelApiTest, LatestMpmcTypedCopyIsIndependentPerSubscriber) {
-  using Channel = salias::LatestMpmcChannel<4096, 90, PayloadSchema>;
-  auto config = config_for("typed-latest-mpmc");
-  config.num_consumers = 2;
-  auto created = Channel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto first = channel.subscriber().value();
-  auto second = channel.subscriber().value();
-  const Payload expected{.producer = 2, .sequence = 17};
-
-  ASSERT_TRUE(publisher.send(expected));
-  auto first_copy = first.try_recv_copy();
-  auto second_copy = second.try_recv_copy();
-  ASSERT_TRUE(first_copy);
-  ASSERT_TRUE(second_copy);
-  ASSERT_TRUE(*first_copy);
-  ASSERT_TRUE(*second_copy);
-  EXPECT_EQ(**first_copy, expected);
-  EXPECT_EQ(**second_copy, expected);
 }
 
 TEST(ChannelApiTest, FifoThreeProducerScanWrapsAndRemainsFair) {
@@ -750,7 +662,7 @@ void check_batch_retention() {
   auto fast = channel.subscriber().value();
   auto slow = channel.subscriber().value();
   for (std::uint32_t p = 0; p < 3; ++p) {
-    auto claim = publishers[p].try_claim(4088);
+    auto claim = publishers[p].try_claim(16376);
     ASSERT_TRUE(claim);
     auto* owner = &publishers[p];
     std::fill(claim->payload().begin(), claim->payload().end(), static_cast<std::byte>(p));
@@ -766,17 +678,17 @@ void check_batch_retention() {
     for (const auto byte : message.payload) {
       EXPECT_EQ(byte, static_cast<std::byte>(message.producer_id));
     }
-    EXPECT_FALSE(publishers[message.producer_id].try_claim(4088));
+    EXPECT_FALSE(publishers[message.producer_id].try_claim(16376));
     ++callbacks;
   };
   EXPECT_EQ(fast.template poll<32>(check), 3u);
   for (auto& publisher : publishers) {
-    EXPECT_FALSE(publisher.try_claim(4088));
+    EXPECT_FALSE(publisher.try_claim(16376));
   }
   EXPECT_EQ(slow.template poll<32>(check), 3u);
   EXPECT_EQ(callbacks, 6u);
   for (auto& publisher : publishers) {
-    auto next = publisher.try_claim(4088);
+    auto next = publisher.try_claim(16376);
     ASSERT_TRUE(next);
     ASSERT_TRUE(publisher.commit(std::move(*next)));
   }
@@ -843,7 +755,6 @@ void check_poll_local_storage() {
 TEST(ChannelApiTest, PollDescriptorsAreCallLocalAcrossModes) {
   check_poll_local_storage<salias::Channel<salias::Mode::FifoMpsc>>();
   check_poll_local_storage<salias::Channel<salias::Mode::OrderedMpsc>>();
-  check_poll_local_storage<salias::LatestMpmcChannel<4096>>();
 }
 
 TEST(ChannelApiTest, PublicMessageDefaultInitializationRemainsUnchanged) {
@@ -865,7 +776,7 @@ TEST(ChannelApiTest, StalePayloadCannotImpersonateFutureHeaderAfterVariableWrap)
   auto channel = std::move(*created);
   auto publisher = channel.publisher().value();
   auto subscriber = channel.subscriber().value();
-  std::array<std::byte, 4088> payload{};
+  std::array<std::byte, 16376> payload{};
   // 环偏移 16 将成为回绕后第二条短消息的“下一帧”；此前这里只是任意业务字节。
   const std::uint64_t forged = 8ull | (static_cast<std::uint64_t>((2u << 8u) | 0xBu) << 32u);
   std::memcpy(payload.data() + 8, &forged, sizeof(forged));
@@ -883,8 +794,8 @@ TEST(ChannelApiTest, StalePayloadCannotImpersonateFutureHeaderAfterVariableWrap)
 }
 
 /// @brief 验证 FifoMpsc 环绕复用同一物理槽位时，未提交的 claim 不会暴露上一轮的已提交帧：
-///   capacity 4096 时，4088 字节 payload 加 8 字节帧头正好占满整个 ring。第一帧 release 后，
-///   第二次 try_claim 从位置 4096 开始，按 pos & (capacity - 1) 落回同一槽位，payload 地址
+///   capacity 16384 时，16376 字节 payload 加 8 字节帧头正好占满整个 ring。第一帧 release 后，
+///   第二次 try_claim 从位置 16384 开始，按 pos & (capacity - 1) 落回同一槽位，payload 地址
 ///   与第一次相同；提交前 try_recv 返回空，提交后收到第二次写入的内容，sequence 为 1。
 TEST(ChannelApiTest, FifoMpscWrappedClaimReusesSlotWithoutExposingStaleFrame) {
   auto created = salias::Channel<salias::Mode::FifoMpsc>::create(
@@ -893,7 +804,7 @@ TEST(ChannelApiTest, FifoMpscWrappedClaimReusesSlotWithoutExposingStaleFrame) {
   auto channel = std::move(*created);
   auto publisher = channel.publisher().value();
   auto subscriber = channel.subscriber().value();
-  constexpr std::size_t kPayloadSize = 4088;
+  constexpr std::size_t kPayloadSize = 16376;
 
   auto first = publisher.try_claim(kPayloadSize);
   ASSERT_TRUE(first);
@@ -903,21 +814,21 @@ TEST(ChannelApiTest, FifoMpscWrappedClaimReusesSlotWithoutExposingStaleFrame) {
   auto first_message = subscriber.try_recv();
   ASSERT_TRUE(first_message);
   EXPECT_EQ(first_message->sequence, 0u);
-  // release 立即回写消费位置 4096，生产者才能再次申请整个 ring。
+  // release 立即回写消费位置 16384，生产者才能再次申请整个 ring。
   subscriber.release(*first_message);
 
   auto wrapped = publisher.try_claim(kPayloadSize);
   ASSERT_TRUE(wrapped);
   EXPECT_EQ(wrapped->payload().data(), slot);
   std::ranges::fill(wrapped->payload(), std::byte{0x22});
-  // 槽位里还是第一帧的已提交帧头。可见水位仍是 4096，try_recv 不会读这个位置；
+  // 槽位里还是第一帧的已提交帧头。可见水位仍是 16384，try_recv 不会读这个位置；
   // 帧头的序列号低位是 0，也与期望的 1 不符。
   EXPECT_FALSE(subscriber.try_recv());
   ASSERT_TRUE(publisher.commit(std::move(*wrapped)));
 
   auto wrapped_message = subscriber.try_recv();
   ASSERT_TRUE(wrapped_message);
-  EXPECT_EQ(wrapped_message->position, 4096u);
+  EXPECT_EQ(wrapped_message->position, 16384u);
   EXPECT_EQ(wrapped_message->sequence, 1u);
   EXPECT_EQ(wrapped_message->payload.size(), kPayloadSize);
   EXPECT_TRUE(std::ranges::all_of(wrapped_message->payload,
@@ -1589,42 +1500,6 @@ TEST(ChannelApiTest, OrderedTtlSkipPreservesGlobalSequenceAcrossProducerRings) {
   subscriber.release(*message);
 }
 
-TEST(ChannelApiTest, LatestMpmcTtlFramesAreParsedDuringRetentionAndLagRecovery) {
-  auto config = config_for("ttl-latest-retention");
-  config.publication_window_messages = 2;
-  auto created = salias::LatestMpmcChannel<4096>::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  ASSERT_TRUE(publisher.send_for(encode(Payload{0, 0}), std::chrono::seconds{1}));
-  ASSERT_TRUE(publisher.send_for(encode(Payload{0, 1}), std::chrono::nanoseconds{0}));
-  ASSERT_TRUE(publisher.send(encode(Payload{0, 2})));
-
-  auto lagged = subscriber.try_recv_checked();
-  ASSERT_FALSE(lagged);
-  EXPECT_EQ(lagged.error(), salias::Error::Lagged);
-  EXPECT_EQ(subscriber.lagged_messages(), 1u);
-
-  auto latest = subscriber.try_recv();
-  ASSERT_TRUE(latest);
-  EXPECT_EQ(decode(latest->payload), (Payload{0, 2}));
-  EXPECT_EQ(subscriber.expired_messages(), 1u);
-  subscriber.release(*latest);
-
-  const auto expired_a = encode(Payload{0, 3});
-  const auto expired_b = encode(Payload{0, 4});
-  const auto expired_c = encode(Payload{0, 5});
-  const std::array<std::span<const std::byte>, 3> expired_batch{expired_a, expired_b, expired_c};
-  const auto batch_published =
-      publisher.send_batch_for(expired_batch, std::chrono::nanoseconds{0});
-  ASSERT_TRUE(batch_published);
-  EXPECT_EQ(*batch_published, 2u);
-  EXPECT_EQ(subscriber.template poll<3>([](const salias::Message&) noexcept {}), 0u);
-  EXPECT_EQ(subscriber.expired_messages(), 3u);
-}
-
 TEST(ChannelApiTest, TtlDeadlineUsesSharedMonotonicClockAcrossProcesses) {
   auto config = config_for("ttl-cross-process-clock");
   auto created = salias::Channel<salias::Mode::FifoMpsc>::create(config);
@@ -1717,7 +1592,7 @@ TEST(ChannelApiTest, MessageCountWindowLimitsEachOrderedProducerAndResumesAfterR
 
 TEST(ChannelApiTest, ByteAndMessageWindowsApplyIndependently) {
   auto config = config_for("byte-and-message-windows");
-  config.capacity = 8192;
+  config.capacity = 16384;
   config.publication_window = 4096;
   config.publication_window_messages = 3;
   auto created = salias::Channel<salias::Mode::FifoMpsc>::create(config);
@@ -1845,1006 +1720,6 @@ TEST(ChannelApiTest, MessageCountWindowWaitsForSlowestFanoutConsumer) {
   }
 }
 
-TEST(ChannelApiTest, LatestMpmcUsesStaticCapacityAndWatermark) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-static-config");
-  config.capacity = 8192;
-
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  EXPECT_EQ(TypedChannel::capacity(), 4096u);
-  EXPECT_EQ(TypedChannel::high_watermark_percent(), 50u);
-  EXPECT_EQ(created->capacity(), 4096u);
-  EXPECT_EQ(created->high_watermark_percent(), 50u);
-
-  auto connected = TypedChannel::connect(config.name);
-  ASSERT_TRUE(connected);
-  EXPECT_EQ(connected->capacity(), 4096u);
-  EXPECT_EQ(connected->high_watermark_percent(), 50u);
-
-  auto wrong_capacity = salias::LatestMpmcChannel<8192, 50>::connect(config.name);
-  ASSERT_FALSE(wrong_capacity);
-  EXPECT_EQ(wrong_capacity.error(), salias::Error::BadConfig);
-
-  auto wrong_watermark = salias::LatestMpmcChannel<4096, 90>::connect(config.name);
-  ASSERT_FALSE(wrong_watermark);
-  EXPECT_EQ(wrong_watermark.error(), salias::Error::BadConfig);
-}
-
-TEST(ChannelApiTest, LatestMpmcTypedWrapperChecksSchemaAndStaticConfiguration) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50, PayloadSchema>;
-  auto config = config_for("latest-typed-static-config");
-  config.capacity = 8192;
-
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  EXPECT_EQ(created->capacity(), 4096u);
-  EXPECT_EQ(created->high_watermark_percent(), 50u);
-  EXPECT_TRUE(TypedChannel::connect(config.name));
-  auto wrong_capacity = salias::LatestMpmcChannel<8192, 50, PayloadSchema>::connect(config.name);
-  ASSERT_FALSE(wrong_capacity);
-  EXPECT_EQ(wrong_capacity.error(), salias::Error::BadConfig);
-  auto wrong_watermark = salias::LatestMpmcChannel<4096, 90, PayloadSchema>::connect(config.name);
-  ASSERT_FALSE(wrong_watermark);
-  EXPECT_EQ(wrong_watermark.error(), salias::Error::BadConfig);
-  auto wrong_schema = salias::LatestMpmcChannel<4096, 50, PayloadSchemaV2>::connect(config.name);
-  ASSERT_FALSE(wrong_schema);
-  EXPECT_EQ(wrong_schema.error(), salias::Error::SchemaMismatch);
-  auto raw = salias::LatestMpmcChannel<4096, 50>::connect(config.name);
-  ASSERT_FALSE(raw);
-  EXPECT_EQ(raw.error(), salias::Error::SchemaMismatch);
-}
-
-TEST(ChannelApiTest, LatestMpmcSupportsDefaultMinimumAndFullWatermarks) {
-  using DefaultWatermark = salias::LatestMpmcChannel<4096>;
-  using MinimumWatermark = salias::LatestMpmcChannel<4096, 1>;
-  using FullWatermark = salias::LatestMpmcChannel<4096, 100>;
-  static_assert(DefaultWatermark::high_watermark_percent() == 90);
-  static_assert(MinimumWatermark::high_watermark_percent() == 1);
-  static_assert(FullWatermark::high_watermark_percent() == 100);
-
-  auto default_created =
-      DefaultWatermark::create(config_for("latest-default-watermark"));
-  ASSERT_TRUE(default_created);
-  EXPECT_EQ(default_created->high_watermark_percent(), 90u);
-
-  auto minimum_created =
-      MinimumWatermark::create(config_for("latest-minimum-watermark"));
-  ASSERT_TRUE(minimum_created);
-  EXPECT_EQ(minimum_created->high_watermark_percent(), 1u);
-
-  auto full_created =
-      FullWatermark::create(config_for("latest-full-watermark"));
-  ASSERT_TRUE(full_created);
-  EXPECT_EQ(full_created->high_watermark_percent(), 100u);
-}
-
-TEST(ChannelApiTest, LatestMpmcRejectsIncompatibleFlowControlConfig) {
-  using Channel = salias::LatestMpmcChannel<4096, 50>;
-  auto invalid_profile = config_for("latest-incompatible-profile");
-  invalid_profile.profile = salias::Profile::LowLatency;
-  EXPECT_EQ(Channel::create(invalid_profile).error(), salias::Error::BadConfig);
-
-  auto publication_window = config_for("latest-publication-window");
-  publication_window.publication_window = publication_window.capacity;
-  auto bad_window = Channel::create(publication_window);
-  ASSERT_FALSE(bad_window);
-  EXPECT_EQ(bad_window.error(), salias::Error::BadConfig);
-}
-
-TEST(ChannelApiTest, LatestMpmcMessageWindowRetainsLatestFramesAndReliableReadersBackpressure) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 100>;
-  auto config = config_for("latest-message-window-drop-oldest");
-  config.publication_window_messages = 3;
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-  for (std::uint64_t sequence = 0; sequence < 6; ++sequence) {
-    const auto payload = encode(Payload{0, static_cast<std::uint32_t>(sequence)});
-    ASSERT_TRUE(publisher.send(payload));
-  }
-
-  auto lagged = subscriber.try_recv_checked();
-  ASSERT_FALSE(lagged);
-  EXPECT_EQ(lagged.error(), salias::Error::Lagged);
-  EXPECT_EQ(subscriber.lagged_messages(), 3u);
-  for (std::uint64_t sequence = 3; sequence < 6; ++sequence) {
-    auto message = subscriber.try_recv_checked();
-    ASSERT_TRUE(message);
-    ASSERT_TRUE(*message);
-    EXPECT_EQ(decode((**message).payload).sequence, sequence);
-    subscriber.release(**message);
-  }
-
-  auto reliable_config =
-      config_for("latest-message-window-reliable-reader");
-  reliable_config.publication_window_messages = 3;
-  reliable_config.num_consumers = 2;
-  auto reliable_created = TypedChannel::create(reliable_config);
-  ASSERT_TRUE(reliable_created);
-  auto reliable_channel = std::move(*reliable_created);
-  auto reliable_publisher = reliable_channel.publisher().value();
-  auto reliable = reliable_channel.subscriber(salias::SubscriptionPolicy::Reliable).value();
-  auto lossy = reliable_channel.subscriber(salias::SubscriptionPolicy::DropOldest).value();
-  for (std::uint64_t sequence = 0; sequence < 3; ++sequence) {
-    const auto payload = encode(Payload{0, static_cast<std::uint32_t>(sequence)});
-    ASSERT_TRUE(reliable_publisher.send(payload));
-  }
-  const auto boundary = encode(Payload{0, 3});
-  const auto remainder = encode(Payload{0, 4});
-  const std::array<std::span<const std::byte>, 2> batch_payloads = {boundary, remainder};
-  auto blocked = reliable_publisher.send(boundary);
-  ASSERT_FALSE(blocked);
-  EXPECT_EQ(blocked.error(), salias::Error::BackPressured);
-
-  auto first = reliable.try_recv_checked();
-  ASSERT_TRUE(first);
-  ASSERT_TRUE(*first);
-  EXPECT_EQ(decode((**first).payload).sequence, 0u);
-  reliable.release(**first);
-  auto partial = reliable_publisher.send_batch(batch_payloads);
-  ASSERT_TRUE(partial);
-  EXPECT_EQ(*partial, 1u);
-  auto lossy_lag = lossy.try_recv_checked();
-  ASSERT_FALSE(lossy_lag);
-  EXPECT_EQ(lossy_lag.error(), salias::Error::Lagged);
-  EXPECT_EQ(lossy.lagged_messages(), 1u);
-
-  auto next_reliable = reliable.try_recv_checked();
-  ASSERT_TRUE(next_reliable);
-  ASSERT_TRUE(*next_reliable);
-  EXPECT_EQ(decode((**next_reliable).payload).sequence, 1u);
-  reliable.release(**next_reliable);
-  ASSERT_TRUE(reliable_publisher.send(batch_payloads[1]));
-  for (std::uint32_t sequence = 2; sequence <= 4; ++sequence) {
-    auto message = reliable.try_recv_checked();
-    ASSERT_TRUE(message);
-    ASSERT_TRUE(*message);
-    EXPECT_EQ(decode((**message).payload).sequence, sequence);
-    reliable.release(**message);
-  }
-}
-
-TEST(ChannelApiTest, LatestMpmcMessageWindowConstrainsBatchesAndSurvivesVariableLengthWraparound) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 100>;
-  auto config = config_for("latest-message-window-batch-wrap");
-  config.publication_window_messages = 3;
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  const std::array<Payload, 5> batch_values = {Payload{0, 0}, Payload{0, 1}, Payload{0, 2},
-                                               Payload{0, 3}, Payload{0, 4}};
-  std::array<std::array<std::byte, sizeof(Payload)>, batch_values.size()> encoded_batch{};
-  std::array<std::span<const std::byte>, batch_values.size()> batch_payloads{};
-  for (std::size_t index = 0; index < batch_values.size(); ++index) {
-    encoded_batch[index] = encode(batch_values[index]);
-    batch_payloads[index] = encoded_batch[index];
-  }
-  auto batch = publisher.send_batch(batch_payloads);
-  ASSERT_TRUE(batch);
-  EXPECT_EQ(*batch, 3u);
-  ASSERT_TRUE(publisher.send(batch_payloads[3]));
-  ASSERT_TRUE(publisher.send(batch_payloads[4]));
-  auto lagged = subscriber.try_recv_checked();
-  ASSERT_FALSE(lagged);
-  EXPECT_EQ(lagged.error(), salias::Error::Lagged);
-  EXPECT_EQ(subscriber.lagged_messages(), 2u);
-  for (std::uint32_t sequence = 2; sequence <= 4; ++sequence) {
-    auto message = subscriber.try_recv_checked();
-    ASSERT_TRUE(message);
-    ASSERT_TRUE(*message);
-    EXPECT_EQ(decode((**message).payload).sequence, sequence);
-    subscriber.release(**message);
-  }
-
-  constexpr std::array<std::size_t, 7> lengths = {0, 1, 17, 129, 257, 509, 997};
-  constexpr std::uint64_t total = 300;
-  const auto previous_lagged = subscriber.lagged_messages();
-  std::array<std::byte, lengths.back()> payload{};
-  for (std::uint64_t sequence = 0; sequence < total; ++sequence) {
-    const auto length = lengths[sequence % lengths.size()];
-    std::fill_n(payload.begin(), length, static_cast<std::byte>(sequence & 0xffu));
-    ASSERT_TRUE(publisher.send(std::span<const std::byte>{payload.data(), length}));
-  }
-  lagged = subscriber.try_recv_checked();
-  ASSERT_FALSE(lagged);
-  EXPECT_EQ(lagged.error(), salias::Error::Lagged);
-  EXPECT_EQ(subscriber.lagged_messages(), previous_lagged + total - 3);
-  for (std::uint64_t sequence = total - 3; sequence < total; ++sequence) {
-    auto message = subscriber.try_recv_checked();
-    ASSERT_TRUE(message);
-    ASSERT_TRUE(*message);
-    EXPECT_EQ((**message).sequence, sequence + 5);
-    const auto expected_length = lengths[sequence % lengths.size()];
-    EXPECT_EQ((**message).payload.size(), expected_length);
-    EXPECT_TRUE(std::all_of(
-        (**message).payload.begin(), (**message).payload.end(),
-        [sequence](std::byte value) { return value == static_cast<std::byte>(sequence & 0xffu); }));
-    subscriber.release(**message);
-  }
-}
-
-TEST(ChannelApiTest, LatestMpmcDropsOldMessagesAndPinsBorrowedPayload) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-drop-oldest");
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  ASSERT_TRUE(publisher.send(encode(Payload{.sequence = 0})));
-  auto borrowed = subscriber.try_recv();
-  ASSERT_TRUE(borrowed);
-
-  for (std::uint32_t sequence = 1; sequence < 256; ++sequence) {
-    ASSERT_TRUE(publisher.send(encode(Payload{.sequence = sequence}))) << sequence;
-  }
-  EXPECT_EQ(decode(borrowed->payload).sequence, 0u);
-
-  auto pinned_write = publisher.send(encode(Payload{.sequence = 256}));
-  ASSERT_FALSE(pinned_write);
-  EXPECT_EQ(pinned_write.error(), salias::Error::BackPressured);
-  EXPECT_EQ(decode(borrowed->payload).sequence, 0u);
-
-  const auto next_payload = encode(Payload{.sequence = 256});
-  const std::array<std::span<const std::byte>, 2> next_batch{next_payload, next_payload};
-  auto pinned_batch = publisher.send_batch(next_batch);
-  ASSERT_FALSE(pinned_batch);
-  EXPECT_EQ(pinned_batch.error(), salias::Error::BackPressured);
-
-  subscriber.release(*borrowed);
-  auto oldest_after_failed_write = subscriber.try_recv();
-  ASSERT_TRUE(oldest_after_failed_write);
-  EXPECT_EQ(decode(oldest_after_failed_write->payload).sequence, 128u);
-  subscriber.release(*oldest_after_failed_write);
-
-  ASSERT_TRUE(publisher.send(encode(Payload{.sequence = 256})));
-
-  auto latest = subscriber.try_recv();
-  ASSERT_TRUE(latest);
-  EXPECT_EQ(decode(latest->payload).sequence, 129u);
-  subscriber.release(*latest);
-}
-
-TEST(ChannelApiTest, LatestMpmcHandlesEmptyAndOverWatermarkFrames) {
-  using TinyWindow = salias::LatestMpmcChannel<4096, 1>;
-  auto created =
-      TinyWindow::create(config_for("latest-small-window-frames"));
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  const std::span<const std::byte> empty_payload;
-  ASSERT_TRUE(publisher.send(empty_payload));
-  auto empty_message = subscriber.try_recv();
-  ASSERT_TRUE(empty_message);
-  EXPECT_TRUE(empty_message->payload.empty());
-  subscriber.release(*empty_message);
-
-  // 1% of 4096 is 40 bytes: a 32-byte payload fits, 33 bytes rounds up to 48.
-  std::array<std::byte, 33> too_large_for_window{};
-  auto rejected = publisher.send(too_large_for_window);
-  ASSERT_FALSE(rejected);
-  EXPECT_EQ(rejected.error(), salias::Error::MessageTooLarge);
-  auto rejected_claim = publisher.try_claim(too_large_for_window.size());
-  ASSERT_FALSE(rejected_claim);
-  EXPECT_EQ(rejected_claim.error(), salias::Error::MessageTooLarge);
-  auto huge_claim = publisher.try_claim(std::numeric_limits<std::size_t>::max());
-  ASSERT_FALSE(huge_claim);
-  EXPECT_EQ(huge_claim.error(), salias::Error::MessageTooLarge);
-
-  std::array<std::byte, 32> exact_fit{};
-  ASSERT_TRUE(publisher.send(exact_fit));
-  auto largest = subscriber.try_recv();
-  ASSERT_TRUE(largest);
-  EXPECT_EQ(largest->payload.size(), exact_fit.size());
-  EXPECT_EQ(largest->sequence, 1u);
-  subscriber.release(*largest);
-
-  auto zero_frame = publisher.try_claim(0);
-  ASSERT_TRUE(zero_frame);
-  ASSERT_TRUE(publisher.commit(std::move(*zero_frame)));
-  auto claimed_empty_message = subscriber.try_recv();
-  ASSERT_TRUE(claimed_empty_message);
-  EXPECT_TRUE(claimed_empty_message->payload.empty());
-  subscriber.release(*claimed_empty_message);
-}
-
-TEST(ChannelApiTest, LatestMpmcFullWatermarkSupportsMaximumFramesAndPinnedRetry) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 100>;
-  auto created =
-      TypedChannel::create(config_for("latest-full-ring-frame"));
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-  std::array<std::byte, 4088> payload{};
-  payload.fill(std::byte{0xa5});
-  ASSERT_TRUE(publisher.send(payload));
-  auto held = subscriber.try_recv();
-  ASSERT_TRUE(held);
-  auto blocked = publisher.send(payload);
-  ASSERT_FALSE(blocked);
-  EXPECT_EQ(blocked.error(), salias::Error::BackPressured);
-  EXPECT_TRUE(std::ranges::equal(held->payload, payload));
-  subscriber.release(*held);
-
-  auto claim = publisher.try_claim(payload.size());
-  ASSERT_TRUE(claim);
-  std::memcpy(claim->payload().data(), payload.data(), payload.size());
-  EXPECT_FALSE(subscriber.try_recv());
-  ASSERT_TRUE(publisher.commit(std::move(*claim)));
-  auto message = subscriber.try_recv();
-  ASSERT_TRUE(message);
-  EXPECT_EQ(message->sequence, 1u);
-  EXPECT_TRUE(std::ranges::equal(message->payload, payload));
-  subscriber.release(*message);
-}
-
-TEST(ChannelApiTest, LatestMpmcEmptyAndMixedBatchesReportPartialProgress) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 1>;
-  auto created =
-      TypedChannel::create(config_for("latest-partial-batches"));
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-  auto no_messages = publisher.send_batch({});
-  ASSERT_TRUE(no_messages);
-  EXPECT_EQ(*no_messages, 0u);
-  const std::array<std::span<const std::byte>, 6> empty_messages{};
-  auto empty_batch = publisher.send_batch(empty_messages);
-  ASSERT_TRUE(empty_batch);
-  EXPECT_EQ(*empty_batch, 5u);
-  std::uint64_t sequence = 0;
-  EXPECT_EQ(subscriber.template poll<10>([&sequence](const salias::Message& message) noexcept {
-                              EXPECT_TRUE(message.payload.empty());
-                              EXPECT_EQ(message.sequence, sequence++);
-                            }),
-            5u);
-
-  const auto valid = encode(Payload{.sequence = 5});
-  const std::array<std::byte, 33> oversized{};
-  const std::array<std::span<const std::byte>, 2> invalid_uniform{oversized, oversized};
-  auto rejected = publisher.send_batch(invalid_uniform);
-  ASSERT_FALSE(rejected);
-  EXPECT_EQ(rejected.error(), salias::Error::MessageTooLarge);
-  const std::array<std::span<const std::byte>, 2> mixed{valid, oversized};
-  auto partial = publisher.send_batch(mixed);
-  ASSERT_TRUE(partial);
-  EXPECT_EQ(*partial, 1u);
-  auto message = subscriber.try_recv();
-  ASSERT_TRUE(message);
-  EXPECT_EQ(message->sequence, 5u);
-  EXPECT_EQ(decode(message->payload).sequence, 5u);
-  subscriber.release(*message);
-  EXPECT_FALSE(subscriber.try_recv());
-}
-
-TEST(ChannelApiTest, LatestMpmcBatchIsWatermarkBoundedAndWraps) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto created = TypedChannel::create(config_for("latest-batch-wrap"));
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  std::array<std::array<std::byte, sizeof(Payload)>, 200> storage{};
-  std::array<std::span<const std::byte>, 200> payloads{};
-  for (std::uint32_t index = 0; index < storage.size(); ++index) {
-    storage[index] = encode(Payload{.sequence = index});
-    payloads[index] = storage[index];
-  }
-
-  auto first_batch = publisher.send_batch(payloads);
-  ASSERT_TRUE(first_batch);
-  EXPECT_EQ(first_batch.value(), 128u);
-  for (std::uint32_t sequence = 0; sequence < 128; ++sequence) {
-    storage[sequence] = encode(Payload{.sequence = 128 + sequence});
-    payloads[sequence] = storage[sequence];
-  }
-  auto second_batch = publisher.send_batch(payloads);
-  ASSERT_TRUE(second_batch);
-  EXPECT_EQ(second_batch.value(), 128u);
-  for (std::uint32_t sequence = 0; sequence < 128; ++sequence) {
-    storage[sequence] = encode(Payload{.sequence = 256 + sequence});
-    payloads[sequence] = storage[sequence];
-  }
-  auto third_batch = publisher.send_batch(payloads);
-  ASSERT_TRUE(third_batch);
-  EXPECT_EQ(third_batch.value(), 128u);
-
-  std::uint32_t received = 0;
-  std::uint32_t expected_sequence = 256;
-  while (auto message = subscriber.try_recv()) {
-    EXPECT_EQ(decode(message->payload).sequence, expected_sequence++);
-    ++received;
-    subscriber.release(*message);
-  }
-  EXPECT_EQ(received, 128u);
-  EXPECT_EQ(expected_sequence, 384u);
-}
-
-TEST(ChannelApiTest, LatestMpmcEvictsMixedFramesOnFrameBoundariesAfterWrap) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto created =
-      TypedChannel::create(config_for("latest-mixed-frame-wrap"));
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  constexpr std::array<std::size_t, 6> payload_sizes{8, 9, 16, 31, 64, 127};
-  constexpr std::uint32_t kMessages = 256;
-  std::array<std::vector<std::byte>, kMessages> payloads{};
-  std::array<std::size_t, kMessages> frame_lengths{};
-  for (std::uint32_t sequence = 0; sequence < kMessages; ++sequence) {
-    const std::size_t size = payload_sizes[sequence % payload_sizes.size()];
-    payloads[sequence].resize(size);
-    std::memcpy(payloads[sequence].data(), &sequence, sizeof(sequence));
-    frame_lengths[sequence] = 8 + ((size + 7) & ~std::size_t{7});
-    ASSERT_TRUE(publisher.send(payloads[sequence])) << sequence;
-  }
-
-  constexpr std::size_t kRetentionBytes = 4096 / 2;
-  std::size_t retained_bytes = 0;
-  std::uint32_t expected_sequence = kMessages;
-  while (expected_sequence > 0 &&
-         retained_bytes + frame_lengths[expected_sequence - 1] <= kRetentionBytes) {
-    --expected_sequence;
-    retained_bytes += frame_lengths[expected_sequence];
-  }
-
-  std::uint32_t received = 0;
-  while (auto message = subscriber.try_recv()) {
-    ASSERT_GE(message->payload.size(), sizeof(std::uint32_t));
-    std::uint32_t sequence = 0;
-    std::memcpy(&sequence, message->payload.data(), sizeof(sequence));
-    EXPECT_EQ(sequence, expected_sequence++);
-    ++received;
-    subscriber.release(*message);
-  }
-  EXPECT_GT(received, 0u);
-  EXPECT_EQ(expected_sequence, kMessages);
-}
-
-TEST(ChannelApiTest, LatestMpmcKeepsFastAndSlowSubscribersIndependent) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-fast-slow-consumers");
-  config.num_consumers = 2;
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto fast_subscriber = channel.subscriber().value();
-  auto slow_subscriber = channel.subscriber().value();
-
-  for (std::uint32_t sequence = 0; sequence < 256; ++sequence) {
-    ASSERT_TRUE(publisher.send(encode(Payload{.sequence = sequence}))) << sequence;
-    auto message = fast_subscriber.try_recv();
-    ASSERT_TRUE(message) << sequence;
-    EXPECT_EQ(decode(message->payload).sequence, sequence);
-    fast_subscriber.release(*message);
-  }
-
-  auto latest = slow_subscriber.try_recv();
-  ASSERT_TRUE(latest);
-  EXPECT_EQ(decode(latest->payload).sequence, 128u);
-  slow_subscriber.release(*latest);
-
-  auto fast_empty = fast_subscriber.try_recv();
-  EXPECT_FALSE(fast_empty);
-}
-
-TEST(ChannelApiTest, LatestMpmcPinnedRingDoesNotBlockOtherProducers) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-independent-rings");
-  config.num_producers = 2;
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  std::array publishers{channel.publisher().value(), channel.publisher().value()};
-  auto subscriber = channel.subscriber().value();
-  ASSERT_TRUE(publishers[0].send(encode(Payload{})));
-  auto held = subscriber.try_recv();
-  ASSERT_TRUE(held);
-  for (std::uint32_t sequence = 1; sequence < 256; ++sequence) {
-    ASSERT_TRUE(publishers[0].send(encode(Payload{.sequence = sequence})));
-  }
-  EXPECT_FALSE(publishers[0].send(encode(Payload{.sequence = 256})));
-  ASSERT_TRUE(publishers[1].send(encode(Payload{.producer = 1})));
-  auto other = subscriber.try_recv();
-  ASSERT_TRUE(other);
-  EXPECT_EQ(other->producer_id, 1u);
-  EXPECT_EQ(decode(other->payload).producer, 1u);
-  subscriber.release(*other);
-  EXPECT_FALSE(publishers[0].send(encode(Payload{.sequence = 256})));
-  EXPECT_EQ(decode(held->payload).sequence, 0u);
-  subscriber.release(*held);
-  EXPECT_TRUE(publishers[0].send(encode(Payload{.sequence = 256})));
-}
-
-TEST(ChannelApiTest, LatestMpmcDestroyingOneSubscriberDoesNotReleaseAnotherLease) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-lease-lifetime");
-  config.num_consumers = 2;
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  std::optional first{channel.subscriber().value()};
-  std::optional second{channel.subscriber().value()};
-  ASSERT_TRUE(publisher.send(encode(Payload{})));
-  ASSERT_TRUE(first->try_recv());
-  auto second_message = second->try_recv();
-  ASSERT_TRUE(second_message);
-  for (std::uint32_t sequence = 1; sequence < 256; ++sequence) {
-    ASSERT_TRUE(publisher.send(encode(Payload{.sequence = sequence})));
-  }
-  first.reset();
-  EXPECT_FALSE(publisher.send(encode(Payload{.sequence = 256})));
-  EXPECT_EQ(decode(second_message->payload).sequence, 0u);
-  second.reset();
-  EXPECT_TRUE(publisher.send(encode(Payload{.sequence = 256})));
-
-  auto replacement = channel.subscriber();
-  ASSERT_TRUE(replacement);
-  ASSERT_TRUE(publisher.send(encode(Payload{.sequence = 257})));
-  auto latest = replacement->try_recv();
-  ASSERT_TRUE(latest);
-  EXPECT_EQ(decode(latest->payload).sequence, 257u);
-  replacement->release(*latest);
-}
-
-template <std::uint32_t Watermark>
-void check_latest_concurrent_delivery() {
-  using TypedChannel = salias::LatestMpmcChannel<4096, Watermark>;
-  constexpr std::uint32_t kProducers = 3;
-  constexpr std::uint32_t kMessages = 10000;
-  struct CheckedPayload {
-    std::uint32_t producer = 0;
-    std::uint32_t sequence = 0;
-    std::array<std::uint64_t, 7> checks{};
-  };
-  auto config = config_for("latest-concurrent-delivery");
-  config.num_producers = kProducers;
-  config.num_consumers = 2;
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  std::array publishers{channel.publisher().value(), channel.publisher().value(), channel.publisher().value()};
-  std::array subscribers{channel.subscriber().value(), channel.subscriber().value()};
-  std::atomic<bool> start{false};
-  std::atomic<bool> stop{false};
-  std::atomic<bool> failed{false};
-  std::atomic<std::uint32_t> producers_done{0};
-  std::atomic<std::uint32_t> consumers_done{0};
-  std::vector<std::thread> workers;
-  for (std::uint32_t producer = 0; producer < kProducers; ++producer) {
-    workers.emplace_back([&, producer] {
-      while (!start.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-      }
-      for (std::uint32_t sequence = 0;
-           sequence < kMessages && !stop.load(std::memory_order_relaxed);) {
-        CheckedPayload payload{.producer = producer, .sequence = sequence};
-        payload.checks.fill((std::uint64_t{sequence} << 32) | producer);
-        auto offered = publishers[producer].send(std::as_bytes(std::span{&payload, 1}));
-        if (offered) {
-          ++sequence;
-        } else if (offered.error() == salias::Error::BackPressured) {
-          std::this_thread::yield();
-        } else {
-          failed.store(true, std::memory_order_relaxed);
-          stop.store(true, std::memory_order_relaxed);
-        }
-      }
-      producers_done.fetch_add(1, std::memory_order_release);
-    });
-  }
-  for (std::size_t index = 0; index < subscribers.size(); ++index) {
-    workers.emplace_back([&, index] {
-      std::array<std::optional<std::uint32_t>, kProducers> last{};
-      const auto validate = [&](const salias::Message& message) noexcept {
-        CheckedPayload payload{};
-        bool valid = message.payload.size() == sizeof(payload);
-        if (valid) {
-          std::memcpy(&payload, message.payload.data(), sizeof(payload));
-          valid = payload.producer < kProducers && message.producer_id == payload.producer &&
-                  message.sequence == payload.sequence && payload.sequence < kMessages;
-        }
-        if (valid) {
-          const auto& previous = last[payload.producer];
-          valid = !previous || payload.sequence > *previous;
-          const auto expected = (std::uint64_t{payload.sequence} << 32) | payload.producer;
-          for (const auto check : payload.checks) {
-            valid = valid && check == expected;
-          }
-        }
-        // Give writers an opportunity to wrap while this payload is still borrowed.
-        if ((payload.sequence % 31) == 0) {
-          std::this_thread::yield();
-        }
-        CheckedPayload again{};
-        if (message.payload.size() == sizeof(again)) {
-          std::memcpy(&again, message.payload.data(), sizeof(again));
-          valid = valid && std::memcmp(&payload, &again, sizeof(payload)) == 0;
-        }
-        if (!valid) {
-          failed.store(true, std::memory_order_relaxed);
-          stop.store(true, std::memory_order_relaxed);
-        } else {
-          last[payload.producer] = payload.sequence;
-        }
-      };
-      while (!start.load(std::memory_order_acquire)) {
-        std::this_thread::yield();
-      }
-      while (!stop.load(std::memory_order_relaxed)) {
-        bool received = false;
-        if (index == 0) {
-          if (auto message = subscribers[index].try_recv()) {
-            validate(*message);
-            subscribers[index].release(*message);
-            received = true;
-          }
-        } else {
-          received = subscribers[index].template poll<7>(validate) != 0;
-        }
-        if (std::ranges::all_of(last, [&](const auto& sequence) {
-              return sequence && *sequence == kMessages - 1;
-            })) {
-          break;
-        }
-        if (!received) {
-          std::this_thread::yield();
-        }
-      }
-      consumers_done.fetch_add(1, std::memory_order_release);
-    });
-  }
-  start.store(true, std::memory_order_release);
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
-  while (consumers_done.load(std::memory_order_acquire) != subscribers.size() &&
-         !stop.load(std::memory_order_relaxed) && std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-  }
-  const bool completed = consumers_done.load(std::memory_order_acquire) == subscribers.size();
-  stop.store(true, std::memory_order_relaxed);
-  for (auto& worker : workers) {
-    worker.join();
-  }
-  EXPECT_TRUE(completed) << "LatestMpmc delivery did not finish before the deadline";
-  EXPECT_FALSE(failed.load(std::memory_order_relaxed));
-  EXPECT_EQ(producers_done.load(std::memory_order_acquire), kProducers);
-}
-
-TEST(ChannelApiTest, LatestMpmcConcurrentSingleAndBatchReadersSurviveWraparound) {
-  check_latest_concurrent_delivery<50>();
-  check_latest_concurrent_delivery<90>();
-  check_latest_concurrent_delivery<100>();
-}
-
-TEST(ChannelApiTest, LatestMpmcPollReleasesBatchLease) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-poll-release");
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-
-  for (std::uint32_t sequence = 0; sequence < 256; ++sequence) {
-    ASSERT_TRUE(publisher.send(encode(Payload{.sequence = sequence}))) << sequence;
-  }
-
-  std::uint32_t expected_sequence = 128;
-  EXPECT_EQ(subscriber.template poll<2>([&expected_sequence](const salias::Message& message) noexcept {
-                              EXPECT_EQ(decode(message.payload).sequence, expected_sequence++);
-                            }),
-            2u);
-  ASSERT_TRUE(publisher.send(encode(Payload{.sequence = 256})));
-}
-
-TEST(ChannelApiTest, LatestMpmcCallbackPollPinsWholeBatchUntilAllCallbacksFinish) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto created = TypedChannel::create(config_for("latest-callback-pin"));
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  auto subscriber = channel.subscriber().value();
-  for (std::uint32_t sequence = 0; sequence < 256; ++sequence) {
-    ASSERT_TRUE(publisher.send(encode(Payload{.sequence = sequence})));
-  }
-  struct Context {
-    salias::Publisher<salias::Mode::LatestMpmc>* publisher;
-    std::uint32_t callbacks = 0;
-    bool writes_ok = true;
-    bool blocked = false;
-  } context{.publisher = &publisher};
-  const auto callback = [&](const salias::Message& message) noexcept {
-    if (context.callbacks == 0) {
-      for (std::uint32_t sequence = 256; sequence < 384; ++sequence) {
-        context.writes_ok =
-            context.writes_ok &&
-            context.publisher->send(encode(Payload{.sequence = sequence})).has_value();
-      }
-      auto offered = context.publisher->send(encode(Payload{.sequence = 384}));
-      context.blocked = !offered && offered.error() == salias::Error::BackPressured;
-    }
-    EXPECT_EQ(decode(message.payload).sequence, 128u + context.callbacks);
-    ++context.callbacks;
-  };
-  EXPECT_EQ(subscriber.template poll<32>(callback), 32u);
-  EXPECT_TRUE(context.writes_ok);
-  EXPECT_TRUE(context.blocked);
-  EXPECT_EQ(context.callbacks, 32u);
-  EXPECT_TRUE(publisher.send(encode(Payload{.sequence = 384})));
-}
-
-TEST(ChannelApiTest, LatestMpmcSkipsOldMessagesAcrossProcesses) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-fork-subscriber");
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto owner = std::move(*created);
-
-  int ready_pipe[2]{};
-  int release_pipe[2]{};
-  ASSERT_EQ(::pipe(ready_pipe), 0);
-  ASSERT_EQ(::pipe(release_pipe), 0);
-
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    static_cast<void>(::close(ready_pipe[0]));
-    static_cast<void>(::close(release_pipe[1]));
-    auto connected = TypedChannel::connect(config.name);
-    if (!connected) {
-      ::_exit(10);
-    }
-    auto subscriber = connected->subscriber().value();
-    const char ready = 'r';
-    if (::write(ready_pipe[1], &ready, sizeof(ready)) != sizeof(ready)) {
-      ::_exit(11);
-    }
-    char release = 0;
-    if (::read(release_pipe[0], &release, sizeof(release)) != sizeof(release)) {
-      ::_exit(12);
-    }
-    auto message = wait_for_message(subscriber);
-    if (message.payload.empty() || decode(message.payload).sequence != 172u) {
-      ::_exit(13);
-    }
-    subscriber.release(message);
-    ::_exit(0);
-  }
-
-  static_cast<void>(::close(ready_pipe[1]));
-  static_cast<void>(::close(release_pipe[0]));
-  char ready = 0;
-  ASSERT_EQ(::read(ready_pipe[0], &ready, sizeof(ready)), static_cast<ssize_t>(sizeof(ready)));
-  ASSERT_EQ(ready, 'r');
-
-  auto publisher = owner.publisher().value();
-  bool all_published = true;
-  for (std::uint32_t sequence = 0; sequence < 300; ++sequence) {
-    if (!publisher.send(encode(Payload{.sequence = sequence}))) {
-      all_published = false;
-      break;
-    }
-  }
-
-  const char release = 'x';
-  const ssize_t release_bytes = ::write(release_pipe[1], &release, sizeof(release));
-  static_cast<void>(::close(ready_pipe[0]));
-  static_cast<void>(::close(release_pipe[1]));
-
-  int child_status = 0;
-  ASSERT_EQ(::waitpid(child, &child_status, 0), child);
-  EXPECT_TRUE(all_published);
-  EXPECT_EQ(release_bytes, static_cast<ssize_t>(sizeof(release)));
-  ASSERT_TRUE(WIFEXITED(child_status));
-  EXPECT_EQ(WEXITSTATUS(child_status), 0);
-}
-
-TEST(ChannelApiTest, LatestMpmcReclaimsLeaseFromExitedConsumer) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-dead-lease");
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto owner = std::move(*created);
-  auto publisher = owner.publisher().value();
-
-  int registered_pipe[2]{};
-  int acquired_pipe[2]{};
-  int exit_pipe[2]{};
-  ASSERT_EQ(::pipe(registered_pipe), 0);
-  ASSERT_EQ(::pipe(acquired_pipe), 0);
-  ASSERT_EQ(::pipe(exit_pipe), 0);
-
-  const pid_t child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    static_cast<void>(::close(registered_pipe[0]));
-    static_cast<void>(::close(acquired_pipe[0]));
-    static_cast<void>(::close(exit_pipe[1]));
-    auto connected = TypedChannel::connect(config.name);
-    if (!connected) {
-      ::_exit(10);
-    }
-    auto subscriber = connected->subscriber().value();
-    const char registered = 'r';
-    if (::write(registered_pipe[1], &registered, sizeof(registered)) != sizeof(registered)) {
-      ::_exit(11);
-    }
-    auto held = wait_for_message(subscriber);
-    if (held.payload.empty() || decode(held.payload).sequence != 0u) {
-      ::_exit(12);
-    }
-    const char acquired = 'a';
-    if (::write(acquired_pipe[1], &acquired, sizeof(acquired)) != sizeof(acquired)) {
-      ::_exit(13);
-    }
-    char exit = 0;
-    if (::read(exit_pipe[0], &exit, sizeof(exit)) != sizeof(exit)) {
-      ::_exit(14);
-    }
-    ::_exit(0);
-  }
-
-  static_cast<void>(::close(registered_pipe[1]));
-  static_cast<void>(::close(acquired_pipe[1]));
-  static_cast<void>(::close(exit_pipe[0]));
-  char registered = 0;
-  ASSERT_EQ(::read(registered_pipe[0], &registered, sizeof(registered)), static_cast<ssize_t>(sizeof(registered)));
-  ASSERT_EQ(registered, 'r');
-  static_cast<void>(::close(registered_pipe[0]));
-  ASSERT_TRUE(publisher.send(encode(Payload{.sequence = 0})));
-  char acquired = 0;
-  const ssize_t acquired_bytes = ::read(acquired_pipe[0], &acquired, sizeof(acquired));
-
-  bool acquired_lease = acquired_bytes == sizeof(acquired) && acquired == 'a';
-  std::uint32_t resume_sequence = 1;
-  bool blocked_by_lease = false;
-  for (; acquired_lease && resume_sequence < 256; ++resume_sequence) {
-    auto offered = publisher.send(encode(Payload{.sequence = resume_sequence}));
-    if (!offered) {
-      blocked_by_lease = offered.error() == salias::Error::BackPressured;
-      break;
-    }
-  }
-  if (acquired_lease && !blocked_by_lease) {
-    auto offered = publisher.send(encode(Payload{.sequence = resume_sequence}));
-    blocked_by_lease = !offered && offered.error() == salias::Error::BackPressured;
-  }
-
-  const char exit = 'x';
-  const ssize_t exit_bytes = ::write(exit_pipe[1], &exit, sizeof(exit));
-  static_cast<void>(::close(acquired_pipe[0]));
-  static_cast<void>(::close(exit_pipe[1]));
-
-#if defined(__linux__)
-  siginfo_t child_info{};
-  ASSERT_EQ(::waitid(P_PID, static_cast<id_t>(child), &child_info, WEXITED | WNOWAIT), 0);
-  ASSERT_EQ(child_info.si_code, CLD_EXITED);
-  ASSERT_EQ(child_info.si_status, 0);
-#else
-  int child_status = 0;
-  ASSERT_EQ(::waitpid(child, &child_status, 0), child);
-  ASSERT_TRUE(WIFEXITED(child_status));
-  ASSERT_EQ(WEXITSTATUS(child_status), 0);
-#endif
-  EXPECT_EQ(exit_bytes, static_cast<ssize_t>(sizeof(exit)));
-  EXPECT_TRUE(acquired_lease);
-  EXPECT_TRUE(blocked_by_lease);
-  EXPECT_EQ(owner.connected_consumer_count(), 0u);
-
-  auto replacement = owner.subscriber();
-  ASSERT_TRUE(replacement);
-  EXPECT_EQ(owner.connected_consumer_count(), 1u);
-  auto resumed = publisher.send(encode(Payload{.sequence = resume_sequence}));
-  ASSERT_TRUE(resumed);
-  auto next = replacement->try_recv();
-  ASSERT_TRUE(next);
-  EXPECT_EQ(decode(next->payload).sequence, resume_sequence);
-  replacement->release(*next);
-#if defined(__linux__)
-  int child_status = 0;
-  ASSERT_EQ(::waitpid(child, &child_status, 0), child);
-  ASSERT_TRUE(WIFEXITED(child_status));
-  EXPECT_EQ(WEXITSTATUS(child_status), 0);
-#endif
-}
-
-TEST(ChannelApiTest, LatestMpmcReclaimsLeaseAfterConsumerIsKilled) {
-  using TypedChannel = salias::LatestMpmcChannel<4096, 50>;
-  auto config = config_for("latest-killed-consumer");
-  auto created = TypedChannel::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-  auto publisher = channel.publisher().value();
-  int registered_pipe[2]{};
-  int acquired_pipe[2]{};
-  ASSERT_EQ(::pipe(registered_pipe), 0);
-  ASSERT_EQ(::pipe(acquired_pipe), 0);
-  const auto child = ::fork();
-  ASSERT_GE(child, 0);
-  if (child == 0) {
-    static_cast<void>(::close(registered_pipe[0]));
-    static_cast<void>(::close(acquired_pipe[0]));
-    auto connected = TypedChannel::connect(config.name);
-    if (!connected) {
-      ::_exit(10);
-    }
-    auto subscriber = connected->subscriber().value();
-    const char registered = 'r';
-    if (::write(registered_pipe[1], &registered, sizeof(registered)) != sizeof(registered)) {
-      ::_exit(11);
-    }
-    const auto held = wait_for_message(subscriber);
-    if (held.payload.empty() || decode(held.payload).sequence != 0u) {
-      ::_exit(12);
-    }
-    const char acquired = 'a';
-    if (::write(acquired_pipe[1], &acquired, sizeof(acquired)) != sizeof(acquired)) {
-      ::_exit(13);
-    }
-    for (;;) {
-      ::pause();
-    }
-  }
-  static_cast<void>(::close(registered_pipe[1]));
-  static_cast<void>(::close(acquired_pipe[1]));
-  char registered = 0;
-  const auto registered_bytes = ::read(registered_pipe[0], &registered, sizeof(registered));
-  static_cast<void>(::close(registered_pipe[0]));
-  ASSERT_EQ(registered_bytes, static_cast<ssize_t>(sizeof(registered)));
-  ASSERT_EQ(registered, 'r');
-  ASSERT_TRUE(publisher.send(encode(Payload{})));
-  char acquired = 0;
-  const auto acquired_bytes = ::read(acquired_pipe[0], &acquired, sizeof(acquired));
-  static_cast<void>(::close(acquired_pipe[0]));
-  bool acquired_lease = acquired_bytes == sizeof(acquired) && acquired == 'a';
-  std::uint32_t resume_sequence = 1;
-  bool blocked_by_lease = false;
-  for (; acquired_lease && resume_sequence < 256; ++resume_sequence) {
-    auto offered = publisher.send(encode(Payload{.sequence = resume_sequence}));
-    if (!offered) {
-      blocked_by_lease = offered.error() == salias::Error::BackPressured;
-      break;
-    }
-  }
-  auto blocked = publisher.send(encode(Payload{.sequence = resume_sequence}));
-  blocked_by_lease = !blocked && blocked.error() == salias::Error::BackPressured;
-  const auto killed = ::kill(child, SIGKILL);
-  int status = 0;
-  const auto waited = ::waitpid(child, &status, 0);
-  ASSERT_EQ(killed, 0);
-  ASSERT_EQ(waited, child);
-  ASSERT_TRUE(WIFSIGNALED(status));
-  EXPECT_EQ(WTERMSIG(status), SIGKILL);
-  EXPECT_TRUE(acquired_lease);
-  EXPECT_TRUE(blocked_by_lease);
-  ASSERT_FALSE(blocked);
-  EXPECT_EQ(blocked.error(), salias::Error::BackPressured);
-  EXPECT_EQ(channel.connected_consumer_count(), 0u);
-  auto replacement = channel.subscriber();
-  ASSERT_TRUE(replacement);
-  EXPECT_TRUE(publisher.send(encode(Payload{.sequence = resume_sequence})));
-  auto next = replacement->try_recv();
-  ASSERT_TRUE(next);
-  EXPECT_EQ(decode(next->payload).sequence, resume_sequence);
-  replacement->release(*next);
-}
-
 /// @brief 验证非法的 producer/consumer 数量会被拒绝：零 producer、
 ///   单消费者模式（OrderedMpsc）配置多消费者、fanout 消费者超上限。
 TEST(ChannelApiTest, RejectsInvalidProducerAndConsumerCounts) {
@@ -2865,30 +1740,6 @@ TEST(ChannelApiTest, RejectsInvalidProducerAndConsumerCounts) {
   auto too_many_consumers = salias::Channel<salias::Mode::FifoMpmc>::create(fanout_config);
   ASSERT_FALSE(too_many_consumers);
   EXPECT_EQ(too_many_consumers.error(), salias::Error::BadConfig);
-}
-
-template <class ChannelType>
-concept HasPolicyChoice = requires(ChannelType& channel) {
-  channel.subscriber(salias::SubscriptionPolicy::DropOldest);
-};
-
-TEST(ChannelApiTest, DropOldestSubscriberPolicyIsRestrictedToLatestMpmc) {
-  auto config = config_for("drop-oldest-policy-invalid-mode");
-  auto created = salias::Channel<salias::Mode::FifoMpmc>::create(config);
-  ASSERT_TRUE(created);
-  auto channel = std::move(*created);
-
-  static_assert(!HasPolicyChoice<decltype(channel)>);
-  EXPECT_EQ(channel.connected_consumer_count(), 0u);
-  EXPECT_TRUE(channel.subscriber());
-
-  auto latest_config = config_for("drop-oldest-policy-invalid-value");
-  auto latest = salias::LatestMpmcChannel<4096>::create(latest_config);
-  ASSERT_TRUE(latest);
-  auto invalid = latest->subscriber(static_cast<salias::SubscriptionPolicy>(99));
-  ASSERT_FALSE(invalid);
-  EXPECT_EQ(invalid.error(), salias::Error::BadConfig);
-  EXPECT_EQ(latest->connected_consumer_count(), 0u);
 }
 
 /// @brief 验证订阅槽位耗尽可显式报告，且最后一个端点副本销毁后可复用。

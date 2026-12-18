@@ -1,4 +1,4 @@
-# salias v7.0.0 公共接口
+# salias 公共接口
 
 应用包含 `<salias/salias.hpp>` 或在 C++23 翻译单元使用 `import salias;`。
 [可运行入门程序](../README.md)和[迁移表](migration/channel-api-convergence.md)分别覆盖首次接入和升级。
@@ -9,7 +9,7 @@
 |---|---|---|
 | `Channel<Mode, Schema>` | `create({.name = "orders"})` | v16、模式、类型、容量、窗口、发布协议 |
 | `FixedChannel<Topology, Schema, Slots, Producers, Consumers>` | `create("ticks")`，可传第二个参数 `HugePage` | 固定控制段 v1、槽布局、参与者数量、类型 |
-| `LatestMpmcChannel<Bytes, Watermark, Schema>` | `create({.name = "recent"})` | v16、类型、容量、水位 |
+| `LatestChannel<LatestTopology, Schema, Capacity, Producers>` | `create("recent")`，可传 `HugePage` | Latest v1、拓扑、类型、容量、发布者数 |
 
 三者都用 `connect(name)` 连接。名称为 1 至 128 个 ASCII 字母、数字或 `-_.`。
 创建者独占名称，最后一个持有创建方状态的对象销毁时移除名称。连接端只解除本地映射。
@@ -19,14 +19,14 @@
 `create`、`connect`、`publisher()` 和 `subscriber()` 都返回 `salias::Result<T>`，
 即 `std::expected<T, salias::Error>`。直接检查结果即可。常见错误包括
 `BadConfig`、`VersionMismatch`、`SchemaMismatch`、`PlatformFail`、`OutOfMemory`、
-`NoPublisherSlots` 和 `NoSubscriberSlots`。通用和 Latest 通道可用
+`NoPublisherSlots` 和 `NoSubscriberSlots`。通用通道可用
 `connected_consumer_count()` 查询当前进程身份仍有效的注册数量。
 
-- 通用和 Latest 的发布槽数为 1 至 16，订阅槽数为 1 至 8。MPSC 只能有一个订阅槽。
+- 通用通道的发布槽数为 1 至 16，订阅槽数为 1 至 8。SPSC 和 MPSC 只能有一个订阅槽。
   端点副本共享同一个槽和游标，每个端点及其副本须串行使用。多个并行写者应各申请一次。
   最后一个副本销毁时归还订阅槽，正常完成全部提交后也归还发布槽。进程异常退出时，不能假定
   发布槽或全序缺口会自动恢复。若写者留下未提交预留，需协调所有进程重建通道。
-- 新订阅从注册时的预留尾开始，跳过此前已预留的消息。不要通过反复新建订阅端轮询。
+- 通用通道的新订阅从注册时的预留尾开始，跳过此前已预留的消息。不要通过反复新建订阅端轮询。
   新发布者取得已归还的环后延续序号。跨进程切换写者时，即使对端很早就已连接，也从最新进度继续。
 - 固定槽端点只可移动。每个索引由一个执行线程独占，参与者在发送前全部就位。
   单一参与者省略索引，多参与者用从 0 开始的索引，例如 `publisher(1)`。
@@ -35,31 +35,32 @@
 
 ## 排序、窗口与发布协议
 
+`FifoSpsc` 和 `FifoSpmc` 要求 `num_producers = 1`，分别用于单订阅者和多订阅者。
 `FifoMpsc` 和 `FifoMpmc` 在每个发布者内按预留顺序交付。
 `OrderedMpsc` 和 `OrderedMpmc` 按跨发布者的全局预留序号交付，遇到较早缺口会停下。
 多订阅者独立接收全量，可靠通道按最慢读者的进度释放空间。没有活跃订阅者时也不承诺无限写入。
 
 | `Config` 字段 | 默认 | 适用范围与限制 |
 |---|---|---|
-| `name` | 空，必须提供 | 通用和 Latest 的名称 |
-| `capacity` | 1 MiB | 通用通道每环字节数，2 的幂且为系统页大小的整数倍。Latest 取模板容量 |
-| `num_producers`、`num_consumers` | 各 1 | 通用和 Latest 的发布槽和订阅槽数 |
+| `name` | 空，必须提供 | 通用通道的名称 |
+| `capacity` | 1 MiB | 通用通道每环字节数，2 的幂且为系统页大小的整数倍 |
+| `num_producers`、`num_consumers` | 各 1 | 通用通道的发布槽和订阅槽数 |
 | `huge` | `HugePage::None` | Linux 的 `Size2MB`、`Size1GB` 要求相应的页资源和对齐。目录由 `SALIAS_HUGETLBFS_DIR` 指定 |
-| `profile` | `Profile::Throughput` | 通用可靠通道可改为 `Profile::LowLatency`。Latest 只接受默认值 |
-| `publication_window` | 0 | 通用通道取协议默认窗口。Latest 只接受 0 |
-| `publication_window_messages` | 0，不额外限制 | 可靠通道按每环在途条数背压，Latest 限制每环保留条数 |
+| `profile` | `Profile::Throughput` | 通用可靠通道可改为 `Profile::LowLatency` |
+| `publication_window` | 0 | 通用通道取协议默认窗口 |
+| `publication_window_messages` | 0，不额外限制 | 可靠通道按每环在途条数背压 |
 
 `Throughput` 按连续提交的尾位置批量读取，默认窗口为整环。`LowLatency` 以原子帧头标记可见性，
-每环留 8 B 的停止标记，默认窗口为 `min(8192, capacity - 8)`，显式设置也必须留出这 8 B。
+每环留 8 B 的停止标记，默认窗口为 `min(256 KiB, capacity - 8)`，显式设置也必须留出这 8 B。
 连接方自动采用创建者的选择，可用 `profile()` 和 `publication_window()` 查看。
 字节和条数上限同时生效。全序模式还会拒绝能使其他环领先完整 24 位序号周期的窗口。
 
 普通帧大小为 `8 + align_up(payload_size, 8)` 字节，带有效期的帧另加 8 字节。
-例如默认低延迟窗口中，普通正文最多 8,184 B，带有效期时最多 8,176 B。
+例如默认 1 MiB 环的低延迟窗口中，普通正文最多 262,136 B，带有效期时最多 262,128 B。
 类型化通道创建时必须至少能容纳一条普通消息。超过单帧上限会返回 `MessageTooLarge`，
 可恢复的空间不足返回 `BackPressured`。固定槽的容量单位是每个发布者的槽数，至少 2 个并且为 2 的幂。
 
-## 发送与借用
+## 可靠通道的发送与借用
 
 - `send(value)` 复制一次对象表示，`send(bytes)` 发送字节内容，包括空消息。成功返回
   `Result<void>`。原始字节通道可以用 `send_batch(views)` 发送一组只读字节视图。
@@ -73,7 +74,7 @@
   固定槽每个端点最多一份待提交预留。通用通道乱序提交只公开连续前缀。
 - 正文视图不可跨越提交或回调返回。发布端必须覆盖手动预留的完整生命周期。
   遗弃预留会阻塞后续交付，通用预留在调试构建中还会触发断言。
-- 通用与 Latest 支持 `send_for`、`try_claim_for`，变长通道还支持
+- 通用通道支持 `send_for`、`try_claim_for`，变长通道还支持
   `send_batch_for`。最后一个参数是 `std::chrono::nanoseconds`。负值返回
   `BadConfig`，零值立即过期。截止时间从调用开始计算，预留后的填写时间也包括在内。
   批次共享一个截止时间，订阅端自动跳过过期消息并累加 `expired_messages()`。
@@ -120,11 +121,11 @@ int main() {
 `Quotes::create({.name = "quotes-demo", .profile = salias::Profile::LowLatency})`。
 连接方仍使用 `Quotes::connect("quotes-demo")`。两端通过 `ch->profile()` 查看实际协议。
 
-## 接收与轮询
+## 可靠通道的接收与轮询
 
 | 写法 | 每块上限 | 一次调用的总上限 |
 |---|---:|---:|
-| `poll(handler)` | Throughput、Latest、固定槽 32，LowLatency 8 | 与块上限相同 |
+| `poll(handler)` | Throughput、固定槽 32，LowLatency 8 | 与块上限相同 |
 | `poll<8>(handler)` | 8 | 8 |
 | `poll<8, 64>(handler)` | 8 | 64 |
 | `poll<1>(handler)` | 1 | 1 |
@@ -136,7 +137,7 @@ int main() {
 
 `try_recv_copy()` 返回 `Result<std::optional<T>>`。成功但为空表示当前没有消息。
 字节通道用 `try_recv_copy<T>()`，长度不符时消费这条消息并返回 `PayloadSizeMismatch`。
-通用和 Latest 另有阻塞的 `recv_copy()`。字节通道可以用 `try_recv()` 或阻塞的 `recv()`
+通用通道另有阻塞的 `recv_copy()`。字节通道可以用 `try_recv()` 或阻塞的 `recv()`
 借用消息，处理完调用 `release(*message)`。阻塞接收内部先自旋再等待通知，没有应用级超时，
 需要退出条件时使用非阻塞接口。固定槽只返回本地值。
 
@@ -147,11 +148,50 @@ int main() {
 同尺寸字段含义改变时也要增加版本。类型化发送只接受声明的类型，不能用隐式数值转换。
 变长通道与类型化通道不能混连。
 
-Latest 每个环以容量百分比保留最近消息，默认水位为 90%。`subscriber()` 默认使用
-`DropOldest`，允许淘汰已落后的数据。`subscriber(SubscriptionPolicy::Reliable)` 保护未读消息。
-未释放的借用会暂时阻止写者覆盖该区间。一个环有借用时，仍可从其他环读取。
+### Latest 的订阅、跳读与复制
 
-变长 Latest 的 `try_recv_checked()` 和类型化 Latest 的 `try_recv_copy()` 在发现淘汰时
-先返回一次 `Lagged`，下次重试从保留起点读取。`lagged_messages()` 统计被淘汰数量。
-`skip_to_latest(producer_id)` 将指定环推进到最新可见消息之前，默认索引 0，保留该条供下次读取。
-`skipped_messages()` 统计主动跳过的条数。可靠订阅者不允许主动跳读。
+`LatestChannel<LatestTopology, Schema, Capacity, Producers>` 的 `create(name)` 获取读写映射，
+`connect(name)` 用 `O_RDONLY` 打开控制段和数据段，以 `PROT_READ` 映射。只读端申请发布者返回
+`BadConfig`。远端写者用 `connect(name, OpenMode::ReadWrite)`。
+
+- `Spsc`、`Spmc` 调 `publisher()`。`Mpsc`、`Mpmc` 默认有两个写者，调用 `publisher(index)`，
+  `index` 从 0 开始。每条发布环只允许一个写端，重复申请返回 `NoPublisherSlots`。正常析构后可以接替。
+  发布进程异常退出可能留下占用的写端，需要协调重建通道。
+- 四种拓扑均可动态调用 `subscriber()`。创建时从各环的已提交尾开始，后续在各环间轮转。
+  读者的游标和计数器属于本地端点，写者无须等待慢读者。端点只可移动，由单线程串行使用。
+- 定长 `Capacity` 是每环槽数，至少 2 且为 2 的幂。`send(value)` 发布，`try_recv_copy()` 返回本地值。
+  发生覆盖或复制期间序号改变时，读取返回 `Error::Lagged`，跳到最新完整消息并保留该条未读。
+- `RawPayloadSchema` 的容量按字节计，须为 2 的幂并按系统页和指定大页对齐。`send(bytes)` 支持空消息。
+  帧长为 `8 + align_up(size, 8)`。单帧超过容量的 90% 返回 `MessageTooLarge`。
+  写入将突破 90% 时按完整帧批量淘汰至约 80%，至少保留新帧。失步时从最早保留帧恢复。
+- `try_recv_copy(buffer)` 返回 `Result<std::optional<std::size_t>>`，空值表示暂无消息，长度 0 表示空帧。
+  目标空间不足返回 `PayloadSizeMismatch`，可用更大的缓冲区重试。只使用成功返回的有效字节。
+- `poll<N>(handler)` 或变长的 `poll<N>(buffer, handler)` 最多交付 N 条，默认 32。处理器须为 `noexcept`，
+  分别接收 `const T&` 或 `std::span<const std::byte>`。变长回调复用调用方的缓冲区。
+- `lagged_messages()` 累计因失步未交付的条数。`skip_to_latest()` 将各环推进到最后一条未读消息，
+  可传索引只处理一个环。返回本次总推进条数，已淘汰部分计入 `lagged_messages()`，主动跳过的部分计入
+  `skipped_messages()`。`lagged_messages(index)` 查询单环。
+- `try_claim()` 和 `try_publish(writer)` 使用写端本地缓冲，变长版本在首参数传正文长度。
+  每端点同时最多一份预留，`commit` 用原子字复制到共享区，销毁未提交的预留即取消。
+
+```cpp
+#include <algorithm>
+#include <array>
+#include <span>
+#include <salias/salias.hpp>
+
+int main() {
+  using Stream = salias::LatestChannel<salias::LatestTopology::Spmc,
+                                       salias::RawPayloadSchema, 65536>;
+  auto owner = Stream::create("samples").value();
+  auto connection = Stream::connect("samples").value();
+  auto reader = connection.subscriber().value();
+  auto writer = owner.publisher().value();
+  std::array<std::byte, 3> sample{std::byte{1}, std::byte{2}, std::byte{3}};
+  writer.send(sample).value();
+  std::array<std::byte, 128> buffer;
+  auto received = reader.try_recv_copy(buffer);
+  if (!received || !*received) return 1;
+  return std::ranges::equal(std::span(buffer).first(**received), sample) ? 0 : 2;
+}
+```

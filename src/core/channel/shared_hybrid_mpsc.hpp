@@ -14,8 +14,6 @@
  */
 #pragma once
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -25,6 +23,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -52,8 +51,6 @@ inline constexpr std::uint64_t kInitializing = 2;
 inline constexpr std::uint64_t kActive = 3;
 inline constexpr std::uint64_t kReleasing = 4;
 inline constexpr std::uint64_t kReclaiming = 5;
-inline constexpr std::uint32_t kReliablePolicy = 0;
-inline constexpr std::uint32_t kDropOldestPolicy = 1;
 inline constexpr std::uint64_t kPidShift = 3;
 inline constexpr std::uint64_t kGenerationShift = 35;
 inline constexpr std::uint64_t kGenerationMask = (std::uint64_t{1} << 29) - 1;
@@ -82,9 +79,11 @@ inline constexpr std::uint32_t process_id(std::uint64_t token) noexcept {
  *          分别由各自线程独占使用，不可跨线程共享；底层位置字以原子操作保证可见性。
  * @tparam Ordering 投递顺序策略，默认 Ordered。
  * @tparam Wait 等待策略类型，需满足 wait::WaitStrategy 概念，默认 SpinPause。
+ * @tparam SingleProducer 内联单条发布环及其读位置，FIFO 扫描上限编译期固定为 1。
+ * @tparam SingleConsumer 单订阅槽，直接读取该槽的进度。
  */
 template <Order Ordering = Order::Ordered, wait::WaitStrategy Wait = wait::SpinPause,
-          bool DropOldest = false>
+          bool SingleProducer = false, bool SingleConsumer = false>
 class SharedHybridMpscChannel {
  public:
   enum class WaitTicketState { Armed, Consumed, Invalid };
@@ -108,13 +107,11 @@ class SharedHybridMpscChannel {
     std::uint32_t* num_producers = nullptr;      ///< producer 总数(只读)。
     std::uint32_t* num_consumers = nullptr;      ///< consumer 总数(只读)。
     bool (*is_process_alive)(std::uint32_t,
-                             std::uint64_t) noexcept = nullptr;  ///< 覆盖 lease 前的进程存活检查。
+                             std::uint64_t) noexcept = nullptr;  ///< 背压时检查订阅进程存活。
     // 发布流控窗口（字节，0 表示满环）。常量配置，创建/连接时从命名控制块复制得到。
     std::uint64_t publication_window = 0;
     // 每个 producer ring 的消息数窗口；0 表示不启用。
     std::uint64_t publication_window_messages = 0;
-    /// 丢旧模式的最大保留字节数；0 表示该策略未启用。
-    std::uint64_t retention_capacity = 0;
     bool publish_in_header = false;  ///< 只有可靠通道可以通过原子帧头发布。
   };
 
@@ -126,17 +123,12 @@ class SharedHybridMpscChannel {
   struct ConsumerSharedState {
     std::uint64_t* position = nullptr;  ///< consumer 消费进度(字节位置，单调递增)。
     std::uint64_t* sequence = nullptr;  ///< consumer 期望的下一序列号。
-    std::uint64_t* lease_start = nullptr;  ///< 当前借用 payload 的起点；UINT64_MAX 表示未借用。
-    std::uint64_t* lease_end = nullptr;         ///< 当前借用 payload 的末端。
     std::uint64_t* message_sequence = nullptr;  ///< consumer 已消费消息数(per producer)。
     std::uint32_t* process_id = nullptr;        ///< 注册该 consumer 的进程 ID。
     std::uint64_t* process_start = nullptr;     ///< 进程启动标识，用于识别 PID 复用。
-    std::uint32_t* delivery_policy = nullptr;   ///< 该订阅槽的交付策略。
     std::uint64_t* registration_state = nullptr;  ///< 注册代际与阶段。
     std::uint64_t* notification_ticket = nullptr;  ///< Adaptive one-shot token。
     std::uint64_t* cursor_generation = nullptr;   ///< 游标所属注册代际。
-    std::uint64_t* lagged_messages = nullptr;  ///< 该 consumer 在此 ring 观测到的丢旧数。
-    std::uint64_t* skipped_messages = nullptr;  ///< 该 consumer 在此 ring 主动跳过数。
   };
 
   /**
@@ -153,11 +145,9 @@ class SharedHybridMpscChannel {
     std::uint32_t* claim_active = nullptr;          ///< claim reservation 临界区标志。
     std::uint32_t* producer_pid = nullptr;  ///< producer 进程 ID，用于回收死亡 claim。
     std::uint64_t* producer_process_start = nullptr;  ///< producer 进程启动标识。
-    std::uint64_t* retained_position = nullptr;  ///< 丢旧模式下最早保留帧的位置。
-    std::uint64_t* retention_intent = nullptr;  ///< 本次计划淘汰到的位置；UINT64_MAX 表示无计划。
     std::uint64_t* reservation_message_sequence = nullptr;  ///< producer 已预留消息数。
-    std::uint64_t* retained_message_sequence = nullptr;  ///< 最早保留帧对应的消息数。
-    std::vector<ConsumerSharedState> consumers;  ///< 所有 consumer 对本 ring 的进度字。
+    std::conditional_t<SingleConsumer, std::array<ConsumerSharedState, 1>,
+                       std::vector<ConsumerSharedState>> consumers;
   };
 
   using SendResult = std::expected<void, channel::PublishError>;
@@ -183,12 +173,12 @@ class SharedHybridMpscChannel {
                   }) {
       wait_.bind(control_.notification_enabled);
     }
-    producer_rings_.reserve(rings.size());
-    for (std::size_t i = 0; i < rings.size(); ++i) {
-      producer_rings_.push_back(ProducerRing{
+    if constexpr (!SingleProducer) producer_rings_.resize(rings.size());
+    for (std::size_t i = 0; i < producer_rings_.size(); ++i) {
+      producer_rings_[i] = ProducerRing{
           .ring = std::move(rings[i]),
           .shared = std::move(producer_states[i]),
-      });
+      };
     }
   }
 
@@ -366,25 +356,6 @@ class SharedHybridMpscChannel {
     std::uint64_t message_sequence = 0;  ///< 已预留消息数(per producer)，独立于排序序列号。
   };
 
-  // Only the ring's producer writes this intent; readers publish a lease before checking it.
-  class RetentionIntentGuard {
-   public:
-    RetentionIntentGuard(std::uint64_t* intent, std::uint64_t retained) noexcept : intent_(intent) {
-      std::atomic_ref<std::uint64_t>(*intent_).store(retained, std::memory_order_seq_cst);
-    }
-
-    ~RetentionIntentGuard() noexcept {
-      std::atomic_ref<std::uint64_t>(*intent_).store(std::numeric_limits<std::uint64_t>::max(),
-                                                     std::memory_order_seq_cst);
-    }
-
-    RetentionIntentGuard(const RetentionIntentGuard&) = delete;
-    RetentionIntentGuard& operator=(const RetentionIntentGuard&) = delete;
-
-   private:
-    std::uint64_t* intent_;
-  };
-
   class ClaimReservationGuard {
    public:
     /**
@@ -501,17 +472,16 @@ class SharedHybridMpscChannel {
                                  std::uint64_t* ConsumerSharedState::*cursor,
                                  std::uint64_t tail, std::size_t window,
                                  std::size_t need) const noexcept {
-    auto minimum = std::numeric_limits<std::uint64_t>::max();
-    for (const auto& reader : producer.shared.consumers) {
+    constexpr auto inactive = std::numeric_limits<std::uint64_t>::max();
+    const auto progress_of = [&](const ConsumerSharedState& reader) -> std::uint64_t {
       auto* registration = reader.registration_state;
       auto* value = reader.*cursor;
       if (registration == nullptr) {
         if (!value) return 0;
-        minimum = std::min(minimum, std::atomic_ref(*value).load(std::memory_order_acquire));
-        continue;
+        return std::atomic_ref(*value).load(std::memory_order_acquire);
       }
       const auto state = std::atomic_ref(*registration).load(std::memory_order_acquire);
-      if ((state & consumer_registration::kPhaseMask) != consumer_registration::kActive) continue;
+      if ((state & consumer_registration::kPhaseMask) != consumer_registration::kActive) return inactive;
       if (!value || !reader.cursor_generation ||
           consumer_registration::generation(state) !=
               std::atomic_ref(*reader.cursor_generation).load(std::memory_order_acquire)) {
@@ -539,9 +509,18 @@ class SharedHybridMpscChannel {
       }
       // 即使探测到退出，也要防止把复用同一槽位的新订阅者一起跳过。
       if (std::atomic_ref(*registration).load(std::memory_order_acquire) != state) return 0;
-      if (alive) minimum = std::min(minimum, head);
+      return alive ? head : inactive;
+    };
+    if constexpr (SingleConsumer) {
+      const auto head = progress_of(producer.shared.consumers.front());
+      return head == inactive ? 0 : head;
+    } else {
+      auto minimum = inactive;
+      for (const auto& reader : producer.shared.consumers) {
+        minimum = std::min(minimum, progress_of(reader));
+      }
+      return minimum == inactive ? 0 : minimum;
     }
-    return minimum == std::numeric_limits<std::uint64_t>::max() ? 0 : minimum;
   }
 
   std::uint64_t minimum_consumer_position(const ProducerRing& producer, std::uint64_t tail,
@@ -553,111 +532,6 @@ class SharedHybridMpscChannel {
   std::uint64_t minimum_consumer_message_sequence(const ProducerRing& producer) const noexcept {
     return minimum_progress(producer, &ConsumerSharedState::message_sequence,
                             producer.message_sequence, control_.publication_window_messages, 1);
-  }
-
-  bool reliable_consumers_allow_retention(const ProducerRing& producer,
-                                          std::uint64_t retained_position,
-                                          std::uint64_t retained_messages, bool check_position,
-                                          bool check_messages) const noexcept {
-    for (const auto& consumer : producer.shared.consumers) {
-      if (consumer.delivery_policy == nullptr) {
-        continue;
-      }
-      const auto state = consumer.registration_state == nullptr
-                             ? consumer_registration::kActive
-                             : std::atomic_ref<std::uint64_t>(*consumer.registration_state)
-                                   .load(std::memory_order_acquire);
-      if ((state & consumer_registration::kPhaseMask) != consumer_registration::kActive ||
-          std::atomic_ref<std::uint32_t>(*consumer.delivery_policy)
-                  .load(std::memory_order_relaxed) == consumer_registration::kDropOldestPolicy) {
-        continue;
-      }
-      if (consumer.registration_state != nullptr &&
-          (consumer.cursor_generation == nullptr ||
-           consumer_registration::generation(state) !=
-               std::atomic_ref<std::uint64_t>(*consumer.cursor_generation)
-                   .load(std::memory_order_acquire))) {
-        return false;
-      }
-      if ((check_position && consumer.position == nullptr) ||
-          (check_messages && consumer.message_sequence == nullptr)) {
-        return false;
-      }
-      const bool blocked =
-          (check_position &&
-           std::atomic_ref<std::uint64_t>(*consumer.position).load(std::memory_order_acquire) <
-               retained_position) ||
-          (check_messages && std::atomic_ref<std::uint64_t>(*consumer.message_sequence)
-                                     .load(std::memory_order_acquire) < retained_messages);
-      bool alive = true;
-      if (blocked && control_.is_process_alive != nullptr && consumer.process_id != nullptr &&
-          consumer.process_start != nullptr) {
-        alive = control_.is_process_alive(
-            std::atomic_ref<std::uint32_t>(*consumer.process_id).load(std::memory_order_relaxed),
-            std::atomic_ref<std::uint64_t>(*consumer.process_start)
-                .load(std::memory_order_relaxed));
-      }
-      if (consumer.registration_state != nullptr &&
-          std::atomic_ref<std::uint64_t>(*consumer.registration_state)
-                  .load(std::memory_order_acquire) != state) {
-        return false;
-      }
-      if (blocked && alive) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  static constexpr std::uint64_t kNoLease = std::numeric_limits<std::uint64_t>::max();
-
-  /// @brief 判断两个逻辑区间映射到环后是否覆盖同一物理字节。
-  static bool ring_ranges_overlap(std::uint64_t first_start, std::uint64_t first_len,
-                                  std::uint64_t second_start, std::uint64_t second_len,
-                                  std::size_t capacity) noexcept {
-    if (first_len == 0 || second_len == 0 || first_len > capacity || second_len > capacity) {
-      return false;
-    }
-    const auto segments = [capacity](std::uint64_t start, std::uint64_t length) {
-      std::array<std::pair<std::size_t, std::size_t>, 2> result{};
-      const std::size_t offset = static_cast<std::size_t>(start & (capacity - 1));
-      const std::size_t first = std::min<std::size_t>(length, capacity - offset);
-      result[0] = {offset, offset + first};
-      if (first < length) {
-        result[1] = {0, static_cast<std::size_t>(length - first)};
-      }
-      return result;
-    };
-    const auto first = segments(first_start, first_len);
-    const auto second = segments(second_start, second_len);
-    for (const auto& left : first) {
-      for (const auto& right : second) {
-        if (left.first < left.second && right.first < right.second && left.first < right.second &&
-            right.first < left.second) {
-          return true;
-        }
-      }
-    }
-    return false;
-  }
-
-  /// @brief 由 retained 帧头与 producer 下一序列号恢复完整 64 位序列号。
-  static std::uint64_t sequence_at_position(const ProducerRing& producer,
-                                            std::uint64_t position) noexcept {
-    const std::uint32_t meta = static_cast<std::uint32_t>(
-        hybrid_detail::load_header_plain(producer.ring, position) >> 32u);
-    const std::uint64_t next_sequence =
-        producer.shared.local_sequence == nullptr
-            ? 0
-            : std::atomic_ref<std::uint64_t>(*producer.shared.local_sequence)
-                  .load(std::memory_order_acquire);
-    constexpr std::uint64_t kSequenceModulus = std::uint64_t{1} << frame::kSequenceLowBits;
-    std::uint64_t sequence =
-        (next_sequence & ~(kSequenceModulus - 1)) | frame::sequence_low_from_meta(meta);
-    if (sequence >= next_sequence && sequence >= kSequenceModulus) {
-      sequence -= kSequenceModulus;
-    }
-    return sequence;
   }
 
   /**
@@ -681,7 +555,7 @@ class SharedHybridMpscChannel {
       return std::nullopt;
     }
 
-    const bool in_header = !DropOldest && control_.publish_in_header;
+    const bool in_header = control_.publish_in_header;
     const auto header = in_header
         ? hybrid_detail::AtomicHeader(*hybrid_detail::header_at(producer.ring, position))
               .load(std::memory_order_acquire)
@@ -720,7 +594,9 @@ class SharedHybridMpscChannel {
     };
   }
 
-  std::vector<ProducerRing> producer_rings_;  ///< 所有 producer 的 ring 与共享进度字。
+  // 单生产者在对象内直接持有 ring。size() 恒为 1，扫描和轮转取模在编译期消去。
+  std::conditional_t<SingleProducer, std::array<ProducerRing, 1>, std::vector<ProducerRing>>
+      producer_rings_;
   SharedControl control_;                     ///< 全局共享控制字指针集合(非拥有)。
   Wait wait_;  ///< 等待策略实例，供 consumer 阻塞/唤醒。
 
@@ -770,10 +646,8 @@ class SharedHybridMpscChannel {
       // 另一个进程可能在本通道 connect 之后才交还发布槽。
       producer.local_sequence = load_or(shared.local_sequence, 0);
       producer.message_sequence = load_or(shared.reservation_message_sequence, 0);
-      if constexpr (!DropOldest) {
-        if (channel.control_.publication_window_messages != 0) {
-          cached_consumer_message_sequence_ = channel.minimum_consumer_message_sequence(producer);
-        }
+      if (channel.control_.publication_window_messages != 0) {
+        cached_consumer_message_sequence_ = channel.minimum_consumer_message_sequence(producer);
       }
     }
 
@@ -799,8 +673,6 @@ class SharedHybridMpscChannel {
 
       auto& producer = channel_->producer_rings_[producer_id_];
       if (producer.shared.visible_producer_pos == nullptr || producer.shared.consumers.empty() ||
-          (DropOldest && (producer.shared.retained_position == nullptr ||
-                          producer.shared.retention_intent == nullptr)) ||
           (Ordering == Order::Fifo && producer.shared.local_sequence == nullptr)) {
         return std::unexpected(channel::PublishError::MessageTooLarge);
       }
@@ -817,35 +689,26 @@ class SharedHybridMpscChannel {
 
       // 单写者本地游标是当前可写入起点；无需每条消息重读共享 visible position。
       const std::uint64_t tail = producer_pos_;
-      if constexpr (DropOldest) {
-        if (need > channel_->control_.retention_capacity) {
-          return std::unexpected(channel::PublishError::MessageTooLarge);
-        }
-        if (!prepare_drop_oldest_write(producer, tail, need, 1)) {
+      const std::size_t effective_cap = channel_->effective_capacity(producer.ring.capacity());
+      // 先用缓存的消费者位置判空间(快路径，避免跨核 load)。
+      if (!hybrid_detail::has_capacity(effective_cap, tail, cached_consumer_pos_, need)) {
+        // 缓存过期，跨核刷新最小消费者位置后再判一次(慢路径)。
+        // 新订阅从预留尾开始，可能位于尚未提交的缺口之后。不得越过最早缺口回绕。
+        cached_consumer_pos_ =
+            std::min(published_pos_, channel_->minimum_consumer_position(producer, tail, need));
+        if (!hybrid_detail::has_capacity(effective_cap, tail, cached_consumer_pos_, need)) {
           return std::unexpected(channel::PublishError::BackPressured);
         }
-      } else {
-        const std::size_t effective_cap = channel_->effective_capacity(producer.ring.capacity());
-        // 先用缓存的消费者位置判空间(快路径，避免跨核 load)。
-        if (!hybrid_detail::has_capacity(effective_cap, tail, cached_consumer_pos_, need)) {
-          // 缓存过期，跨核刷新最小消费者位置后再判一次(慢路径)。
-          // 新订阅从预留尾开始，可能位于尚未提交的缺口之后。不得越过最早缺口回绕。
-          cached_consumer_pos_ =
-              std::min(published_pos_, channel_->minimum_consumer_position(producer, tail, need));
-          if (!hybrid_detail::has_capacity(effective_cap, tail, cached_consumer_pos_, need)) {
-            return std::unexpected(channel::PublishError::BackPressured);
-          }
-        }
-        const auto message_window = channel_->control_.publication_window_messages;
-        if (message_window != 0) {
+      }
+      const auto message_window = channel_->control_.publication_window_messages;
+      if (message_window != 0) {
+        if (producer.message_sequence < cached_consumer_message_sequence_ ||
+            producer.message_sequence - cached_consumer_message_sequence_ >= message_window) {
+          cached_consumer_message_sequence_ =
+              channel_->minimum_consumer_message_sequence(producer);
           if (producer.message_sequence < cached_consumer_message_sequence_ ||
               producer.message_sequence - cached_consumer_message_sequence_ >= message_window) {
-            cached_consumer_message_sequence_ =
-                channel_->minimum_consumer_message_sequence(producer);
-            if (producer.message_sequence < cached_consumer_message_sequence_ ||
-                producer.message_sequence - cached_consumer_message_sequence_ >= message_window) {
-              return std::unexpected(channel::PublishError::BackPressured);
-            }
+            return std::unexpected(channel::PublishError::BackPressured);
           }
         }
       }
@@ -901,8 +764,6 @@ class SharedHybridMpscChannel {
 
       auto& producer = channel_->producer_rings_[producer_id_];
       if (producer.shared.visible_producer_pos == nullptr || producer.shared.consumers.empty() ||
-          (DropOldest && (producer.shared.retained_position == nullptr ||
-                          producer.shared.retention_intent == nullptr)) ||
           (Ordering == Order::Fifo && producer.shared.local_sequence == nullptr)) {
         return std::unexpected(channel::PublishError::MessageTooLarge);
       }
@@ -920,73 +781,43 @@ class SharedHybridMpscChannel {
 
       const std::uint64_t tail = producer_pos_;
       std::uint32_t fit = 0;
-      if constexpr (DropOldest) {
-        const std::size_t retention_capacity = channel_->control_.retention_capacity;
-        if (per > retention_capacity) {
-          return std::unexpected(channel::PublishError::MessageTooLarge);
-        }
-        const std::size_t watermark_fit = retention_capacity / per;
-        fit = static_cast<std::uint32_t>(std::min<std::size_t>(max_frames, watermark_fit));
-        if (channel_->control_.publication_window_messages != 0) {
-          fit = static_cast<std::uint32_t>(
-              std::min<std::uint64_t>(fit, channel_->control_.publication_window_messages));
-        }
-        if (!prepare_drop_oldest_write(producer, tail, per * fit, fit)) {
-          // Find the longest prefix that fits when a reliable cursor or loan limits eviction.
-          std::uint32_t low = 0;
-          std::uint32_t high = fit;
-          while (high - low > 1) {
-            const std::uint32_t middle = low + (high - low) / 2;
-            if (prepare_drop_oldest_write(producer, tail, per * middle, middle)) {
-              low = middle;
-            } else {
-              high = middle;
-            }
-          }
-          fit = low;
-        }
+      const std::size_t effective_cap = channel_->effective_capacity(producer.ring.capacity());
+      // 快路径：用缓存消费者位置计算可容纳帧数。
+      fit = hybrid_detail::batch_fit(effective_cap, tail, cached_consumer_pos_, per, max_frames);
+      if (fit == 0) {
+        // 慢路径：跨核刷新最小消费者位置后重算。
+        // 新订阅从预留尾开始，可能位于尚未提交的缺口之后。不得越过最早缺口回绕。
+        cached_consumer_pos_ =
+            std::min(published_pos_, channel_->minimum_consumer_position(producer, tail, per));
+        fit =
+            hybrid_detail::batch_fit(effective_cap, tail, cached_consumer_pos_, per, max_frames);
         if (fit == 0) {
           return std::unexpected(channel::PublishError::BackPressured);
         }
-      } else {
-        const std::size_t effective_cap = channel_->effective_capacity(producer.ring.capacity());
-        // 快路径：用缓存消费者位置计算可容纳帧数。
-        fit = hybrid_detail::batch_fit(effective_cap, tail, cached_consumer_pos_, per, max_frames);
-        if (fit == 0) {
-          // 慢路径：跨核刷新最小消费者位置后重算。
-          // 新订阅从预留尾开始，可能位于尚未提交的缺口之后。不得越过最早缺口回绕。
-          cached_consumer_pos_ =
-              std::min(published_pos_, channel_->minimum_consumer_position(producer, tail, per));
-          fit =
-              hybrid_detail::batch_fit(effective_cap, tail, cached_consumer_pos_, per, max_frames);
-          if (fit == 0) {
-            return std::unexpected(channel::PublishError::BackPressured);
+      }
+      const auto message_window = channel_->control_.publication_window_messages;
+      if (message_window != 0) {
+        auto fit_messages = [&]() -> std::uint32_t {
+          if (producer.message_sequence < cached_consumer_message_sequence_) {
+            return 0;
           }
+          const auto queued = producer.message_sequence - cached_consumer_message_sequence_;
+          if (queued >= message_window) {
+            return 0;
+          }
+          return static_cast<std::uint32_t>(
+              std::min<std::uint64_t>(fit, message_window - queued));
+        };
+        auto allowed = fit_messages();
+        if (allowed == 0) {
+          cached_consumer_message_sequence_ =
+              channel_->minimum_consumer_message_sequence(producer);
+          allowed = fit_messages();
         }
-        const auto message_window = channel_->control_.publication_window_messages;
-        if (message_window != 0) {
-          auto fit_messages = [&]() -> std::uint32_t {
-            if (producer.message_sequence < cached_consumer_message_sequence_) {
-              return 0;
-            }
-            const auto queued = producer.message_sequence - cached_consumer_message_sequence_;
-            if (queued >= message_window) {
-              return 0;
-            }
-            return static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(fit, message_window - queued));
-          };
-          auto allowed = fit_messages();
-          if (allowed == 0) {
-            cached_consumer_message_sequence_ =
-                channel_->minimum_consumer_message_sequence(producer);
-            allowed = fit_messages();
-          }
-          if (allowed == 0) {
-            return std::unexpected(channel::PublishError::BackPressured);
-          }
-          fit = allowed;
+        if (allowed == 0) {
+          return std::unexpected(channel::PublishError::BackPressured);
         }
+        fit = allowed;
       }
 
       hybrid_detail::prepare_reservation(producer.ring, tail, published_pos_);
@@ -1105,140 +936,6 @@ class SharedHybridMpscChannel {
       }
     }
 
-    /// @brief 丢旧模式下移动保留头，并确保本次写入不碰任何仍被借用的 payload。
-    bool prepare_drop_oldest_write(ProducerRing& producer, std::uint64_t tail,
-                                   std::size_t write_len, std::uint32_t write_count) noexcept {
-      const auto retention_capacity = channel_->control_.retention_capacity;
-      auto* retained_position = producer.shared.retained_position;
-      auto* retained_message_sequence = producer.shared.retained_message_sequence;
-      if (retention_capacity == 0 || retained_position == nullptr ||
-          producer.shared.retention_intent == nullptr || write_len > producer.ring.capacity() ||
-          (channel_->control_.publication_window_messages != 0 &&
-           (retained_message_sequence == nullptr ||
-            write_count > channel_->control_.publication_window_messages))) {
-        return false;
-      }
-
-      std::uint64_t retained =
-          std::atomic_ref<std::uint64_t>(*retained_position).load(std::memory_order_acquire);
-      const std::uint64_t previous_retained = retained;
-      std::uint64_t retained_messages =
-          retained_message_sequence == nullptr
-              ? 0
-              : std::atomic_ref<std::uint64_t>(*retained_message_sequence)
-                    .load(std::memory_order_acquire);
-      const std::uint64_t previous_retained_messages = retained_messages;
-      if (retained > published_pos_ || tail < retained ||
-          tail > std::numeric_limits<std::uint64_t>::max() - write_len ||
-          producer.message_sequence > std::numeric_limits<std::uint64_t>::max() - write_count ||
-          retained_messages > producer.message_sequence) {
-        return false;
-      }
-
-      if (write_len > retention_capacity) {
-        return false;
-      }
-
-      const std::uint64_t projected_tail = tail + write_len;
-      const std::uint64_t projected_message_sequence = producer.message_sequence + write_count;
-      const std::uint64_t target_capacity = retention_capacity;
-      const std::uint64_t target_messages = channel_->control_.publication_window_messages;
-      while ((projected_tail - retained > target_capacity ||
-              (target_messages != 0 &&
-               projected_message_sequence - retained_messages > target_messages)) &&
-             retained < published_pos_) {
-        const std::uint64_t header = hybrid_detail::load_header_plain(producer.ring, retained);
-        const std::uint32_t payload_len = static_cast<std::uint32_t>(header);
-        const std::uint32_t meta = static_cast<std::uint32_t>(header >> 32u);
-        const std::size_t oldest_len =
-            frame::frame_len(payload_len, (meta & frame::FLAG_HAS_EXPIRY) != 0);
-        if ((meta & frame::FLAG_COMMITTED) == 0 || oldest_len > producer.ring.capacity() ||
-            oldest_len > published_pos_ - retained) {
-          return false;
-        }
-        retained += oldest_len;
-        ++retained_messages;
-      }
-      if (projected_tail - retained > target_capacity ||
-          (target_messages != 0 &&
-           projected_message_sequence - retained_messages > target_messages)) {
-        return false;
-      }
-
-      if ((retained > previous_retained ||
-           (target_messages != 0 && retained_messages > previous_retained_messages)) &&
-          !channel_->reliable_consumers_allow_retention(
-              producer, retained, retained_messages, retained > previous_retained,
-              target_messages != 0 && retained_messages > previous_retained_messages)) {
-        return false;
-      }
-
-      // Announce before scanning leases, but do not evict on a failed write. In the SC order,
-      // either the scan sees a new lease, or that reader sees this intent/the committed floor.
-      // Clearing the intent after publishing the floor preserves that handshake without a lock.
-      RetentionIntentGuard guard(producer.shared.retention_intent, retained);
-      for (const auto& consumer : producer.shared.consumers) {
-        if (consumer.lease_start == nullptr || consumer.lease_end == nullptr) {
-          return false;
-        }
-        const std::uint64_t lease_start =
-            std::atomic_ref<std::uint64_t>(*consumer.lease_start).load(std::memory_order_seq_cst);
-        if (lease_start == kNoLease) {
-          continue;
-        }
-        const std::uint64_t lease_end =
-            std::atomic_ref<std::uint64_t>(*consumer.lease_end).load(std::memory_order_seq_cst);
-        if (lease_end < lease_start || lease_end - lease_start > producer.ring.capacity()) {
-          return false;
-        }
-        if (!ring_ranges_overlap(tail, write_len, lease_start, lease_end - lease_start,
-                                 producer.ring.capacity())) {
-          continue;
-        }
-
-        if (channel_->control_.is_process_alive != nullptr && consumer.process_id != nullptr &&
-            consumer.process_start != nullptr) {
-          const auto state = consumer.registration_state == nullptr
-                                 ? consumer_registration::kActive
-                                 : std::atomic_ref<std::uint64_t>(*consumer.registration_state)
-                                       .load(std::memory_order_acquire);
-          if (consumer.registration_state != nullptr &&
-              ((state & consumer_registration::kPhaseMask) != consumer_registration::kActive ||
-               consumer.cursor_generation == nullptr ||
-               consumer_registration::generation(state) !=
-                   std::atomic_ref<std::uint64_t>(*consumer.cursor_generation)
-                       .load(std::memory_order_acquire))) {
-            return false;
-          }
-          const auto process_id =
-              std::atomic_ref<std::uint32_t>(*consumer.process_id).load(std::memory_order_relaxed);
-          const auto process_start = std::atomic_ref<std::uint64_t>(*consumer.process_start)
-                                         .load(std::memory_order_relaxed);
-          const bool alive = channel_->control_.is_process_alive(process_id, process_start);
-          if (consumer.registration_state != nullptr &&
-              std::atomic_ref<std::uint64_t>(*consumer.registration_state)
-                      .load(std::memory_order_acquire) != state) {
-            return false;
-          }
-          if (!alive) {
-            std::atomic_ref<std::uint64_t>(*consumer.lease_start)
-                .store(kNoLease, std::memory_order_seq_cst);
-            continue;
-          }
-        }
-        return false;
-      }
-      if (retained != previous_retained) {
-        std::atomic_ref<std::uint64_t>(*retained_position)
-            .store(retained, std::memory_order_seq_cst);
-      }
-      if (retained_message_sequence != nullptr && retained_messages != previous_retained_messages) {
-        std::atomic_ref<std::uint64_t>(*retained_message_sequence)
-            .store(retained_messages, std::memory_order_seq_cst);
-      }
-      return true;
-    }
-
     void commit_span(ProducerRing& producer, std::uint64_t start, std::uint64_t end,
                      std::uint32_t length, std::uint32_t meta) noexcept {
       meta |= frame::FLAG_COMMITTED;
@@ -1249,7 +946,7 @@ class SharedHybridMpscChannel {
         return;
       }
       end = hybrid_detail::committed_prefix_end(producer.ring, end, producer_pos_);
-      if (!DropOldest && channel_->control_.publish_in_header) {
+      if (channel_->control_.publish_in_header) {
         // 此处的 start 已是一个可原子轮询的空帧头。先构造下一个停止标记，
         // 保证读者即使遇到上一圈正文里的伪帧头也只会看到本轮连续前缀。
         hybrid_detail::initialize_stop(producer.ring, end);
@@ -1327,12 +1024,11 @@ class SharedHybridMpscChannel {
         : channel_(&channel),
           consumer_id_(consumer_id),
           registration_token_(registration_token),
-          read_positions_(channel.producer_rings_.size(), 0),
-          next_sequences_(channel.producer_rings_.size(), 0),
-          read_message_sequences_(channel.producer_rings_.size(), 0),
-          cached_visible_pos_(channel.producer_rings_.size(), 0),
-          flushed_positions_(channel.producer_rings_.size(), 0),
-          active_leases_(channel.producer_rings_.size(), false) {
+          read_positions_(make_positions(channel.producer_rings_.size())),
+          next_sequences_(make_positions(channel.producer_rings_.size())),
+          read_message_sequences_(make_positions(channel.producer_rings_.size())),
+          cached_visible_pos_(make_positions(channel.producer_rings_.size())),
+          flushed_positions_(make_positions(channel.producer_rings_.size())) {
       if (!channel.has_consumer(consumer_id, registration_token)) {
         return;
       }
@@ -1361,21 +1057,6 @@ class SharedHybridMpscChannel {
     Rx(Rx&&) = delete;
     Rx& operator=(Rx&&) = delete;
 
-    ~Rx() noexcept {
-      if constexpr (DropOldest) {
-        // fork 后子进程只销毁自己的映射，父进程仍可能持有未释放的视图。
-        if (registration_token_ != 0 && consumer_registration::process_id(registration_token_) !=
-                                            static_cast<std::uint32_t>(::getpid())) {
-          return;
-        }
-        for (std::size_t producer_id = 0; producer_id < active_leases_.size(); ++producer_id) {
-          if (active_leases_[producer_id]) {
-            clear_latest_lease(static_cast<std::uint32_t>(producer_id));
-          }
-        }
-      }
-    }
-
     /**
      * @brief 尝试非阻塞接收一条消息(轮询所有 producer ring)。
      * @return 可读消息；无消息时返回 nullopt。
@@ -1387,62 +1068,56 @@ class SharedHybridMpscChannel {
 
     template <bool FixedPayloadSize>
     std::optional<salias::Message> try_recv_payload(std::uint32_t fixed_payload_size) noexcept {
-      if constexpr (DropOldest) {
-        auto received = try_recv_latest<FixedPayloadSize>(false, fixed_payload_size);
-        return received ? *received : std::nullopt;
-      } else {
-        if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
-            channel_->producer_rings_.empty() ||
-            (Ordering == Order::Ordered &&
-             (consumer_id_ >= channel_->control_.consumer_sequences.size() ||
-              channel_->control_.consumer_sequences[consumer_id_] == nullptr))) {
-          return std::nullopt;
-        }
+      if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
+          channel_->producer_rings_.empty() ||
+          (Ordering == Order::Ordered &&
+           (consumer_id_ >= channel_->control_.consumer_sequences.size() ||
+            channel_->control_.consumer_sequences[consumer_id_] == nullptr))) {
+        return std::nullopt;
+      }
 
-        const std::size_t count = channel_->producer_rings_.size();
-        const bool no_pending_at_entry = !has_pending_progress();
-        std::optional<std::uint64_t> now;
-        bool skipped_expired = false;
-        for (;;) {
-          for (std::size_t scanned = 0; scanned < count; ++scanned) {
-            const std::uint32_t producer_id =
-                static_cast<std::uint32_t>((last_hit_ring_ + scanned) % count);
+      const std::size_t count = channel_->producer_rings_.size();
+      const bool no_pending_at_entry = !has_pending_progress();
+      std::optional<std::uint64_t> now;
+      bool skipped_expired = false;
+      for (;;) {
+        for (std::size_t scanned = 0; scanned < count; ++scanned) {
+          const std::uint32_t producer_id =
+              static_cast<std::uint32_t>((last_hit_ring_ + scanned) % count);
 
-            const auto bound = readable_bound(producer_id);
-            if (read_positions_[producer_id] >= bound) continue;
+          const auto bound = readable_bound(producer_id);
+          if (read_positions_[producer_id] >= bound) continue;
 
-            const std::uint64_t target_sequence =
-                Ordering == Order::Ordered ? expected_sequence_ : next_sequences_[producer_id];
-            auto message = channel_->template try_read_from_ring<FixedPayloadSize>(
-                producer_id, read_positions_[producer_id], target_sequence,
-                bound, fixed_payload_size);
-            if (!message) {
-              continue;
-            }
-            if (is_expired(*message, now)) {
-              consume(*message);
-              note_expired();
-              if (no_pending_at_entry) {
-                flush_progress();
-              }
-              skipped_expired = true;
-              break;
-            }
-            last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
-            return message;
+          const std::uint64_t target_sequence =
+              Ordering == Order::Ordered ? expected_sequence_ : next_sequences_[producer_id];
+          auto message = channel_->template try_read_from_ring<FixedPayloadSize>(
+              producer_id, read_positions_[producer_id], target_sequence,
+              bound, fixed_payload_size);
+          if (!message) {
+            continue;
           }
-          if (!skipped_expired) {
-            if (no_pending_at_entry && has_pending_progress()) {
+          if (is_expired(*message, now)) {
+            consume(*message);
+            note_expired();
+            if (no_pending_at_entry) {
               flush_progress();
             }
-            return std::nullopt;
+            skipped_expired = true;
+            break;
           }
-          skipped_expired = false;
+          last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
+          return message;
         }
+        if (!skipped_expired) {
+          if (no_pending_at_entry && has_pending_progress()) {
+            flush_progress();
+          }
+          return std::nullopt;
+        }
+        skipped_expired = false;
       }
     }
 
-    /// Report an observed eviction once before delivering from the new retained floor.
     ReceiveResult try_recv_checked() noexcept { return try_recv_checked_payload<false>(0); }
 
     template <bool FixedPayloadSize>
@@ -1450,181 +1125,103 @@ class SharedHybridMpscChannel {
       if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_)) {
         return std::unexpected(ReceiveError::BadConfig);
       }
-      if constexpr (DropOldest) {
-        return consumer_uses_drop_oldest()
-                   ? try_recv_latest<FixedPayloadSize>(true, fixed_payload_size)
-                   : ReceiveResult{try_recv_payload<FixedPayloadSize>(fixed_payload_size)};
-      } else {
-        return try_recv_payload<FixedPayloadSize>(fixed_payload_size);
-      }
-    }
-
-    std::uint64_t lagged_messages() const noexcept {
-      return shared_receive_count(&ConsumerSharedState::lagged_messages);
-    }
-    std::uint64_t skipped_messages() const noexcept {
-      return shared_receive_count(&ConsumerSharedState::skipped_messages);
+      return try_recv_payload<FixedPayloadSize>(fixed_payload_size);
     }
 
     std::uint64_t expired_messages() const noexcept { return expired_messages_; }
 
-    /**
-     * @brief Move one latest ring to its last visible frame, leaving that frame unread.
-     * @param producer_id Producer ring to advance.
-     * @return Evicted and deliberately skipped frame count, or a receive error.
-     * @note The cumulative counters distinguish evicted and skipped frames. Failure does not
-     *       change progress.
-     */
-    std::expected<std::uint64_t, ReceiveError> skip_to_latest(std::uint32_t producer_id) noexcept {
-      return skip_to_latest_payload<false>(producer_id, 0);
+    std::size_t poll_lanes() const noexcept { return channel_->producer_rings_.size(); }
+
+    auto* registration_word() const noexcept {
+      return channel_->producer_rings_.front().shared.consumers[consumer_id_].registration_state;
     }
 
-    template <bool FixedPayloadSize>
-    std::expected<std::uint64_t, ReceiveError> skip_to_latest_payload(
-        std::uint32_t producer_id, std::uint32_t fixed_payload_size) noexcept {
-      if constexpr (!DropOldest) {
-        return std::unexpected(ReceiveError::BadConfig);
-      } else {
-        if (!consumer_uses_drop_oldest() || channel_ == nullptr ||
-            !channel_->has_consumer(consumer_id_, registration_token_) ||
-            !channel_->has_producer(producer_id)) {
-          return std::unexpected(ReceiveError::BadConfig);
-        }
-        if (active_leases_[producer_id]) {
-          return std::unexpected(ReceiveError::BackPressured);
-        }
-        auto& producer = channel_->producer_rings_[producer_id];
-        if (consumer_id_ >= producer.shared.consumers.size() ||
-            producer.shared.retained_position == nullptr ||
-            producer.shared.visible_producer_pos == nullptr) {
-          return std::unexpected(ReceiveError::BadConfig);
-        }
-        const auto retained = std::atomic_ref<std::uint64_t>(*producer.shared.retained_position)
-                                  .load(std::memory_order_acquire);
-        const auto visible = std::atomic_ref<std::uint64_t>(*producer.shared.visible_producer_pos)
-                                 .load(std::memory_order_acquire);
-        const auto start = std::max(read_positions_[producer_id], retained);
-        if (visible < retained) {
-          return std::unexpected(ReceiveError::BackPressured);
-        }
-        if (start >= visible) {
-          return 0;
-        }
-        if (!begin_latest_lease(producer_id, start, retained, visible)) {
-          return std::unexpected(ReceiveError::BackPressured);
-        }
-        const auto previous_sequence = next_sequences_[producer_id];
-        const auto first_sequence = read_positions_[producer_id] < retained
-                                        ? channel_->sequence_at_position(producer, retained)
-                                        : previous_sequence;
-        if (first_sequence < previous_sequence) {
-          clear_latest_lease(producer_id);
-          return std::unexpected(ReceiveError::BadConfig);
-        }
-        auto position = start;
-        auto sequence = first_sequence;
-        std::optional<salias::Message> last;
-        while (position < visible) {
-          auto message = channel_->template try_read_from_ring<FixedPayloadSize>(
-              producer_id, position, sequence, visible, fixed_payload_size);
-          if (!message || (message->meta & frame::FLAG_COMMITTED) == 0) {
-            clear_latest_lease(producer_id);
-            return std::unexpected(ReceiveError::BadConfig);
-          }
-          last = message;
-          position = message->next_position;
-          ++sequence;
-        }
-        increment_receive_count(producer, &ConsumerSharedState::lagged_messages,
-                                first_sequence - previous_sequence);
-        increment_receive_count(producer, &ConsumerSharedState::skipped_messages,
-                                last->sequence - first_sequence);
-        publish_latest_progress(producer_id, last->position, last->sequence);
-        clear_latest_lease(producer_id);
-        return last->sequence - previous_sequence;
-      }
+    // 只有连续提交前缀追上注册位置后，帧头才能安全地作为空轮询标记。
+    void bind_poll_lane(std::size_t id, auto& lane) noexcept {
+      auto& producer = channel_->producer_rings_[id];
+      lane.base = producer.ring.slice_mut(0, producer.ring.capacity()).data();
+      lane.mask = producer.ring.mask();
+      lane.position = &read_positions_[id];
+      lane.bound = &cached_visible_pos_[id];
+      static_cast<void>(readable_bound(id));
     }
 
     /// 获取一块消息，回调结束前仅发布过期前缀。FIFO 同环连续读，Ordered 可跨环。
     std::uint32_t try_recv_run(salias::Message* out, std::uint32_t cap) noexcept {
-      if constexpr (DropOldest) {
-        return try_recv_run_latest(out, cap);
-      } else {
-        if (out == nullptr || cap == 0 || channel_ == nullptr ||
-            !channel_->has_consumer(consumer_id_, registration_token_) ||
-            channel_->producer_rings_.empty() ||
-            (Ordering == Order::Ordered &&
-             (consumer_id_ >= channel_->control_.consumer_sequences.size() ||
-              channel_->control_.consumer_sequences[consumer_id_] == nullptr))) {
-          return 0;
-        }
-
-        if constexpr (Ordering == Order::Ordered) {
-          return read_ordered_batch(out, cap);
-        }
-        const std::size_t count = channel_->producer_rings_.size();
-        const bool no_pending_at_entry = !has_pending_progress();
-        std::optional<std::uint64_t> now;
-        for (std::size_t scanned = 0; scanned < count; ++scanned) {
-          const auto producer_id = static_cast<std::uint32_t>((last_hit_ring_ + scanned) % count);
-          const auto visible_bound = readable_bound(producer_id);
-          if (read_positions_[producer_id] >= visible_bound) continue;
-          std::uint32_t produced = 0;
-          // 同环 FIFO 批量读取只在批末回写本地游标，省去逐帧 consume 校验。
-          // 共享进度仍由调用方在回调完成后 flush，不能提前回收 payload。
-          auto position = read_positions_[producer_id];
-          auto sequence = next_sequences_[producer_id];
-          const auto initial_message_sequence = read_message_sequences_[producer_id];
-          std::uint64_t advanced = 0;
-          std::uint64_t expired_prefix = 0;
-          while (produced < cap) {
-            auto message =
-                channel_->try_read_from_ring(producer_id, position, sequence, visible_bound);
-            if (!message.has_value()) {
-              break;
-            }
-            const auto frame_position = position;
-            const auto frame_sequence = sequence;
-            if (message->next_position < visible_bound) {
-              hybrid_detail::prefetch_header(channel_->producer_rings_[producer_id].ring,
-                                             message->next_position);
-            }
-            position = message->next_position;
-            ++sequence;
-            ++advanced;
-            if (is_expired(*message, now)) {
-              note_expired();
-              if (produced == 0) {
-                ++expired_prefix;
-              }
-              continue;
-            }
-            if (produced == 0 && expired_prefix > 0 && no_pending_at_entry) {
-              publish_fifo_prefix_progress(producer_id, frame_position, frame_sequence,
-                                           initial_message_sequence + expired_prefix);
-            }
-            out[produced++] = *message;
-          }
-          if (advanced > 0) {
-            read_positions_[producer_id] = position;
-            next_sequences_[producer_id] = sequence;
-            read_message_sequences_[producer_id] += advanced;
-          }
-          if (produced > 0) {
-            last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
-#if defined(__x86_64__)
-            // 只在吞吐协议追平一批时退避。低延迟用帧头发布，没有批末可见尾。
-            pause_after_flush_ = produced > 1 && position == visible_bound &&
-                                 channel_->control_.publication_window >= 65536;
-#endif
-            return produced;
-          }
-        }
-        if (no_pending_at_entry && has_pending_progress()) {
-          flush_progress();
-        }
+      if (out == nullptr || cap == 0 || channel_ == nullptr ||
+          !channel_->has_consumer(consumer_id_, registration_token_) ||
+          channel_->producer_rings_.empty() ||
+          (Ordering == Order::Ordered &&
+           (consumer_id_ >= channel_->control_.consumer_sequences.size() ||
+            channel_->control_.consumer_sequences[consumer_id_] == nullptr))) {
         return 0;
       }
+
+      if constexpr (Ordering == Order::Ordered) {
+        return read_ordered_batch(out, cap);
+      }
+      const std::size_t count = channel_->producer_rings_.size();
+      const bool no_pending_at_entry = !has_pending_progress();
+      std::optional<std::uint64_t> now;
+      for (std::size_t scanned = 0; scanned < count; ++scanned) {
+        const auto producer_id = static_cast<std::uint32_t>((last_hit_ring_ + scanned) % count);
+        const auto visible_bound = readable_bound(producer_id);
+        if (read_positions_[producer_id] >= visible_bound) continue;
+        std::uint32_t produced = 0;
+        // 同环 FIFO 批量读取只在批末回写本地游标，省去逐帧 consume 校验。
+        // 共享进度仍由调用方在回调完成后 flush，不能提前回收 payload。
+        auto position = read_positions_[producer_id];
+        auto sequence = next_sequences_[producer_id];
+        const auto initial_message_sequence = read_message_sequences_[producer_id];
+        std::uint64_t advanced = 0;
+        std::uint64_t expired_prefix = 0;
+        while (produced < cap) {
+          auto message =
+              channel_->try_read_from_ring(producer_id, position, sequence, visible_bound);
+          if (!message.has_value()) {
+            break;
+          }
+          const auto frame_position = position;
+          const auto frame_sequence = sequence;
+          if (message->next_position < visible_bound) {
+            hybrid_detail::prefetch_header(channel_->producer_rings_[producer_id].ring,
+                                           message->next_position);
+          }
+          position = message->next_position;
+          ++sequence;
+          ++advanced;
+          if (is_expired(*message, now)) {
+            note_expired();
+            if (produced == 0) {
+              ++expired_prefix;
+            }
+            continue;
+          }
+          if (produced == 0 && expired_prefix > 0 && no_pending_at_entry) {
+            publish_fifo_prefix_progress(producer_id, frame_position, frame_sequence,
+                                         initial_message_sequence + expired_prefix);
+          }
+          out[produced++] = *message;
+        }
+        if (advanced > 0) {
+          read_positions_[producer_id] = position;
+          next_sequences_[producer_id] = sequence;
+          read_message_sequences_[producer_id] += advanced;
+        }
+        if (produced > 0) {
+          last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
+#if defined(__x86_64__)
+          // 只在吞吐协议追平一批时退避。低延迟用帧头发布，没有批末可见尾。
+          pause_after_flush_ = produced > 1 && position == visible_bound &&
+                               channel_->control_.publication_window >= 65536;
+#endif
+          return produced;
+        }
+      }
+      if (no_pending_at_entry && has_pending_progress()) {
+        flush_progress();
+      }
+      return 0;
     }
 
     /**
@@ -1793,9 +1390,6 @@ class SharedHybridMpscChannel {
         std::atomic_ref<std::uint64_t>(*consumer.sequence)
             .store(next_sequences_[message.producer_id], std::memory_order_release);
       }
-      if constexpr (DropOldest) {
-        clear_latest_lease(message.producer_id);
-      }
     }
 
     /**
@@ -1860,12 +1454,9 @@ class SharedHybridMpscChannel {
               .store(next_sequences_[producer_id], std::memory_order_release);
         }
         flushed_positions_[producer_id] = read_positions_[producer_id];
-        if constexpr (DropOldest) {
-          clear_latest_lease(static_cast<std::uint32_t>(producer_id));
-        }
       }
 #if defined(__x86_64__)
-      if constexpr (Ordering == Order::Fifo && !DropOldest) {
+      if constexpr (Ordering == Order::Fifo) {
         // 先归还空间，再减少对刚追平的共享尾位置的争用。见 doc/benchmarks/2026-12-16。
         if (std::exchange(pause_after_flush_, false)) {
           for (unsigned i = 0; i < 24; ++i) wait::cpu_relax();
@@ -1974,316 +1565,22 @@ class SharedHybridMpscChannel {
     std::uint64_t registration_token_ = 0;  ///< 订阅槽的代际令牌。
     [[maybe_unused]] bool pause_after_flush_ = false;
     std::uint32_t last_hit_ring_ = 0;  ///< 上次命中的 producer ring，用于轮转扫描。
-    std::vector<std::uint64_t> read_positions_;  ///< 各 producer ring 的本地读位置(字节)。
-    std::vector<std::uint64_t> next_sequences_;  ///< 各 producer ring 的期望序列号(Fifo 模式)。
-    std::vector<std::uint64_t> read_message_sequences_;  ///< 各 producer ring 已消费消息数。
-    std::vector<std::uint64_t> cached_visible_pos_;  ///< 各 producer ring 的可见位置缓存。
-    std::vector<std::uint64_t> flushed_positions_;  ///< 各环已回写共享内存的位置，用于 flush 去重。
-    std::vector<bool> active_leases_;     ///< 本 Rx 正持有借用消息的 producer ring。
-    std::uint64_t expired_messages_ = 0;  ///< 此端点本地已跳过的过期帧计数。
-
-    using ReceiveCounter = std::uint64_t* ConsumerSharedState::*;
-
-    std::uint64_t shared_receive_count(ReceiveCounter counter) const noexcept {
-      if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_)) {
-        return 0;
-      }
-      std::uint64_t total = 0;
-      for (const auto& producer : channel_->producer_rings_) {
-        if (consumer_id_ >= producer.shared.consumers.size()) {
-          continue;
-        }
-        auto* value = producer.shared.consumers[consumer_id_].*counter;
-        if (value != nullptr) {
-          total += std::atomic_ref<std::uint64_t>(*value).load(std::memory_order_relaxed);
-        }
-      }
-      return total;
-    }
-
-    // Each consumer owns its counters; atomic loads also permit external diagnostics.
-    void increment_receive_count(const ProducerRing& producer, ReceiveCounter counter,
-                                 std::uint64_t amount) noexcept {
-      if (amount == 0 || consumer_id_ >= producer.shared.consumers.size()) {
-        return;
-      }
-      auto* value = producer.shared.consumers[consumer_id_].*counter;
-      if (value != nullptr) {
-        std::atomic_ref<std::uint64_t>(*value).fetch_add(amount, std::memory_order_relaxed);
-      }
-    }
-
-    bool consumer_uses_drop_oldest() const noexcept {
-      if constexpr (!DropOldest) {
-        return false;
+    using Positions = std::conditional_t<SingleProducer, std::array<std::uint64_t, 1>,
+                                         std::vector<std::uint64_t>>;
+    static Positions make_positions(std::size_t count) {
+      if constexpr (SingleProducer) {
+        return {};
       } else {
-        if (channel_ == nullptr || channel_->producer_rings_.empty() ||
-            consumer_id_ >= channel_->producer_rings_.front().shared.consumers.size()) {
-          return false;
-        }
-        const auto* policy =
-            channel_->producer_rings_.front().shared.consumers[consumer_id_].delivery_policy;
-        return policy == nullptr ||
-               std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(policy))
-                       .load(std::memory_order_relaxed) == consumer_registration::kDropOldestPolicy;
+        return Positions(count);
       }
     }
 
-    bool begin_latest_lease(std::uint32_t producer_id, std::uint64_t start,
-                            std::uint64_t retained_snapshot, std::uint64_t visible_bound) noexcept {
-      auto& producer = channel_->producer_rings_[producer_id];
-      if (consumer_id_ >= producer.shared.consumers.size()) {
-        return false;
-      }
-      auto& consumer = producer.shared.consumers[consumer_id_];
-      if (consumer.lease_start == nullptr || consumer.lease_end == nullptr ||
-          producer.shared.retained_position == nullptr ||
-          producer.shared.retention_intent == nullptr || active_leases_[producer_id]) {
-        return false;
-      }
-      auto lease_start = std::atomic_ref<std::uint64_t>(*consumer.lease_start);
-      if (lease_start.load(std::memory_order_seq_cst) != kNoLease) {
-        return false;
-      }
-      std::atomic_ref<std::uint64_t>(*consumer.lease_end)
-          .store(visible_bound, std::memory_order_seq_cst);
-      lease_start.store(start, std::memory_order_seq_cst);
-      active_leases_[producer_id] = true;
-      const std::uint64_t intent = std::atomic_ref<std::uint64_t>(*producer.shared.retention_intent)
-                                       .load(std::memory_order_seq_cst);
-      // Read the floor AFTER the intent: an inactive intent may follow a successful eviction.
-      if (std::atomic_ref<std::uint64_t>(*producer.shared.retained_position)
-                  .load(std::memory_order_seq_cst) != retained_snapshot ||
-          (intent != kNoLease && intent > start)) {
-        clear_latest_lease(producer_id);
-        return false;
-      }
-      return true;
-    }
-
-    void clear_latest_lease(std::uint32_t producer_id) noexcept {
-      if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
-          producer_id >= channel_->producer_rings_.size() ||
-          consumer_id_ >= channel_->producer_rings_[producer_id].shared.consumers.size()) {
-        return;
-      }
-      auto& consumer = channel_->producer_rings_[producer_id].shared.consumers[consumer_id_];
-      if (consumer.lease_start != nullptr) {
-        std::atomic_ref<std::uint64_t>(*consumer.lease_start)
-            .store(kNoLease, std::memory_order_seq_cst);
-      }
-      active_leases_[producer_id] = false;
-    }
-
-    void publish_latest_progress(std::uint32_t producer_id, std::uint64_t position,
-                                 std::uint64_t sequence) noexcept {
-      if (channel_ == nullptr || producer_id >= channel_->producer_rings_.size()) {
-        return;
-      }
-      auto& consumers = channel_->producer_rings_[producer_id].shared.consumers;
-      if (consumer_id_ >= consumers.size()) {
-        return;
-      }
-      auto& consumer = consumers[consumer_id_];
-      if (consumer.position == nullptr || consumer.sequence == nullptr) {
-        return;
-      }
-      read_positions_[producer_id] = position;
-      next_sequences_[producer_id] = sequence;
-      read_message_sequences_[producer_id] = sequence;
-      flushed_positions_[producer_id] = position;
-      std::atomic_ref<std::uint64_t>(*consumer.position).store(position, std::memory_order_release);
-      std::atomic_ref<std::uint64_t>(*consumer.sequence).store(sequence, std::memory_order_release);
-      if (consumer.message_sequence != nullptr) {
-        std::atomic_ref<std::uint64_t>(*consumer.message_sequence)
-            .store(sequence, std::memory_order_release);
-      }
-    }
-
-    template <bool FixedPayloadSize>
-    ReceiveResult try_recv_latest(bool report_lag, std::uint32_t fixed_payload_size) noexcept {
-      if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
-          channel_->producer_rings_.empty()) {
-        return std::nullopt;
-      }
-      const std::size_t count = channel_->producer_rings_.size();
-      std::optional<std::uint64_t> now;
-      for (;;) {
-        bool skipped_expired = false;
-        for (std::size_t scanned = 0; scanned < count; ++scanned) {
-          const std::uint32_t producer_id =
-              static_cast<std::uint32_t>((last_hit_ring_ + scanned) % count);
-          if (active_leases_[producer_id]) {
-            continue;
-          }
-          auto& producer = channel_->producer_rings_[producer_id];
-          if (consumer_id_ >= producer.shared.consumers.size() ||
-              producer.shared.retained_position == nullptr ||
-              producer.shared.visible_producer_pos == nullptr) {
-            continue;
-          }
-          const std::uint64_t retained =
-              std::atomic_ref<std::uint64_t>(*producer.shared.retained_position)
-                  .load(std::memory_order_acquire);
-          const std::uint64_t visible =
-              std::atomic_ref<std::uint64_t>(*producer.shared.visible_producer_pos)
-                  .load(std::memory_order_acquire);
-          if (visible < retained) {
-            continue;
-          }
-          const bool lagged = read_positions_[producer_id] < retained;
-          if (lagged && !consumer_uses_drop_oldest()) {
-            clear_latest_lease(producer_id);
-            return report_lag ? ReceiveResult{std::unexpected(ReceiveError::BadConfig)}
-                              : ReceiveResult{std::nullopt};
-          }
-          const std::uint64_t start = std::max(read_positions_[producer_id], retained);
-          if (start >= visible || !begin_latest_lease(producer_id, start, retained, visible)) {
-            continue;
-          }
-          std::uint64_t position = start;
-          std::uint64_t sequence = lagged ? channel_->sequence_at_position(producer, retained)
-                                          : next_sequences_[producer_id];
-          if (sequence < next_sequences_[producer_id]) {
-            clear_latest_lease(producer_id);
-            return report_lag ? ReceiveResult{std::unexpected(ReceiveError::BadConfig)}
-                              : ReceiveResult{std::nullopt};
-          }
-          const auto gap = lagged ? sequence - next_sequences_[producer_id] : 0;
-          auto message = channel_->template try_read_from_ring<FixedPayloadSize>(
-              producer_id, position, sequence, visible, fixed_payload_size);
-          if (!message || (message->meta & frame::FLAG_COMMITTED) == 0) {
-            clear_latest_lease(producer_id);
-            if (report_lag) {
-              return std::unexpected(ReceiveError::BadConfig);
-            }
-            continue;
-          }
-          if (lagged) {
-            increment_receive_count(producer, &ConsumerSharedState::lagged_messages, gap);
-            publish_latest_progress(producer_id, start, sequence);
-            if (report_lag) {
-              clear_latest_lease(producer_id);
-              return std::unexpected(ReceiveError::Lagged);
-            }
-          }
-          if (is_expired(*message, now)) {
-            note_expired();
-            publish_latest_progress(producer_id, message->next_position, sequence + 1);
-            clear_latest_lease(producer_id);
-            cached_visible_pos_[producer_id] = visible;
-            skipped_expired = true;
-            break;
-          }
-          auto& lease = producer.shared.consumers[consumer_id_];
-          std::atomic_ref<std::uint64_t>(*lease.lease_end)
-              .store(message->next_position, std::memory_order_seq_cst);
-          cached_visible_pos_[producer_id] = visible;
-          last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
-          return message;
-        }
-        if (!skipped_expired) {
-          return std::nullopt;
-        }
-      }
-    }
-
-    std::uint32_t try_recv_run_latest(salias::Message* out, std::uint32_t cap) noexcept {
-      if (out == nullptr || cap == 0 || channel_ == nullptr ||
-          !channel_->has_consumer(consumer_id_, registration_token_) ||
-          channel_->producer_rings_.empty()) {
-        return 0;
-      }
-      const std::size_t count = channel_->producer_rings_.size();
-      std::optional<std::uint64_t> now;
-      for (;;) {
-        bool skipped_expired = false;
-        for (std::size_t scanned = 0; scanned < count; ++scanned) {
-          const std::uint32_t producer_id =
-              static_cast<std::uint32_t>((last_hit_ring_ + scanned) % count);
-          if (active_leases_[producer_id]) {
-            continue;
-          }
-          auto& producer = channel_->producer_rings_[producer_id];
-          if (consumer_id_ >= producer.shared.consumers.size() ||
-              producer.shared.retained_position == nullptr ||
-              producer.shared.visible_producer_pos == nullptr) {
-            continue;
-          }
-          const std::uint64_t retained =
-              std::atomic_ref<std::uint64_t>(*producer.shared.retained_position)
-                  .load(std::memory_order_acquire);
-          const std::uint64_t visible =
-              std::atomic_ref<std::uint64_t>(*producer.shared.visible_producer_pos)
-                  .load(std::memory_order_acquire);
-          if (visible < retained) {
-            continue;
-          }
-          const bool lagged = read_positions_[producer_id] < retained;
-          if (lagged && !consumer_uses_drop_oldest()) {
-            clear_latest_lease(producer_id);
-            continue;
-          }
-          const std::uint64_t start = std::max(read_positions_[producer_id], retained);
-          if (start >= visible || !begin_latest_lease(producer_id, start, retained, visible)) {
-            continue;
-          }
-          std::uint64_t position = start;
-          std::uint64_t sequence = lagged ? channel_->sequence_at_position(producer, retained)
-                                          : next_sequences_[producer_id];
-          if (sequence < next_sequences_[producer_id]) {
-            clear_latest_lease(producer_id);
-            continue;
-          }
-          const auto gap = lagged ? sequence - next_sequences_[producer_id] : 0;
-          std::uint32_t produced = 0;
-          while (produced < cap) {
-            auto message = channel_->try_read_from_ring(producer_id, position, sequence, visible);
-            if (!message || (message->meta & frame::FLAG_COMMITTED) == 0) {
-              break;
-            }
-            if (message->next_position < visible) {
-              hybrid_detail::prefetch_header(producer.ring, message->next_position);
-            }
-            position = message->next_position;
-            ++sequence;
-            if (is_expired(*message, now)) {
-              note_expired();
-              continue;
-            }
-            out[produced++] = *message;
-          }
-          if (lagged) {
-            increment_receive_count(producer, &ConsumerSharedState::lagged_messages, gap);
-          }
-          if (produced == 0) {
-            if (position != start) {
-              publish_latest_progress(producer_id, position, sequence);
-              cached_visible_pos_[producer_id] = visible;
-              skipped_expired = true;
-            }
-            clear_latest_lease(producer_id);
-            if (skipped_expired) {
-              last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
-              break;
-            }
-            continue;
-          }
-          read_positions_[producer_id] = position;
-          next_sequences_[producer_id] = sequence;
-          read_message_sequences_[producer_id] = sequence;
-          auto& lease = producer.shared.consumers[consumer_id_];
-          std::atomic_ref<std::uint64_t>(*lease.lease_end)
-              .store(position, std::memory_order_seq_cst);
-          cached_visible_pos_[producer_id] = visible;
-          last_hit_ring_ = static_cast<std::uint32_t>((producer_id + 1) % count);
-          return produced;
-        }
-        if (!skipped_expired) {
-          return 0;
-        }
-      }
-    }
+    Positions read_positions_;  ///< 各 producer ring 的本地读位置(字节)。
+    Positions next_sequences_;  ///< 各 producer ring 的期望序列号(Fifo 模式)。
+    Positions read_message_sequences_;  ///< 各 producer ring 已消费消息数。
+    Positions cached_visible_pos_;  ///< 各 producer ring 的可见位置缓存。
+    Positions flushed_positions_;  ///< 各环已回写共享内存的位置，用于 flush 去重。
+    std::uint64_t expired_messages_ = 0;  ///< 此端点本地已跳过的过期帧计数。
 
     std::uint64_t expected_sequence_ = 0;  ///< Ordered 模式下全局期望的下一序列号。
   };
