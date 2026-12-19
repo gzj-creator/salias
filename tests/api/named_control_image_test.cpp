@@ -14,8 +14,8 @@
 #include <string>
 #include <string_view>
 
-#include "core/channel/shared_hybrid_mpsc.hpp"
-#include "core/platform/asymmetric_fence.hpp"
+#include "ipc/shared_hybrid_mpsc.hpp"
+#include "ipc/asymmetric_fence.hpp"
 #include "salias/channel.hpp"
 
 namespace {

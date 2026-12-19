@@ -20,5 +20,5 @@ cp tools/hft_acceptance/acceptance.cpp "$output/"
 cp "$bin/../compile_commands.json" "$output/"
 mcpp --version >"$output/compiler.txt"
 sha256sum "$output"/{acceptance,acceptance.cpp,compile_commands.json} "$bin/libsalias.a" \
-  "$source"/{build.mcpp,mcpp.toml,src/core/channel/shared_hybrid_mpsc.hpp} >"$output/sha256.txt"
+  "$source"/{build.mcpp,mcpp.toml,src/ipc/shared_hybrid_mpsc.hpp} >"$output/sha256.txt"
 "$output/acceptance" --self-test >"$output/self-test.json"

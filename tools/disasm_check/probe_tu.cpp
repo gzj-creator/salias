@@ -33,6 +33,15 @@
 #include <type_traits>
 #include <utility>
 
+#if __has_include("salias/detail/ipc/fast_mpmc_ring.hpp")
+#include "salias/detail/ipc/fast_mpmc_ring.hpp"
+#include "salias/detail/ipc/fast_mpsc_ring.hpp"
+#include "salias/detail/common/ring_layout.hpp"
+#include "salias/detail/ipc/fast_spmc_ring.hpp"
+#include "salias/detail/ipc/fast_spsc_ring.hpp"
+#include "salias/config.hpp"
+#include "salias/detail/common/poll_buffer.hpp"
+#else
 #include "salias/detail/ring/fast_mpmc_ring.hpp"
 #include "salias/detail/ring/fast_mpsc_ring.hpp"
 #include "salias/detail/ring/fast_ring_layout.hpp"
@@ -40,13 +49,18 @@
 #include "salias/detail/ring/fast_spsc_ring.hpp"
 #include "salias/config.hpp"
 #include "salias/detail/poll_buffer.hpp"
+#endif
 #include "salias/error.hpp"
 #include "salias/fixed_channel.hpp"
 #include "salias/message.hpp"
 #include "salias/publisher.hpp"
 #include "salias/subscriber.hpp"
 
+#if __has_include("ipc/hybrid_detail.hpp")
+#include "ipc/hybrid_detail.hpp"
+#else
 #include "core/channel/hybrid_detail.hpp"
+#endif
 static_assert(sizeof(salias::channel::BatchClaim) > 0);
 
 // Mach-O 目标文件中 __text 起点的临时标号 ltmp0 与第一个函数同址，objdump -d 只显示 ltmp0。

@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "salias/salias.hpp"
-#include "salias/src/shm_util.hpp"
+#include "ipc/shm_util.hpp"
 
 namespace {
 using salias::Error;

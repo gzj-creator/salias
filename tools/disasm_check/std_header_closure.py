@@ -112,9 +112,16 @@ def standard_include_dirs(compiler: str) -> List[str]:
     return sorted(set(dirs))
 
 
+def _include_root(tree: str) -> str:
+    flat = os.path.join(tree, "include")
+    if os.path.isdir(os.path.join(flat, "salias")):
+        return flat
+    return os.path.join(tree, "src", "salias", "include")
+
+
 def public_headers(tree: str) -> List[str]:
-    """Return sorted header names relative to src/salias/include, e.g. 'salias/message.hpp'."""
-    include_root = os.path.join(tree, "src", "salias", "include")
+    """Return sorted header names relative to include/, e.g. 'salias/message.hpp'."""
+    include_root = _include_root(tree)
     public_root = os.path.join(include_root, "salias")
     if not os.path.isdir(public_root):
         raise ToolError("public header directory not found: %s" % public_root)
@@ -131,7 +138,7 @@ def standard_headers_of(
     compiler: str, tree: str, public_name: str, std_dirs: Set[str]
 ) -> List[str]:
     """Return the sorted standard header names in the include closure of one public header."""
-    include_root = os.path.join(tree, "src", "salias", "include")
+    include_root = _include_root(tree)
     src_root = os.path.join(tree, "src")
     args = [
         LANGUAGE_STANDARD,

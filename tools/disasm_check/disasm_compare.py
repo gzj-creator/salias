@@ -119,11 +119,16 @@ SIDE_TEXT = {"baseline": "基线", "candidate": "候选"}
 
 Unit = collections.namedtuple("Unit", "name command_of probe")
 UNITS = (
-    Unit("channel", "src/salias/src/channel.cpp", False),
-    Unit("probe_tu", "src/salias/src/channel.cpp", True),
-    Unit("magic_ring", "src/core/ring/magic_ring.cpp", False),
-    Unit("fixed_channel", "src/salias/src/fixed_channel.cpp", False),
+    Unit("channel", "src/ipc/channel.cpp", False),
+    Unit("probe_tu", "src/ipc/channel.cpp", True),
+    Unit("magic_ring", "src/common/ring/magic_ring.cpp", False),
+    Unit("fixed_channel", "src/ipc/fixed_channel.cpp", False),
 )
+LEGACY_UNIT_PATHS = {
+    "src/ipc/channel.cpp": ("src/salias/src/channel.cpp",),
+    "src/common/ring/magic_ring.cpp": ("src/core/ring/magic_ring.cpp",),
+    "src/ipc/fixed_channel.cpp": ("src/salias/src/fixed_channel.cpp",),
+}
 UNIT_BY_NAME = {unit.name: unit for unit in UNITS}
 
 # Options removed from the Release compile command.  LTO/IPO would move code
@@ -387,9 +392,16 @@ def entry_source(entry):
 
 
 def find_entry(entries, tree, relative, cc_path):
+    candidates = (relative,) + LEGACY_UNIT_PATHS.get(relative, ())
+    hits = []
     want = os.path.realpath(os.path.join(tree, relative))
-    hits = [entry for entry in entries
-            if entry.get("file") and os.path.realpath(entry_source(entry)) == want]
+    for cand in candidates:
+        cand_want = os.path.realpath(os.path.join(tree, cand))
+        hits = [entry for entry in entries
+                if entry.get("file") and os.path.realpath(entry_source(entry)) == cand_want]
+        if hits:
+            want = cand_want
+            break
     if not hits:
         similar = [str(entry.get("file")) for entry in entries
                    if str(entry.get("file", "")).endswith(relative)]

@@ -32,7 +32,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "core/platform/monotonic_clock.hpp"
+#include "common/platform/monotonic_clock.hpp"
 #include "salias/salias.hpp"
 
 namespace {  // 匿名命名空间：测试内部辅助类型与函数，仅本编译单元可见。

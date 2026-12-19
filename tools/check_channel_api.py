@@ -47,7 +47,7 @@ MANIFEST = ROOT / "doc/api/channel-api-manifest.json"
 README = ROOT / "README.md"
 API_DOC = ROOT / "doc/11-L7-api.md"
 MIGRATION = ROOT / "doc/migration/channel-api-convergence.md"
-UMBRELLA = ROOT / "src/salias/include/salias/salias.hpp"
+UMBRELLA = ROOT / "include/salias/salias.hpp"
 MODULE = ROOT / "src/salias.cppm"
 EXTRAS_MODULE = ROOT / "src/salias_extras.cppm"
 PACKAGE = ROOT / "mcpp.toml"
@@ -130,7 +130,7 @@ REMOVED_TYPE_EXPRESSIONS = {
 }
 REMOVED_TYPE_EXPRESSIONS.update({f"salias::{name}": f"salias::{name}" for name in V7_REMOVED})
 NEGATIVE_CONTRACT_TESTS = {REMOVED_TEST}
-CODE_ROOTS = ("src", "tests", "checks/modules", "checks/consumer", "bench", "example")
+CODE_ROOTS = ("include", "src", "tests", "checks/modules", "checks/consumer", "bench", "example")
 EXPECTED_COUNTS = {"core": 24, "compat": 0, "extras": 0, "removed": 36}
 EXPECTED_MODULE_COUNTS = {"core": 24, "extras": 0}
 FREEZE_PACKAGING_FILES = ("mcpp.toml", "build.mcpp")
@@ -313,7 +313,7 @@ def require_absent(text: str, pattern: str, label: str) -> None:
 
 def validate_extras_boundaries(data: dict, by_name: dict[str, dict]) -> None:
     for header in REMOVED_HEADERS:
-        if (ROOT / "src/salias/include/salias" / header).exists():
+        if (ROOT / "include/salias" / header).exists():
             fail(f"removed extras header still exists: salias/{header}")
 
     package = tomllib.loads(read(PACKAGE))
@@ -344,7 +344,7 @@ def validate_extras_boundaries(data: dict, by_name: dict[str, dict]) -> None:
 
 
 def validate_removed_code(by_name: dict[str, dict]) -> None:
-    channel_header = read(ROOT / "src/salias/include/salias/channel.hpp")
+    channel_header = read(ROOT / "include/salias/channel.hpp")
     module_text = read(MODULE)
     for alias in (*ALIASES, *V7_REMOVED):
         symbol = by_name.get(f"salias::{alias}")
@@ -416,7 +416,7 @@ def compile_must_fail(compiler: str, source: str, expected_token: str, label: st
         compiler,
         "-std=c++23",
         "-fsyntax-only",
-        f"-I{ROOT / 'src/salias/include'}",
+        f"-I{ROOT / 'include'}",
         "-x",
         "c++",
         "-",
@@ -500,8 +500,9 @@ def sha256_file(path: pathlib.Path) -> str:
 
 
 def freeze_paths() -> list[pathlib.Path]:
-    headers = sorted((ROOT / "src/salias/include/salias").rglob("*.hpp"))
-    headers += sorted((ROOT / "src/core").rglob("*.hpp"))
+    headers = sorted((ROOT / "include/salias").rglob("*.hpp"))
+    headers += sorted((ROOT / "src/common").rglob("*.hpp"))
+    headers += sorted((ROOT / "src/ipc").rglob("*.hpp"))
     files = [
         MANIFEST,
         MODULE,
@@ -541,7 +542,7 @@ def freeze_document(data: dict, symbols: list[dict]) -> dict:
 
 
 def current_wire_version() -> int:
-    channel_source = read(ROOT / "src/salias/src/channel.cpp")
+    channel_source = read(ROOT / "src/ipc/channel.cpp")
     match = re.search(r"kNamedVersion\s*=\s*([0-9]+)", channel_source)
     if not match:
         fail("cannot read kNamedVersion from channel.cpp")

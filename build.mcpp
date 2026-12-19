@@ -40,7 +40,7 @@ int main() {
   } else {
     prefix = "../../..";
   }
-  for (const auto* dir : {"src/salias/include", "src", "."}) {
+  for (const auto* dir : {"include", "src", "."}) {
     mcpp::cxxflag(("-Wp,-iquote," + (prefix / dir).string()).c_str());
   }
 }

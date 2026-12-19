@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-#include "core/frame/codec.hpp"
+#include "common/frame/codec.hpp"
 #include "salias/salias.hpp"
 #include "tools/final_bench/worker_common.hpp"
 #include "tools/profile_options.hpp"

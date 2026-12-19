@@ -15,7 +15,7 @@
  */
 
 #define SALIAS_TEST_HOOKS 1
-#include "core/platform/asymmetric_fence.hpp"
+#include "ipc/asymmetric_fence.hpp"
 
 #include <fcntl.h>
 #include <gtest/gtest.h>

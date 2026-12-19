@@ -2,7 +2,7 @@
  * @brief Measure public subscriber acquisition, including endpoint creation. Destruction is untimed.
  */
 #include "salias/salias.hpp"
-#include "core/platform/asymmetric_fence.hpp"
+#include "ipc/asymmetric_fence.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>

@@ -18,7 +18,7 @@
 
 #include "salias/channel.hpp"
 #include "salias/fixed_channel.hpp"
-#include "salias/src/shm_util.hpp"
+#include "ipc/shm_util.hpp"
 
 namespace {
 

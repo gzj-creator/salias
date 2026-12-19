@@ -13,7 +13,7 @@ path = "src/salias.cppm"
 # 与检查器共用同一份 C++ 运行库，避免静态与动态运行库同时进入测试进程。
 static_stdlib = false
 sources = ["src/salias.cppm", "src/**/*.cpp"]
-include_dirs = ["src/salias/include", "src"]
+include_dirs = ["include", "src"]
 cxxflags = ["-Wall", "-Wextra", "-Wpedantic", "-Werror"]
 ldflags = ["-pthread"]
 
@@ -40,77 +40,77 @@ required_features = ["mcpp-tests"]
 
 [targets.salias_example_concurrency_mpmc]
 kind = "bin"
-main = "example/concurrency/mpmc.cpp"
+main = "example/ipc/concurrency/mpmc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_concurrency_mpsc]
 kind = "bin"
-main = "example/concurrency/mpsc.cpp"
+main = "example/ipc/concurrency/mpsc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_concurrency_spmc]
 kind = "bin"
-main = "example/concurrency/spmc.cpp"
+main = "example/ipc/concurrency/spmc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_concurrency_spsc]
 kind = "bin"
-main = "example/concurrency/spsc.cpp"
+main = "example/ipc/concurrency/spsc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_fifo_mpmc]
 kind = "bin"
-main = "example/simple/fifo_mpmc.cpp"
+main = "example/ipc/simple/fifo_mpmc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_fifo_mpsc]
 kind = "bin"
-main = "example/simple/fifo_mpsc.cpp"
+main = "example/ipc/simple/fifo_mpsc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_fifo_mpsc_publisher]
 kind = "bin"
-main = "example/simple/fifo_mpsc_publisher.cpp"
+main = "example/ipc/simple/fifo_mpsc_publisher.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_fifo_mpsc_subscriber]
 kind = "bin"
-main = "example/simple/fifo_mpsc_subscriber.cpp"
+main = "example/ipc/simple/fifo_mpsc_subscriber.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_latest_mpmc]
 kind = "bin"
-main = "example/simple/latest_mpmc.cpp"
+main = "example/ipc/simple/latest_mpmc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_ordered_mpmc]
 kind = "bin"
-main = "example/simple/ordered_mpmc.cpp"
+main = "example/ipc/simple/ordered_mpmc.cpp"
 required_features = ["examples"]
 
 [targets.salias_example_simple_ordered_mpsc]
 kind = "bin"
-main = "example/simple/ordered_mpsc.cpp"
+main = "example/ipc/simple/ordered_mpsc.cpp"
 required_features = ["examples"]
 
 [targets.salias_latest_ring_bench]
 kind = "bin"
-main = "bench/latest_ring_bench.cpp"
+main = "bench/ipc/latest_ring_bench.cpp"
 required_features = ["benchmarks"]
 
 [targets.salias_bench_channel_stress]
 kind = "bin"
-main = "bench/channel_stress.cpp"
+main = "bench/ipc/channel_stress.cpp"
 required_features = ["benchmarks"]
 
 [targets.salias_hotpath_ab]
 kind = "bin"
-main = "bench/hotpath_ab.cpp"
+main = "bench/ipc/hotpath_ab.cpp"
 required_features = ["benchmarks"]
 
 [targets.salias_receiver_scan]
 kind = "bin"
-main = "bench/receiver_scan.cpp"
+main = "bench/ipc/receiver_scan.cpp"
 required_features = ["benchmarks"]
 
 [targets.salias_final_publisher]
@@ -130,17 +130,17 @@ required_features = ["ipc"]
 
 [targets.salias_fast_ring_compare]
 kind = "bin"
-main = "bench/fast_ring_compare.cpp"
+main = "bench/ipc/fast_ring_compare.cpp"
 required_features = ["ipc"]
 
 [targets.salias_fast_ring_latency]
 kind = "bin"
-main = "bench/fast_ring_latency.cpp"
+main = "bench/ipc/fast_ring_latency.cpp"
 required_features = ["ipc"]
 
 [targets.salias_fixed_channel_poll_compare]
 kind = "bin"
-main = "bench/fixed_channel_poll_compare.cpp"
+main = "bench/ipc/fixed_channel_poll_compare.cpp"
 required_features = ["ipc"]
 
 [targets.salias_hft_acceptance]

@@ -13,7 +13,7 @@ standard = "c++23"
 
 [build]
 sources = ["src/**/*.cpp"]
-include_dirs = ["src/salias/include", "src", "tools/aeron_compare"]
+include_dirs = ["include", "src/salias/include", "src", "tools/aeron_compare"]
 cxxflags = ["-DNDEBUG", "-march=native"]
 ldflags = ["-pthread", "-lrt", "-ldl"]
 
