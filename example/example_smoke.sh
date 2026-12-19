@@ -6,7 +6,8 @@ BIN="$(python3 "$ROOT_DIR/tools/mcpp/bin_dir.py" . --features examples)"
 MPSC_SUBSCRIBER="$BIN/salias_example_simple_fifo_mpsc_subscriber"
 MPSC_PUBLISHER="$BIN/salias_example_simple_fifo_mpsc_publisher"
 for name in simple_fifo_mpsc simple_ordered_mpsc simple_fifo_mpmc simple_ordered_mpmc \
-            simple_latest_mpmc concurrency_spsc concurrency_mpsc concurrency_spmc concurrency_mpmc; do
+            simple_latest_mpmc concurrency_spsc concurrency_mpsc concurrency_spmc concurrency_mpmc \
+            udp_spsc both_local_and_remote; do
   "$BIN/salias_example_$name"
 done
 

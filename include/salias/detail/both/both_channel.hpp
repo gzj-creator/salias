@@ -244,7 +244,7 @@ class TypedVarEgressEngine {
 template <Mode M, WireSchema Schema>
 class TypedVarIngressEngine {
   using T = typename Schema::message_type;
-  static constexpr Mode kWireMode = Mode::FifoSpsc;
+  static constexpr Mode kWireMode = Mode::FifoMpsc;
 
  public:
   using ShmPub = Publisher<M, Schema, Transport::Ipc>;

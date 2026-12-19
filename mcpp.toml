@@ -93,6 +93,16 @@ kind = "bin"
 main = "example/ipc/simple/ordered_mpsc.cpp"
 required_features = ["examples"]
 
+[targets.salias_example_udp_spsc]
+kind = "bin"
+main = "example/udp/udp_spsc.cpp"
+required_features = ["examples"]
+
+[targets.salias_example_both_local_and_remote]
+kind = "bin"
+main = "example/both/both_local_and_remote.cpp"
+required_features = ["examples"]
+
 [targets.salias_latest_ring_bench]
 kind = "bin"
 main = "bench/ipc/latest_ring_bench.cpp"
@@ -111,6 +121,16 @@ required_features = ["benchmarks"]
 [targets.salias_receiver_scan]
 kind = "bin"
 main = "bench/ipc/receiver_scan.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_udp_transport_bench]
+kind = "bin"
+main = "bench/udp/udp_transport_bench.cpp"
+required_features = ["benchmarks"]
+
+[targets.salias_both_tail_latency_bench]
+kind = "bin"
+main = "bench/both/both_tail_latency_bench.cpp"
 required_features = ["benchmarks"]
 
 [targets.salias_final_publisher]

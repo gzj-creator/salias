@@ -563,6 +563,7 @@ class UdpStreamRxCore {
     std::uint32_t active_epoch = 0;
     bool schema_validated = false;
     Ipv4Endpoint sender_ep{};
+    std::size_t rx_sock_idx = 0;
     std::size_t remote_max_payload = 1448;
     NakController nak;
     std::uint64_t last_sm_sent_ns = 0;
@@ -599,21 +600,45 @@ class UdpStreamRxCore {
     fixed_lanes_.assign(ops.begin(), ops.end());
   }
 
+  /// 挂载 port_sharding 的额外接收分片套接字（编号 1..num_rx_queues-1）
+  void attach_sharded_sockets(std::vector<UdpSocket> extra_socks,
+                              std::vector<Ipv4Endpoint> mcast_peers) noexcept {
+    extra_socks_ = std::move(extra_socks);
+    shard_mcast_peers_ = std::move(mcast_peers);
+  }
+
   Result<std::uint64_t> pump() noexcept {
     if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
 
     const std::size_t batch_limit = (cfg_.profile == Profile::LowLatency) ? 16u : 64u;
-    auto buf = rx_arena_.prepare(batch_limit);
-    auto got = sock_.recv_batch(buf);
-    if (!got) return salias::unexpected(got.error());
+    std::uint64_t now_ns = 0;
 
-    const std::uint64_t now_ns =
-        (*got > 0 || has_active_nak()) ? now_monotonic_ns() : cached_now_ns_;
-    if (now_ns != 0) cached_now_ns_ = now_ns;
+    auto drain_one = [&](UdpSocket& s, std::size_t sock_idx) noexcept -> Result<void> {
+      auto buf = rx_arena_.prepare(batch_limit);
+      auto got = s.recv_batch(buf);
+      if (!got) return salias::unexpected(got.error());
+      if (*got == 0) return {};
+      if (now_ns == 0) {
+        now_ns = now_monotonic_ns();
+        cached_now_ns_ = now_ns;
+      }
+      for (std::size_t i = 0; i < *got; ++i) {
+        process_datagram(buf[i], sock_idx, now_ns);
+        if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+      }
+      return {};
+    };
 
-    for (std::size_t i = 0; i < *got; ++i) {
-      process_datagram(buf[i], now_ns != 0 ? now_ns : now_monotonic_ns());
-      if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    if (auto r0 = drain_one(sock_, 0); !r0) return salias::unexpected(r0.error());
+    for (std::size_t q = 0; q < extra_socks_.size(); ++q) {
+      if (auto rq = drain_one(extra_socks_[q], q + 1u); !rq) {
+        return salias::unexpected(rq.error());
+      }
+    }
+
+    if (now_ns == 0) {
+      now_ns = has_active_nak() ? now_monotonic_ns() : cached_now_ns_;
+      if (now_ns != 0) cached_now_ns_ = now_ns;
     }
 
     // 检查各活跃 lane 的乱序 NAK 定时器
@@ -702,7 +727,8 @@ class UdpStreamRxCore {
     return fixed_lanes_[idx].first_missing(fixed_lanes_[idx].ctx, contiguous, &out_sack_mask);
   }
 
-  void process_datagram(const IncomingDatagram& d, std::uint64_t now_ns) noexcept {
+  void process_datagram(const IncomingDatagram& d, std::size_t rx_sock_idx,
+                        std::uint64_t now_ns) noexcept {
     if (d.size < kSludHeaderBytes) return;
     SludHeader hdr{};
     std::memcpy(&hdr, d.buffer, sizeof(hdr));
@@ -749,6 +775,7 @@ class UdpStreamRxCore {
 
     if (d.sender.valid_port()) {
       lane.sender_ep = d.sender;
+      lane.rx_sock_idx = rx_sock_idx;
     }
 
     if (kind == PacketKind::Hello && hdr.payload_bytes >= sizeof(HelloBody)) {
@@ -877,25 +904,34 @@ class UdpStreamRxCore {
                                 bool multicast_also = false) noexcept {
     finalize_packet_crc(pkt, cfg_.enable_crc32c);
     const auto& lane = lanes_[lane_idx];
-    if (sock_.is_connected()) {
+    UdpSocket& active_sock =
+        (lane.rx_sock_idx > 0 && lane.rx_sock_idx <= extra_socks_.size())
+            ? extra_socks_[lane.rx_sock_idx - 1u]
+            : sock_;
+    const Ipv4Endpoint& active_mcast_peer =
+        (lane.rx_sock_idx > 0 && lane.rx_sock_idx <= shard_mcast_peers_.size())
+            ? shard_mcast_peers_[lane.rx_sock_idx - 1u]
+            : default_peer_;
+
+    if (active_sock.is_connected()) {
       OutgoingDatagram out{};
       fill_outgoing_iov(out, pkt);
-      (void)sock_.send_one(out);
+      (void)active_sock.send_one(out);
       return;
     }
     if (lane.sender_ep.valid_port()) {
       OutgoingDatagram out{};
       out.peer = &lane.sender_ep;
       fill_outgoing_iov(out, pkt);
-      (void)sock_.send_one(out);
+      (void)active_sock.send_one(out);
     }
-    // 组播 NAK 抑制：若配置了组播组，同时向组播组广播 NAK 以便同组其他订阅者监听抑制自身 NAK！
-    if (multicast_also && is_multicast_ && default_peer_.valid_port() &&
-        default_peer_ != lane.sender_ep) {
+    // 组播 NAK 抑制：若配置了组播组，同时向对应分片组播组广播 NAK 以便同组兄弟订阅者抑制自身 NAK！
+    if (multicast_also && is_multicast_ && active_mcast_peer.valid_port() &&
+        active_mcast_peer != lane.sender_ep) {
       OutgoingDatagram mcast_out{};
-      mcast_out.peer = &default_peer_;
+      mcast_out.peer = &active_mcast_peer;
       fill_outgoing_iov(mcast_out, pkt);
-      (void)sock_.send_one(mcast_out);
+      (void)active_sock.send_one(mcast_out);
     }
   }
 
@@ -987,7 +1023,9 @@ class UdpStreamRxCore {
   bool is_multicast_ = false;
 
   UdpSocket sock_;
+  std::vector<UdpSocket> extra_socks_{};
   Ipv4Endpoint default_peer_{};
+  std::vector<Ipv4Endpoint> shard_mcast_peers_{};
   RecvBatchArena rx_arena_;
 
   std::vector<LaneState> lanes_;

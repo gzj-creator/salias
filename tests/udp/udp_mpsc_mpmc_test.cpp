@@ -1,0 +1,688 @@
+#include "salias/salias.hpp"
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+
+struct Msg16 {
+  std::uint32_t producer = 0;
+  std::uint32_t seq = 0;
+  std::uint64_t payload = 0;
+};
+static_assert(sizeof(Msg16) == 16);
+
+using Msg16Schema = salias::Schema<Msg16, 0x4D504D433136ULL, 1>;
+
+std::uint16_t pick_unused_port_pair(std::uint16_t count) {
+  for (int attempt = 0; attempt < 64; ++attempt) {
+    int probe = ::socket(AF_INET, SOCK_DGRAM, 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    addr.sin_port = 0;
+    if (::bind(probe, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
+      ::close(probe);
+      continue;
+    }
+    sockaddr_in actual{};
+    socklen_t len = sizeof(actual);
+    (void)::getsockname(probe, reinterpret_cast<sockaddr*>(&actual), &len);
+    const std::uint16_t base = ntohs(actual.sin_port);
+    ::close(probe);
+    if (static_cast<std::uint32_t>(base) + count > 65000u) continue;
+
+    // 确认连续 count 个端口均空闲
+    std::vector<int> fds;
+    bool all_ok = true;
+    for (std::uint16_t i = 0; i < count; ++i) {
+      int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+      sockaddr_in a{};
+      a.sin_family = AF_INET;
+      (void)::inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
+      a.sin_port = htons(static_cast<std::uint16_t>(base + i));
+      if (::bind(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a)) != 0) {
+        ::close(fd);
+        all_ok = false;
+        break;
+      }
+      fds.push_back(fd);
+    }
+    for (int fd : fds) ::close(fd);
+    if (all_ok) return base;
+  }
+  return 49152;
+}
+
+std::string unique_shm_name(const char* tag) {
+  static std::atomic<std::uint32_t> seq{1};
+  return std::string("salias-p4-") + tag + "-" + std::to_string(::getpid()) + "-" +
+         std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+}
+
+TEST(UdpMpscMpmcTest, MultiThreadedMpscVarAndFixedIndependentSockets) {
+  constexpr std::size_t kProducers = 4;
+  constexpr std::uint32_t kPerProdVar = 300;
+
+  // 1. 变长 Channel<FifoMpsc, Udp>：4 写线程（每线程独立 Connected UDP Socket）-> 1 读线程
+  {
+    using MpscChan =
+        salias::Channel<salias::Mode::FifoMpsc, Msg16Schema, salias::Transport::Udp>;
+    salias::UdpConfig rx_cfg{};
+    rx_cfg.channel_id = 4001;
+    rx_cfg.num_producers = kProducers;
+    rx_cfg.num_consumers = 1;
+    rx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    rx_cfg.ring_bytes = 64u << 10;
+
+    auto rx_ch = MpscChan::create(rx_cfg);
+    ASSERT_TRUE(rx_ch.has_value());
+    auto sub = rx_ch->subscriber();
+    ASSERT_TRUE(sub.has_value());
+
+    salias::UdpConfig tx_cfg{};
+    tx_cfg.channel_id = 4001;
+    tx_cfg.num_producers = kProducers;
+    tx_cfg.num_consumers = 1;
+    tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    tx_cfg.peer = rx_ch->local_endpoint();
+    tx_cfg.ring_bytes = 64u << 10;
+
+    auto tx_ch = MpscChan::connect(tx_cfg);
+    ASSERT_TRUE(tx_ch.has_value());
+
+    std::vector<salias::Publisher<salias::Mode::FifoMpsc, Msg16Schema, salias::Transport::Udp>>
+        pubs;
+    std::set<int> fds;
+    for (std::size_t p = 0; p < kProducers; ++p) {
+      auto pub = tx_ch->publisher(p);
+      ASSERT_TRUE(pub.has_value());
+      fds.insert(pub->native_handle());
+      pubs.push_back(std::move(*pub));
+    }
+    // 关键验证：每个生产者独占独立 socket fd，零用户态锁与内核 sk_lock 争用！
+    EXPECT_EQ(fds.size(), kProducers);
+
+    std::atomic<bool> done_rx{false};
+    std::vector<std::jthread> writers;
+    for (std::size_t p = 0; p < kProducers; ++p) {
+      writers.emplace_back([&, p]() {
+        std::uint32_t sent = 0;
+        const auto deadline = std::chrono::steady_clock::now() + 6s;
+        while (sent < kPerProdVar && std::chrono::steady_clock::now() < deadline) {
+          Msg16 m{.producer = static_cast<std::uint32_t>(p),
+                  .seq = sent,
+                  .payload = (static_cast<std::uint64_t>(p) << 32u) | sent};
+          if (pubs[p].send(m)) {
+            ++sent;
+          } else {
+            (void)pubs[p].progress();
+            std::this_thread::sleep_for(50us);
+          }
+        }
+        // 持续推进直到接收端完成消费（响应尾包 PTO / 重传）
+        while (!done_rx.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+          (void)pubs[p].progress();
+          std::this_thread::sleep_for(100us);
+        }
+      });
+    }
+
+    std::array<std::uint32_t, kProducers> expected{0, 0, 0, 0};
+    std::size_t total = 0;
+    bool order_ok = true;
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while (total < kProducers * kPerProdVar && std::chrono::steady_clock::now() < deadline) {
+      const std::size_t n = sub->poll([&](const Msg16& m) noexcept {
+        if (m.producer >= kProducers || m.seq != expected[m.producer] ||
+            m.payload != ((static_cast<std::uint64_t>(m.producer) << 32u) | m.seq)) {
+          order_ok = false;
+          return;
+        }
+        ++expected[m.producer];
+        ++total;
+      });
+      if (n == 0) std::this_thread::sleep_for(50us);
+    }
+    done_rx.store(true, std::memory_order_release);
+    writers.clear();
+
+    EXPECT_TRUE(order_ok);
+    EXPECT_EQ(total, kProducers * kPerProdVar);
+    for (std::size_t p = 0; p < kProducers; ++p) {
+      EXPECT_EQ(expected[p], kPerProdVar);
+    }
+  }
+
+  // 2. 定长 FixedChannel<Mpsc, Udp>：4 写线程 -> 1 读线程
+  {
+    constexpr std::uint32_t kPerProdFixed = 400;
+    using FixedMpsc =
+        salias::FixedChannel<salias::FixedTopology::Mpsc, Msg16Schema, 256, kProducers, 1,
+                             salias::Transport::Udp>;
+    salias::UdpConfig rx_cfg{};
+    rx_cfg.channel_id = 4002;
+    rx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    auto rx_ch = FixedMpsc::create(rx_cfg);
+    ASSERT_TRUE(rx_ch.has_value());
+    auto sub = rx_ch->subscriber();
+    ASSERT_TRUE(sub.has_value());
+
+    salias::UdpConfig tx_cfg{};
+    tx_cfg.channel_id = 4002;
+    tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    tx_cfg.peer = rx_ch->local_endpoint();
+    auto tx_ch = FixedMpsc::connect(tx_cfg);
+    ASSERT_TRUE(tx_ch.has_value());
+
+    std::vector<typename FixedMpsc::Publisher> pubs;
+    std::set<int> fds;
+    for (std::size_t p = 0; p < kProducers; ++p) {
+      auto pub = tx_ch->publisher(p);
+      ASSERT_TRUE(pub.has_value());
+      fds.insert(pub->native_handle());
+      pubs.push_back(std::move(*pub));
+    }
+    EXPECT_EQ(fds.size(), kProducers);
+
+    std::atomic<bool> done_rx{false};
+    std::vector<std::jthread> writers;
+    for (std::size_t p = 0; p < kProducers; ++p) {
+      writers.emplace_back([&, p]() {
+        std::uint32_t sent = 0;
+        const auto deadline = std::chrono::steady_clock::now() + 6s;
+        while (sent < kPerProdFixed && std::chrono::steady_clock::now() < deadline) {
+          Msg16 m{.producer = static_cast<std::uint32_t>(p),
+                  .seq = sent,
+                  .payload = 0xABC00000ull + (p * 10000u) + sent};
+          if (pubs[p].send(m)) {
+            ++sent;
+          } else {
+            (void)pubs[p].progress();
+            std::this_thread::sleep_for(50us);
+          }
+        }
+        while (!done_rx.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+          (void)pubs[p].progress();
+          std::this_thread::sleep_for(100us);
+        }
+      });
+    }
+
+    std::array<std::uint32_t, kProducers> expected{0, 0, 0, 0};
+    std::size_t total = 0;
+    bool order_ok = true;
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while (total < kProducers * kPerProdFixed && std::chrono::steady_clock::now() < deadline) {
+      const std::size_t n = sub->poll([&](const Msg16& m) noexcept {
+        if (m.producer >= kProducers || m.seq != expected[m.producer]) {
+          order_ok = false;
+          return;
+        }
+        ++expected[m.producer];
+        ++total;
+      });
+      if (n == 0) std::this_thread::sleep_for(50us);
+    }
+    done_rx.store(true, std::memory_order_release);
+    writers.clear();
+
+    EXPECT_TRUE(order_ok);
+    EXPECT_EQ(total, kProducers * kPerProdFixed);
+  }
+}
+
+TEST(UdpMpscMpmcTest, MultiThreadedMpmcMulticastAndMultiUnicast) {
+  constexpr std::size_t kP = 2;
+  constexpr std::size_t kC = 3;
+  constexpr std::uint32_t kPerP = 250;
+
+  // 1. Multicast MPMC：2 写线程 × 3 组播订阅者（Channel<FifoMpmc, Udp>）
+  {
+    const std::uint16_t mport = pick_unused_port_pair(1);
+    salias::UdpConfig rx_cfg{};
+    rx_cfg.channel_id = 4010;
+    rx_cfg.num_producers = kP;
+    rx_cfg.num_consumers = kC;
+    rx_cfg.fanout = salias::UdpFanout::Multicast;
+    rx_cfg.local = salias::EndpointAddress{"0.0.0.0", mport};
+    rx_cfg.peer = salias::EndpointAddress{"239.255.14.10", mport};
+    rx_cfg.multicast_interface = "127.0.0.1";
+    rx_cfg.ring_bytes = 64u << 10;
+
+    using MpmcChan =
+        salias::Channel<salias::Mode::FifoMpmc, Msg16Schema, salias::Transport::Udp>;
+    auto rx_ch = MpmcChan::create(rx_cfg);
+    ASSERT_TRUE(rx_ch.has_value());
+    std::vector<salias::Subscriber<salias::Mode::FifoMpmc, Msg16Schema, salias::Transport::Udp>>
+        subs;
+    for (std::size_t c = 0; c < kC; ++c) {
+      auto s = rx_ch->subscriber();
+      ASSERT_TRUE(s.has_value());
+      subs.push_back(std::move(*s));
+    }
+
+    salias::UdpConfig tx_cfg = rx_cfg;
+    tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    auto tx_ch = MpmcChan::connect(tx_cfg);
+    ASSERT_TRUE(tx_ch.has_value());
+    auto pub0 = tx_ch->publisher(0);
+    auto pub1 = tx_ch->publisher(1);
+    ASSERT_TRUE(pub0 && pub1);
+
+    // 握手确保 3 个订阅者与 2 个生产者均完成就绪
+    auto deadline = std::chrono::steady_clock::now() + 3s;
+    std::array<bool, kC> sub_ready{false, false, false};
+    while ((!sub_ready[0] || !sub_ready[1] || !sub_ready[2]) &&
+           std::chrono::steady_clock::now() < deadline) {
+      (void)pub0->progress();
+      (void)pub1->progress();
+      for (std::size_t c = 0; c < kC; ++c) {
+        if (!sub_ready[c] && subs[c].wait_ready(2ms).has_value()) sub_ready[c] = true;
+      }
+    }
+    ASSERT_TRUE(sub_ready[0] && sub_ready[1] && sub_ready[2]);
+
+    std::atomic<bool> done{false};
+    auto writer_fn = [&](auto& pub, std::uint32_t pid) {
+      std::uint32_t sent = 0;
+      const auto dl = std::chrono::steady_clock::now() + 6s;
+      while (sent < kPerP && std::chrono::steady_clock::now() < dl) {
+        Msg16 m{.producer = pid, .seq = sent, .payload = 1000u * pid + sent};
+        if (pub.send(m)) {
+          ++sent;
+        } else {
+          (void)pub.progress();
+          std::this_thread::sleep_for(50us);
+        }
+      }
+      while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+        (void)pub.progress();
+        std::this_thread::sleep_for(100us);
+      }
+    };
+
+    std::jthread t0([&]() { writer_fn(*pub0, 0u); });
+    std::jthread t1([&]() { writer_fn(*pub1, 1u); });
+
+    std::array<std::array<std::uint32_t, kP>, kC> exp{};
+    std::array<std::size_t, kC> totals{0, 0, 0};
+    bool ok = true;
+    deadline = std::chrono::steady_clock::now() + 6s;
+    while ((totals[0] < kP * kPerP || totals[1] < kP * kPerP || totals[2] < kP * kPerP) &&
+           std::chrono::steady_clock::now() < deadline) {
+      for (std::size_t c = 0; c < kC; ++c) {
+        (void)subs[c].poll([&](const Msg16& m) noexcept {
+          if (m.producer >= kP || m.seq != exp[c][m.producer]) {
+            ok = false;
+            return;
+          }
+          ++exp[c][m.producer];
+          ++totals[c];
+        });
+      }
+      std::this_thread::sleep_for(50us);
+    }
+    done.store(true, std::memory_order_release);
+    t0.join();
+    t1.join();
+
+    EXPECT_TRUE(ok);
+    for (std::size_t c = 0; c < kC; ++c) {
+      EXPECT_EQ(totals[c], kP * kPerP);
+    }
+  }
+
+  // 2. MultiUnicast MPMC：2 写线程 × 3 单播订阅者（FixedChannel<Mpmc, Udp>）
+  {
+    using FixedMpmc =
+        salias::FixedChannel<salias::FixedTopology::Mpmc, Msg16Schema, 256, kP, kC,
+                             salias::Transport::Udp>;
+    using FixedRxSingle =
+        salias::FixedChannel<salias::FixedTopology::Mpsc, Msg16Schema, 256, kP, 1,
+                             salias::Transport::Udp>;
+    std::vector<FixedRxSingle> rx_chs;
+    std::vector<typename FixedRxSingle::Subscriber> subs;
+    std::vector<salias::EndpointAddress> peers;
+    for (std::size_t c = 0; c < kC; ++c) {
+      salias::UdpConfig rcfg{};
+      rcfg.channel_id = 4011;
+      rcfg.fanout = salias::UdpFanout::MultiUnicast;
+      rcfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+      auto ch = FixedRxSingle::create(rcfg);
+      ASSERT_TRUE(ch.has_value());
+      auto s = ch->subscriber();
+      ASSERT_TRUE(s.has_value());
+      peers.push_back(ch->local_endpoint());
+      rx_chs.push_back(std::move(*ch));
+      subs.push_back(std::move(*s));
+    }
+
+    salias::UdpConfig tx_cfg{};
+    tx_cfg.channel_id = 4011;
+    tx_cfg.fanout = salias::UdpFanout::MultiUnicast;
+    tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    tx_cfg.unicast_peers = peers;
+    auto tx_ch = FixedMpmc::connect(tx_cfg);
+    ASSERT_TRUE(tx_ch.has_value());
+    auto pub0 = tx_ch->publisher(0);
+    auto pub1 = tx_ch->publisher(1);
+    ASSERT_TRUE(pub0 && pub1);
+
+    std::atomic<bool> done{false};
+    auto writer_fn = [&](auto& pub, std::uint32_t pid) {
+      std::uint32_t sent = 0;
+      const auto dl = std::chrono::steady_clock::now() + 6s;
+      while (sent < kPerP && std::chrono::steady_clock::now() < dl) {
+        Msg16 m{.producer = pid, .seq = sent, .payload = 2000u * pid + sent};
+        if (pub.send(m)) {
+          ++sent;
+        } else {
+          (void)pub.progress();
+          std::this_thread::sleep_for(50us);
+        }
+      }
+      while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+        (void)pub.progress();
+        std::this_thread::sleep_for(100us);
+      }
+    };
+    std::jthread t0([&]() { writer_fn(*pub0, 0u); });
+    std::jthread t1([&]() { writer_fn(*pub1, 1u); });
+
+    std::array<std::array<std::uint32_t, kP>, kC> exp{};
+    std::array<std::size_t, kC> totals{0, 0, 0};
+    bool ok = true;
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while ((totals[0] < kP * kPerP || totals[1] < kP * kPerP || totals[2] < kP * kPerP) &&
+           std::chrono::steady_clock::now() < deadline) {
+      for (std::size_t c = 0; c < kC; ++c) {
+        (void)subs[c].poll([&](const Msg16& m) noexcept {
+          if (m.producer >= kP || m.seq != exp[c][m.producer]) {
+            ok = false;
+            return;
+          }
+          ++exp[c][m.producer];
+          ++totals[c];
+        });
+      }
+      std::this_thread::sleep_for(50us);
+    }
+    done.store(true, std::memory_order_release);
+    t0.join();
+    t1.join();
+
+    EXPECT_TRUE(ok);
+    for (std::size_t c = 0; c < kC; ++c) {
+      EXPECT_EQ(totals[c], kP * kPerP);
+    }
+  }
+}
+
+TEST(UdpMpscMpmcTest, PortShardingRssMultiQueueMpmc) {
+  // 4 生产者 × 2 组播订阅者，开启 port_sharding = true, num_rx_queues = 2：
+  // producer 0,2 -> base_port+0；producer 1,3 -> base_port+1
+  constexpr std::size_t kP = 4;
+  constexpr std::size_t kC = 2;
+  constexpr std::uint32_t kPerP = 200;
+  const std::uint16_t base_port = pick_unused_port_pair(2);
+
+  salias::UdpConfig rx_cfg{};
+  rx_cfg.channel_id = 4020;
+  rx_cfg.num_producers = kP;
+  rx_cfg.num_consumers = kC;
+  rx_cfg.fanout = salias::UdpFanout::Multicast;
+  rx_cfg.local = salias::EndpointAddress{"0.0.0.0", base_port};
+  rx_cfg.peer = salias::EndpointAddress{"239.255.14.20", base_port};
+  rx_cfg.multicast_interface = "127.0.0.1";
+  rx_cfg.port_sharding = true;
+  rx_cfg.num_rx_queues = 2;
+  rx_cfg.enable_crc32c = true;
+  rx_cfg.ring_bytes = 64u << 10;
+
+  using MpmcChan =
+      salias::Channel<salias::Mode::FifoMpmc, Msg16Schema, salias::Transport::Udp>;
+  auto rx_ch = MpmcChan::create(rx_cfg);
+  ASSERT_TRUE(rx_ch.has_value());
+  auto s0 = rx_ch->subscriber();
+  auto s1 = rx_ch->subscriber();
+  ASSERT_TRUE(s0 && s1);
+
+  salias::UdpConfig tx_cfg = rx_cfg;
+  tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  auto tx_ch = MpmcChan::connect(tx_cfg);
+  ASSERT_TRUE(tx_ch.has_value());
+
+  std::vector<salias::Publisher<salias::Mode::FifoMpmc, Msg16Schema, salias::Transport::Udp>> pubs;
+  for (std::size_t p = 0; p < kP; ++p) {
+    auto pub = tx_ch->publisher(p);
+    ASSERT_TRUE(pub.has_value());
+    pubs.push_back(std::move(*pub));
+  }
+
+  std::atomic<bool> done{false};
+  std::vector<std::jthread> writers;
+  for (std::size_t p = 0; p < kP; ++p) {
+    writers.emplace_back([&, p]() {
+      std::uint32_t sent = 0;
+      const auto dl = std::chrono::steady_clock::now() + 6s;
+      while (sent < kPerP && std::chrono::steady_clock::now() < dl) {
+        Msg16 m{.producer = static_cast<std::uint32_t>(p),
+                .seq = sent,
+                .payload = 0x55000000ull + p * 1000u + sent};
+        if (pubs[p].send(m)) {
+          ++sent;
+        } else {
+          (void)pubs[p].progress();
+          std::this_thread::sleep_for(50us);
+        }
+      }
+      while (!done.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < dl) {
+        (void)pubs[p].progress();
+        std::this_thread::sleep_for(100us);
+      }
+    });
+  }
+
+  std::array<std::array<std::uint32_t, kP>, kC> exp{};
+  std::array<std::size_t, kC> totals{0, 0};
+  bool ok = true;
+  const auto deadline = std::chrono::steady_clock::now() + 6s;
+  while ((totals[0] < kP * kPerP || totals[1] < kP * kPerP) &&
+         std::chrono::steady_clock::now() < deadline) {
+    auto drain = [&](auto& sub, std::size_t ci) {
+      (void)sub.poll([&](const Msg16& m) noexcept {
+        if (m.producer >= kP || m.seq != exp[ci][m.producer]) {
+          ok = false;
+          return;
+        }
+        ++exp[ci][m.producer];
+        ++totals[ci];
+      });
+    };
+    drain(*s0, 0);
+    drain(*s1, 1);
+    std::this_thread::sleep_for(50us);
+  }
+  done.store(true, std::memory_order_release);
+  writers.clear();
+
+  EXPECT_TRUE(ok);
+  EXPECT_EQ(totals[0], kP * kPerP);
+  EXPECT_EQ(totals[1], kP * kPerP);
+}
+
+TEST(UdpMpscMpmcTest, BothModeMultiProducerOrderedMpmcHostTrunkingPreservesGlobalOrder) {
+  // Host A：2 个并发生产者写入 OrderedMpmc Both 通道 ->
+  //   1) 本机纯 Transport::Ipc::connect(shm_name) 消费者读取严格全局序；
+  //   2) Host A 后台单干线 Egress 将 2 写者合并为单条高密度 UDP 干线发往 Host B；
+  // 断言：本机 SHM 序列与远端 UDP 序列的 (producer, seq) 全局顺序 100% 逐条一致！
+  constexpr std::uint32_t kPerP = 300;
+  constexpr std::size_t kTotal = 2 * kPerP;
+
+  using RemoteRx =
+      salias::Channel<salias::Mode::FifoSpsc, Msg16Schema, salias::Transport::Udp>;
+  salias::UdpConfig rcfg{};
+  rcfg.channel_id = 4030;
+  rcfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  auto remote_ch = RemoteRx::create(rcfg);
+  ASSERT_TRUE(remote_ch.has_value());
+  auto remote_sub = remote_ch->subscriber();
+  ASSERT_TRUE(remote_sub.has_value());
+
+  const std::string shm_name = unique_shm_name("ord-trunk");
+  using BothOrdered =
+      salias::Channel<salias::Mode::OrderedMpmc, Msg16Schema, salias::Transport::Both>;
+  salias::BothConfig bcfg{};
+  bcfg.shm.name = shm_name;
+  bcfg.shm.capacity = 256u << 10;
+  bcfg.shm.num_producers = 2;
+  bcfg.shm.num_consumers = 2;  // 槽 0 留给本机 Ipc，槽 1 留给 Egress 干线
+  bcfg.udp.channel_id = 4030;
+  bcfg.udp.local = salias::EndpointAddress{"127.0.0.1", 0};
+  bcfg.udp.peer = remote_ch->local_endpoint();
+  bcfg.drive_mode = salias::BothDriveMode::DedicatedThread;
+
+  auto both_ch = BothOrdered::create(bcfg);
+  ASSERT_TRUE(both_ch.has_value());
+  auto pub0 = both_ch->publisher();
+  auto pub1 = both_ch->publisher();
+  ASSERT_TRUE(pub0 && pub1);
+
+  using PureIpc =
+      salias::Channel<salias::Mode::OrderedMpmc, Msg16Schema, salias::Transport::Ipc>;
+  auto local_ipc = PureIpc::connect(shm_name);
+  ASSERT_TRUE(local_ipc.has_value());
+  auto local_sub = local_ipc->subscriber();
+  ASSERT_TRUE(local_sub.has_value());
+
+  // 等待远端干线握手就绪
+  ASSERT_TRUE(remote_sub->wait_ready(2s).has_value());
+
+  auto write_fn = [&](auto& pub, std::uint32_t pid) {
+    for (std::uint32_t s = 0; s < kPerP; ++s) {
+      Msg16 m{.producer = pid, .seq = s, .payload = (static_cast<std::uint64_t>(pid) << 32u) | s};
+      while (!pub.send(m)) {
+        std::this_thread::sleep_for(50us);
+      }
+    }
+  };
+  std::jthread w0([&]() { write_fn(*pub0, 0u); });
+  std::jthread w1([&]() { write_fn(*pub1, 1u); });
+
+  std::vector<std::uint64_t> local_order;
+  std::vector<std::uint64_t> remote_order;
+  local_order.reserve(kTotal);
+  remote_order.reserve(kTotal);
+
+  const auto deadline = std::chrono::steady_clock::now() + 6s;
+  while ((local_order.size() < kTotal || remote_order.size() < kTotal) &&
+         std::chrono::steady_clock::now() < deadline) {
+    while (auto v = local_sub->try_recv_copy()) {
+      if (!v->has_value()) break;
+      local_order.push_back((*v)->payload);
+    }
+    while (auto v = remote_sub->try_recv_copy()) {
+      if (!v->has_value()) break;
+      remote_order.push_back((*v)->payload);
+    }
+    std::this_thread::sleep_for(50us);
+  }
+  w0.join();
+  w1.join();
+
+  ASSERT_EQ(local_order.size(), kTotal);
+  ASSERT_EQ(remote_order.size(), kTotal);
+  // 核心断言：OrderedMpmc 本机 SHM 消费者与远端 UDP 干线消费者看到完全一致的全局确定性顺序！
+  EXPECT_EQ(local_order, remote_order);
+  EXPECT_EQ(both_ch->forwarded_messages(), kTotal);
+
+  // 同理验证 FixedChannel<Mpmc, Both> 2 写者主机汇聚干线
+  using RemoteFixedRx =
+      salias::FixedChannel<salias::FixedTopology::Spsc, Msg16Schema, 256, 1, 1,
+                           salias::Transport::Udp>;
+  salias::UdpConfig frcfg{};
+  frcfg.channel_id = 4031;
+  frcfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  auto rf_ch = RemoteFixedRx::create(frcfg);
+  ASSERT_TRUE(rf_ch.has_value());
+  auto rf_sub = rf_ch->subscriber();
+  ASSERT_TRUE(rf_sub.has_value());
+
+  const std::string fshm = unique_shm_name("fixed-trunk");
+  using BothFixedMpmc =
+      salias::FixedChannel<salias::FixedTopology::Mpmc, Msg16Schema, 256, 2, 2,
+                           salias::Transport::Both>;
+  salias::BothConfig fbcfg{};
+  fbcfg.shm.name = fshm;
+  fbcfg.udp.channel_id = 4031;
+  fbcfg.udp.local = salias::EndpointAddress{"127.0.0.1", 0};
+  fbcfg.udp.peer = rf_ch->local_endpoint();
+  fbcfg.drive_mode = salias::BothDriveMode::DedicatedThread;
+
+  auto fb_ch = BothFixedMpmc::create(fbcfg);
+  ASSERT_TRUE(fb_ch.has_value());
+  auto fp0 = fb_ch->publisher(0);
+  auto fp1 = fb_ch->publisher(1);
+  ASSERT_TRUE(fp0 && fp1);
+
+  using PureFixedIpc =
+      salias::FixedChannel<salias::FixedTopology::Mpmc, Msg16Schema, 256, 2, 2,
+                           salias::Transport::Ipc>;
+  auto flocal = PureFixedIpc::connect(fshm);
+  ASSERT_TRUE(flocal.has_value());
+  auto flocal_sub = flocal->subscriber(0);
+  ASSERT_TRUE(flocal_sub.has_value());
+  ASSERT_TRUE(rf_sub->wait_ready(2s).has_value());
+
+  std::jthread fw0([&]() { write_fn(*fp0, 0u); });
+  std::jthread fw1([&]() { write_fn(*fp1, 1u); });
+
+  std::array<std::uint32_t, 2> local_exp{0, 0};
+  std::array<std::uint32_t, 2> remote_exp{0, 0};
+  std::size_t lcnt = 0;
+  std::size_t rcnt = 0;
+  bool fok = true;
+  const auto dl2 = std::chrono::steady_clock::now() + 6s;
+  while ((lcnt < kTotal || rcnt < kTotal) && std::chrono::steady_clock::now() < dl2) {
+    (void)flocal_sub->poll([&](const Msg16& m) noexcept {
+      if (m.producer >= 2 || m.seq != local_exp[m.producer]) fok = false;
+      else ++local_exp[m.producer];
+      ++lcnt;
+    });
+    (void)rf_sub->poll([&](const Msg16& m) noexcept {
+      if (m.producer >= 2 || m.seq != remote_exp[m.producer]) fok = false;
+      else ++remote_exp[m.producer];
+      ++rcnt;
+    });
+    std::this_thread::sleep_for(50us);
+  }
+  fw0.join();
+  fw1.join();
+
+  EXPECT_TRUE(fok);
+  EXPECT_EQ(lcnt, kTotal);
+  EXPECT_EQ(rcnt, kTotal);
+  EXPECT_EQ(fb_ch->forwarded_messages(), kTotal);
+}
+
+}  // namespace

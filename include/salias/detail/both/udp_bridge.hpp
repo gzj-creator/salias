@@ -756,7 +756,7 @@ class UdpIngressBridge {
       if (!eng) return unexpected(eng.error());
       return finish(std::move(*shm_ch), std::move(*eng), drive_mode, wait_policy, cpu_index);
     } else {
-      using UdpChan = Channel<Mode::FifoSpsc, Schema, Transport::Udp>;
+      using UdpChan = Channel<Mode::FifoMpsc, Schema, Transport::Udp>;
       UdpConfig eff = udp_cfg;
       eff.num_consumers = 1;
       auto udp_ch = UdpChan::create(eff);
@@ -793,8 +793,8 @@ class UdpIngressBridge {
  private:
   struct TypedEngine {
     using ShmPub = Publisher<M, Schema, Transport::Ipc>;
-    using UdpChan = Channel<Mode::FifoSpsc, Schema, Transport::Udp>;
-    using UdpSub = Subscriber<Mode::FifoSpsc, Schema, Transport::Udp>;
+    using UdpChan = Channel<Mode::FifoMpsc, Schema, Transport::Udp>;
+    using UdpSub = Subscriber<Mode::FifoMpsc, Schema, Transport::Udp>;
 
     ShmPub shm_pub;
     UdpChan udp_ch;
