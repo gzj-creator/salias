@@ -5,6 +5,7 @@
 #include <salias/salias.hpp>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <unistd.h>
 
@@ -101,6 +103,97 @@ int main() {
     auto got = sub->try_recv_copy();
     require(got.has_value() && got->has_value() && (*got)->seq == 9 && (*got)->price == 999,
             "LatestChannel::try_recv_copy");
+  }
+
+  // 4. Transport::Udp (FixedChannel + Channel linked from C++23 libsalias.a into strict C++20 TU)
+  {
+    using UdpFixed = salias::FixedChannel<salias::FixedTopology::Spsc, TickSchema, 64, 1, 1,
+                                          salias::Transport::Udp>;
+    salias::UdpConfig rx_cfg{};
+    rx_cfg.channel_id = 9001;
+    rx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    rx_cfg.enable_crc32c = true;
+    auto rx_ch = UdpFixed::create(rx_cfg);
+    require(rx_ch.has_value(), "Udp FixedChannel::create");
+    auto sub = rx_ch->subscriber();
+    require(sub.has_value(), "Udp FixedChannel::subscriber");
+
+    salias::UdpConfig tx_cfg = rx_cfg;
+    tx_cfg.peer = rx_ch->local_endpoint();
+    auto tx_ch = UdpFixed::connect(tx_cfg);
+    require(tx_ch.has_value(), "Udp FixedChannel::connect");
+    auto pub = tx_ch->publisher();
+    require(pub.has_value(), "Udp FixedChannel::publisher");
+
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    std::uint64_t got_seq = 0;
+    bool sent = false;
+    while (got_seq == 0 && std::chrono::steady_clock::now() < dl) {
+      if (!sent && pub->send(Tick{42, 777}).has_value()) sent = true;
+      (void)pub->progress();
+      (void)sub->poll([&](const Tick& t) noexcept {
+        if (t.seq == 42 && t.price == 777) got_seq = t.seq;
+      });
+      if (got_seq == 0) std::this_thread::sleep_for(std::chrono::microseconds{100});
+    }
+    require(got_seq == 42, "Udp FixedChannel C++20 roundtrip");
+  }
+
+  // 5. Transport::Both (local Ipc + remote Udp in strict C++20 TU)
+  {
+    using RemoteUdp =
+        salias::Channel<salias::Mode::FifoSpsc, TickSchema, salias::Transport::Udp>;
+    using BothChan =
+        salias::Channel<salias::Mode::FifoSpmc, TickSchema, salias::Transport::Both>;
+    using LocalIpc =
+        salias::Channel<salias::Mode::FifoSpmc, TickSchema, salias::Transport::Ipc>;
+
+    salias::UdpConfig rcfg{};
+    rcfg.channel_id = 9002;
+    rcfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    auto rch = RemoteUdp::create(rcfg);
+    require(rch.has_value(), "Both remote Udp create");
+    auto rsub = rch->subscriber();
+    require(rsub.has_value(), "Both remote Udp subscriber");
+
+    const std::string shm_name = "salias-cxx20-both-" + suffix;
+    salias::BothConfig bcfg{};
+    bcfg.shm.name = shm_name;
+    bcfg.shm.capacity = 64u << 10;
+    bcfg.shm.num_consumers = 2;
+    bcfg.udp.channel_id = 9002;
+    bcfg.udp.local = salias::EndpointAddress{"127.0.0.1", 0};
+    bcfg.udp.peer = rch->local_endpoint();
+    bcfg.drive_mode = salias::BothDriveMode::DedicatedThread;
+
+    auto bch = BothChan::create(bcfg);
+    require(bch.has_value(), "Both Channel::create");
+    auto pub = bch->publisher();
+    require(pub.has_value(), "Both Channel::publisher");
+
+    auto lch = LocalIpc::connect(shm_name);
+    require(lch.has_value(), "Both local Ipc::connect");
+    auto lsub = lch->subscriber();
+    require(lsub.has_value(), "Both local Ipc::subscriber");
+
+    require(rsub->wait_ready(std::chrono::milliseconds{2000}).has_value(), "Both remote wait_ready");
+    require(pub->send(Tick{88, 1234}).has_value(), "Both send");
+
+    bool got_local = false;
+    bool got_remote = false;
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while ((!got_local || !got_remote) && std::chrono::steady_clock::now() < dl) {
+      if (!got_local) {
+        auto v = lsub->try_recv_copy();
+        if (v && v->has_value() && (*v)->seq == 88 && (*v)->price == 1234) got_local = true;
+      }
+      if (!got_remote) {
+        auto v = rsub->try_recv_copy();
+        if (v && v->has_value() && (*v)->seq == 88 && (*v)->price == 1234) got_remote = true;
+      }
+      if (!got_local || !got_remote) std::this_thread::sleep_for(std::chrono::microseconds{100});
+    }
+    require(got_local && got_remote, "Both C++20 local+remote delivery");
   }
 
   return 0;

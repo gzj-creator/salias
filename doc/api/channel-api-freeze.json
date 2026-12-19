@@ -1,13 +1,13 @@
 {
-  "aggregate_sha256": "5f9cde7e0858ecec0e2fdce5a791538ca065cf7791297da5a26f928c46b703a5",
+  "aggregate_sha256": "9ff4bf084dc29314df0e7fc9bd6ec3bfcfdb62b96b9a2ef0ca099ef162d8a2da",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
-    "core": 24,
+    "core": 37,
     "extras": 0,
     "removed": 36
   },
-  "basis_commit": "d843329d3604f5c2a3919fe47fb1fb18680074f5",
+  "basis_commit": "67ad469d48561f2fb6d2889edf37a6ffa078351b",
   "files": [
     {
       "path": "build.mcpp",
@@ -15,15 +15,31 @@
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "49c8f47dfdff9ee1f96ff5f4ba9b7dc9cd899ed2304a236f8ea36ac1d306699c"
+      "sha256": "bd7b6e9c3306a9f6f749dc16a238c98c294bd1dcc76087c7fcbb989be1fb7b2c"
     },
     {
       "path": "include/salias/channel.hpp",
-      "sha256": "0667812403d97317f03b6b8d0ee959799686838e498928db4852d4bef7e4a80c"
+      "sha256": "234ab9920c6bcdbcacf0dc0c66929328f1a77dcfe16a7cf81f19968b385e47a5"
     },
     {
       "path": "include/salias/config.hpp",
-      "sha256": "a96abc240975a745dbdc8b9122d3ec098c4b419f653c1bac192f4ac459d643ab"
+      "sha256": "9e7e7da1879d8dc05a200f6b646582fbf87ffa62fe40d4d96118a011d8dc205c"
+    },
+    {
+      "path": "include/salias/detail/both/both_channel.hpp",
+      "sha256": "abc2129a53049564c03283b321a8f4382de7ff27be3149f534d3e50ced00ce66"
+    },
+    {
+      "path": "include/salias/detail/both/both_publisher.hpp",
+      "sha256": "b22cb54c587ccaf1e669b0cd9d9216c5e18bae26616b23b017431adcf4ddc640"
+    },
+    {
+      "path": "include/salias/detail/both/both_subscriber.hpp",
+      "sha256": "d3202cdfc64257a7d8a8644599c466b8dd2abf4b8c40a8ddf64cffe76e05bfe2"
+    },
+    {
+      "path": "include/salias/detail/both/udp_bridge.hpp",
+      "sha256": "512a7244c403dee4f280d41d1f02560c3a3f69e0b306ee22bac4d6239f70d83b"
     },
     {
       "path": "include/salias/detail/common/channel_error.hpp",
@@ -82,16 +98,40 @@
       "sha256": "aa6434b10445216126daa3175f2bfc721d1a8f4a8c4c9e04cf2f7a6c169642d6"
     },
     {
+      "path": "include/salias/detail/udp/sack_bitmap.hpp",
+      "sha256": "2c539f8212d139dad80a9ebbd4b259bd1a4fe27b7661004a558985178c43c398"
+    },
+    {
+      "path": "include/salias/detail/udp/udp_channel.hpp",
+      "sha256": "ee718d891696e1df97464b9f4e29ee31b94065a2642910e69e5cccfd61438d53"
+    },
+    {
+      "path": "include/salias/detail/udp/udp_fixed_ring.hpp",
+      "sha256": "0e2bcb2820df99a7a1542250d8432d85e6addc50967bc7352314194e326b9323"
+    },
+    {
+      "path": "include/salias/detail/udp/udp_publisher.hpp",
+      "sha256": "04039b3e7e8e329ea6d695c6aea25c7c324e57d84a6f9247410bf003c039d42e"
+    },
+    {
+      "path": "include/salias/detail/udp/udp_subscriber.hpp",
+      "sha256": "e748e952f4670932d02fd4a3a62d4322bc3a1d9db676a4846d1642176c0913ba"
+    },
+    {
+      "path": "include/salias/detail/udp/udp_var_ring.hpp",
+      "sha256": "c56a627c6c09b5bbbc1e9bf7980ded0895fe78ad63f1e7a445bfc21b3758bdf4"
+    },
+    {
       "path": "include/salias/error.hpp",
-      "sha256": "2d0e3341ebe3dee7e256ae5c1470fd052859a6dba66a465272f10ca134fee29d"
+      "sha256": "1de0f2cee50fbfbad4de0b4f8fd632f63603163702ca20013c20c01513ea1d5c"
     },
     {
       "path": "include/salias/fixed_channel.hpp",
-      "sha256": "33085b83dc83fe81818527f01098c2cb5c2d14bd1b88ffee2a4635477aba3d53"
+      "sha256": "c67486962cf20bcb8cc1318056f73102c5ea2371b200e43396c9d3f272273abb"
     },
     {
       "path": "include/salias/latest_channel.hpp",
-      "sha256": "10cc0712ea909924b54e2cfbb67d1335fc7f6b6c0a20e1d822cdeb20e72c64c4"
+      "sha256": "e1804556ffe2ee52e7522ccf359cd0fd2f6685720c82fb18d4e2058ce745da54"
     },
     {
       "path": "include/salias/message.hpp",
@@ -99,7 +139,7 @@
     },
     {
       "path": "include/salias/publisher.hpp",
-      "sha256": "1d11feefba5ce492a774e342fe544f5efafd22f9dd7d31b96dbab68b2499ab84"
+      "sha256": "6edbe1f77ad8cebf245dfb64ee83a188184dcdf55038af003fde0f492d666c36"
     },
     {
       "path": "include/salias/salias.hpp",
@@ -107,11 +147,19 @@
     },
     {
       "path": "include/salias/subscriber.hpp",
-      "sha256": "84e5cb4e1dc50f390d585ade45403db8cb0b532cff201d3faf73595a0589dfc6"
+      "sha256": "66e9f7446b80d9d336bb1e9b0ac7c5cc9f1720ad819ee018824f6a78c79f15fa"
     },
     {
       "path": "mcpp.toml",
-      "sha256": "5594d08233cf5e67e2b805b5d371e0042a803a7981a34456076a4ef0e36c063b"
+      "sha256": "f26e40f39d0a09c270da430ea876d6a91717cb0eca884ba75e837a8e28d37b81"
+    },
+    {
+      "path": "src/both/bridge_runner.hpp",
+      "sha256": "e243ded41c26593d3ad11f0f0c668cdde598b6f5f58e38904e9edde554138daa"
+    },
+    {
+      "path": "src/both/udp_bridge_engine.hpp",
+      "sha256": "b893bdc63926a123c44da9e18b7204e240e70e90a9ca4098b4f3e746c71ae3d6"
     },
     {
       "path": "src/common/frame/codec.hpp",
@@ -128,6 +176,10 @@
     {
       "path": "src/common/frame/sequence.hpp",
       "sha256": "66518af4fc70aecc039d0a02f81aed03cb0791d4ee2d478171bc9748a88cd9bf"
+    },
+    {
+      "path": "src/common/platform/cpu_affinity.hpp",
+      "sha256": "bbd094ac0a973389b80e3e80e4d63dade6da593f48d3ed189f87248980ef2e5a"
     },
     {
       "path": "src/common/platform/error.hpp",
@@ -187,12 +239,44 @@
     },
     {
       "path": "src/salias.cppm",
-      "sha256": "7b35fd706f1e03c97012130155bde3205ba443167fa2ba0b07dfb5ea7e3c352b"
+      "sha256": "2540f8fe7f6ebd86d961f5e383629489c8f3bb550fc9b536e181e6d4d2eab014"
+    },
+    {
+      "path": "src/udp/datagram_sink.hpp",
+      "sha256": "e7c04f38f1c51253100674df20bd9170d7ea719ffd400858c8d8156ea225a5fa"
+    },
+    {
+      "path": "src/udp/sack_tracker.hpp",
+      "sha256": "cd4d561c54362d5f3074e932d9f340f1b329f524d94c1caac9399ad44ca65213"
+    },
+    {
+      "path": "src/udp/slud_wire.hpp",
+      "sha256": "a9413c33267939296a4f63998de2c1fefa6101cb76520bd279f08e884878e5c0"
+    },
+    {
+      "path": "src/udp/udp_mpmc_engine.hpp",
+      "sha256": "0001394f5f68d67e22b276fcf6d4649ffe7828fd0435d6cf9e72a33af85abebc"
+    },
+    {
+      "path": "src/udp/udp_mpsc_engine.hpp",
+      "sha256": "9a9276af795c0f908fa46fe39177165942f398b9d3cf83e2a2a90d49b076c4e1"
+    },
+    {
+      "path": "src/udp/udp_socket.hpp",
+      "sha256": "86979903f4e9aa0ef59ac83ec9700d7a36e1d11790385d2eef08c38f457d5ece"
+    },
+    {
+      "path": "src/udp/udp_spmc_engine.hpp",
+      "sha256": "4c84415e2b10d1adffd529be724d674ccc2a61013457126844b46b1e4a60d192"
+    },
+    {
+      "path": "src/udp/udp_spsc_engine.hpp",
+      "sha256": "a786a16e09aad2fa3e901f0ce97faa37bb9cf1918917f6b71e12807fecc7c8c4"
     }
   ],
   "freeze_date": "2026-12-19",
   "module_export_counts": {
-    "core": 24,
+    "core": 37,
     "extras": 0
   },
   "release_tag": "v7.0.0",

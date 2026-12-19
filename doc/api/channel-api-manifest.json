@@ -35,8 +35,13 @@
     "internal_headers": "salias/detail/**/*.hpp"
   },
   "module_exports": [
+    "BadExpectedAccess",
+    "BothBackpressurePolicy",
+    "BothConfig",
+    "BothDriveMode",
     "Channel",
     "Config",
+    "EndpointAddress",
     "Error",
     "FixedChannel",
     "FixedPublishClaim",
@@ -44,6 +49,7 @@
     "FixedSubscriber",
     "FixedTopology",
     "HugePage",
+    "IoWaitPolicy",
     "LatestChannel",
     "LatestPublishClaim",
     "LatestPublisher",
@@ -58,7 +64,14 @@
     "RawPayloadSchema",
     "Result",
     "Schema",
-    "Subscriber"
+    "Subscriber",
+    "Transport",
+    "UdpConfig",
+    "UdpEgressBridge",
+    "UdpFanout",
+    "UdpIngressBridge",
+    "Unexpected",
+    "unexpected"
   ],
   "extras_module_exports": [],
   "symbols": [
@@ -68,7 +81,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 49,
+        "line": 90,
         "declaration": "struct Config {"
       },
       "replacement": "salias::Config (self)",
@@ -86,7 +99,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 27,
+        "line": 26,
         "declaration": "enum class Mode {"
       },
       "replacement": "salias::Mode (self)",
@@ -133,8 +146,8 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "declaration": "enum class Profile : std::uint8_t {",
-        "line": 43
+        "line": 49,
+        "declaration": "enum class Profile : std::uint8_t {"
       },
       "replacement": "salias::Profile",
       "exports": {
@@ -177,7 +190,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 40,
+        "line": 46,
         "declaration": "enum class HugePage { None, Size2MB, Size1GB };"
       },
       "replacement": "salias::HugePage (self)",
@@ -211,7 +224,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/error.hpp",
-        "line": 40,
+        "line": 43,
         "declaration": "using Result = detail::Expected<T, Error>;"
       },
       "replacement": "salias::Result<T> (self)",
@@ -422,8 +435,8 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 299,
-        "declaration": "class FixedChannel {"
+        "line": 300,
+        "declaration": "class FixedChannel;"
       },
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
       "exports": {
@@ -552,8 +565,8 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 417,
-        "declaration": "class LatestChannel {"
+        "line": 418,
+        "declaration": "class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {"
       },
       "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
       "exports": {
@@ -569,7 +582,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 148,
+        "line": 149,
         "declaration": "class LatestPublisher {"
       },
       "replacement": "salias::LatestPublisher",
@@ -586,7 +599,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 235,
+        "line": 236,
         "declaration": "class LatestSubscriber {"
       },
       "replacement": "salias::LatestSubscriber",
@@ -603,7 +616,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 122,
+        "line": 123,
         "declaration": "class LatestPublishClaim {"
       },
       "replacement": "salias::LatestPublishClaim",
@@ -1206,6 +1219,240 @@
         "mcpp": false
       },
       "notes": "Top-level forwarding name and header removed after the separate extras boundary shipped."
+    },
+    {
+      "name": "salias::Transport",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 37,
+        "declaration": "enum class Transport : std::uint8_t {"
+      },
+      "replacement": "salias::Transport (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Compile-time transport backend selector (Ipc, Udp, Both)."
+    },
+    {
+      "name": "salias::UdpFanout",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 55,
+        "declaration": "enum class UdpFanout : std::uint8_t {"
+      },
+      "replacement": "salias::UdpFanout (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "UDP multi-consumer fanout strategy (Unicast, Multicast, MultiUnicast)."
+    },
+    {
+      "name": "salias::BothDriveMode",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 62,
+        "declaration": "enum class BothDriveMode : std::uint8_t {"
+      },
+      "replacement": "salias::BothDriveMode (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Bridge pump drive mode for Transport::Both (DedicatedThread, Inline, ExternalBridge)."
+    },
+    {
+      "name": "salias::IoWaitPolicy",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 69,
+        "declaration": "enum class IoWaitPolicy : std::uint8_t {"
+      },
+      "replacement": "salias::IoWaitPolicy (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Idle waiting policy for DedicatedThread Both I/O pump."
+    },
+    {
+      "name": "salias::BothBackpressurePolicy",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 76,
+        "declaration": "enum class BothBackpressurePolicy : std::uint8_t {"
+      },
+      "replacement": "salias::BothBackpressurePolicy (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "SHM-to-UDP backpressure coupling policy for Transport::Both."
+    },
+    {
+      "name": "salias::EndpointAddress",
+      "kind": "struct",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 82,
+        "declaration": "struct EndpointAddress {"
+      },
+      "replacement": "salias::EndpointAddress (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "IPv4 endpoint address and UDP port descriptor."
+    },
+    {
+      "name": "salias::UdpConfig",
+      "kind": "struct",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 105,
+        "declaration": "struct UdpConfig {"
+      },
+      "replacement": "salias::UdpConfig (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Configuration for cross-host Transport::Udp channels."
+    },
+    {
+      "name": "salias::BothConfig",
+      "kind": "struct",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 132,
+        "declaration": "struct BothConfig {"
+      },
+      "replacement": "salias::BothConfig (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Configuration for hybrid Transport::Both (SHM + UDP) channels."
+    },
+    {
+      "name": "salias::BadExpectedAccess",
+      "kind": "class_template",
+      "status": "core",
+      "location": {
+        "file": "include/salias/error.hpp",
+        "line": 45,
+        "declaration": "using detail::BadExpectedAccess;"
+      },
+      "replacement": "salias::BadExpectedAccess (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Exception thrown on invalid value() access to Result<T>."
+    },
+    {
+      "name": "salias::Unexpected",
+      "kind": "class_template",
+      "status": "core",
+      "location": {
+        "file": "include/salias/error.hpp",
+        "line": 46,
+        "declaration": "using detail::Unexpected;"
+      },
+      "replacement": "salias::Unexpected (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Fixed-ABI pure-C++20 unexpected error wrapper for Result<T>."
+    },
+    {
+      "name": "salias::unexpected",
+      "kind": "function_template",
+      "status": "core",
+      "location": {
+        "file": "include/salias/error.hpp",
+        "line": 47,
+        "declaration": "using detail::unexpected;"
+      },
+      "replacement": "salias::unexpected (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Factory helper constructing salias::Unexpected<Error>."
+    },
+    {
+      "name": "salias::UdpEgressBridge",
+      "kind": "class_template",
+      "status": "core",
+      "location": {
+        "file": "include/salias/detail/both/udp_bridge.hpp",
+        "line": 576,
+        "declaration": "class UdpEgressBridge {"
+      },
+      "replacement": "salias::UdpEgressBridge (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Standalone SHM-to-UDP egress bridge for ExternalBridge deployments."
+    },
+    {
+      "name": "salias::UdpIngressBridge",
+      "kind": "class_template",
+      "status": "core",
+      "location": {
+        "file": "include/salias/detail/both/udp_bridge.hpp",
+        "line": 738,
+        "declaration": "class UdpIngressBridge {"
+      },
+      "replacement": "salias::UdpIngressBridge (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Standalone UDP-to-SHM ingress bridge for ExternalBridge deployments."
     }
   ],
   "removed_symbols": [

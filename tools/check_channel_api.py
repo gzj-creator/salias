@@ -131,8 +131,8 @@ REMOVED_TYPE_EXPRESSIONS = {
 REMOVED_TYPE_EXPRESSIONS.update({f"salias::{name}": f"salias::{name}" for name in V7_REMOVED})
 NEGATIVE_CONTRACT_TESTS = {REMOVED_TEST}
 CODE_ROOTS = ("include", "src", "tests", "checks/modules", "checks/consumer", "bench", "example")
-EXPECTED_COUNTS = {"core": 24, "compat": 0, "extras": 0, "removed": 36}
-EXPECTED_MODULE_COUNTS = {"core": 24, "extras": 0}
+EXPECTED_COUNTS = {"core": 37, "compat": 0, "extras": 0, "removed": 36}
+EXPECTED_MODULE_COUNTS = {"core": 37, "extras": 0}
 FREEZE_PACKAGING_FILES = ("mcpp.toml", "build.mcpp")
 
 
@@ -503,6 +503,8 @@ def freeze_paths() -> list[pathlib.Path]:
     headers = sorted((ROOT / "include/salias").rglob("*.hpp"))
     headers += sorted((ROOT / "src/common").rglob("*.hpp"))
     headers += sorted((ROOT / "src/ipc").rglob("*.hpp"))
+    headers += sorted((ROOT / "src/udp").rglob("*.hpp"))
+    headers += sorted((ROOT / "src/both").rglob("*.hpp"))
     files = [
         MANIFEST,
         MODULE,
