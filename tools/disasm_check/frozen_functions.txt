@@ -45,6 +45,8 @@
 # salias::channel:: 下的新名，把 (anonymous namespace)::map_flow_error 映射为 map_publish_error。
 # 比较前对基线与当前两侧都套用此表。替换是幂等的，所以 W4 之前（两侧都是 flow::）与之后（基线是 flow::、
 # 当前是新名）都适用；只替换一侧时，含这些记号的条目在 W1–W3 都会报差异。
+#rename	, (salias::Transport)0>	>
+#rename	, salias::Transport::Ipc>	>
 #rename	std::__1::expected	salias::detail::Expected
 #rename	std::expected	salias::detail::Expected
 #rename	std::unexpected	salias::detail::unexpected

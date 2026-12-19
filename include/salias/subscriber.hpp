@@ -26,13 +26,13 @@
 namespace salias {
 
 // 前向声明：避免循环包含，实现细节定义于 L5 channel / L3 flow 实现层。
-template <Mode M, class Schema>
+template <Mode M, class Schema, Transport Backend>
 class Channel;
 template <Mode M>
 struct ChannelState;
 template <Mode M>
 struct SubscriberEndpoint;
-template <Mode M, class Schema = RawPayloadSchema>
+template <Mode M, class Schema = RawPayloadSchema, Transport Backend = Transport::Ipc>
 class Subscriber;
 
 /**
@@ -218,9 +218,9 @@ class Subscriber<M, RawPayloadSchema> {
   std::span<const PollLane> lanes_;
   std::shared_ptr<SubscriberEndpoint<M>> endpoint_;  ///< 共享通道状态的订阅端句柄。
 
-  template <Mode, class>
+  template <Mode, class, Transport>
   friend class Channel;  ///< Channel 通过私有构造创建 Subscriber。
-  template <Mode, class>
+  template <Mode, class, Transport>
   friend class Subscriber;  ///< Schema-bound facade 使用固定 schema 的解析路径。
 };
 
@@ -278,7 +278,7 @@ class Subscriber<M, Schema> {
 
   Subscriber<M, RawPayloadSchema> subscriber_;
 
-  template <Mode, class>
+  template <Mode, class, Transport>
   friend class Channel;
 };
 

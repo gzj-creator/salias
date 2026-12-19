@@ -1,0 +1,399 @@
+#include "udp/udp_socket.hpp"
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <cstring>
+#include <fcntl.h>
+#include <unistd.h>
+#include <utility>
+
+namespace salias::udp {
+
+namespace {
+
+[[maybe_unused]] constexpr std::size_t kMaxMmsgBatch = 64;
+
+Result<in_addr> parse_ipv4_addr(std::string_view ip) noexcept {
+  in_addr out{};
+  if (ip.empty() || ip == "0.0.0.0" || ip == "*") {
+    out.s_addr = htonl(INADDR_ANY);
+    return out;
+  }
+  if (ip.size() >= INET_ADDRSTRLEN) {
+    return salias::unexpected(Error::BadConfig);
+  }
+  char buf[INET_ADDRSTRLEN]{};
+  std::memcpy(buf, ip.data(), ip.size());
+  if (::inet_pton(AF_INET, buf, &out) != 1) {
+    return salias::unexpected(Error::BadConfig);
+  }
+  return out;
+}
+
+void tune_socket_buffers(int fd, bool busy_poll) noexcept {
+  // 优先尝试 4 MiB 收发缓冲，若超出系统上限（如 macOS 默认 maxsockbuf）则逐级回退至 512 KiB
+  for (int bytes : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    if (::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0) break;
+  }
+  for (int bytes : {4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024}) {
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) == 0) break;
+  }
+#if defined(__linux__) && defined(SO_BUSY_POLL)
+  if (busy_poll) {
+    int usec = 50;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_BUSY_POLL, &usec, sizeof(usec));
+  }
+#else
+  (void)busy_poll;
+#endif
+}
+
+Result<int> create_nonblocking_udp_fd(bool reuse_addr, bool reuse_port, bool busy_poll) noexcept {
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+  const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return salias::unexpected(Error::PlatformFail);
+#else
+  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  if (fd < 0) return salias::unexpected(Error::PlatformFail);
+  const int flags = ::fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+      ::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+    ::close(fd);
+    return salias::unexpected(Error::PlatformFail);
+  }
+#endif
+
+  if (reuse_addr) {
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+  }
+#if defined(SO_REUSEPORT)
+  if (reuse_port) {
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+  }
+#else
+  (void)reuse_port;
+#endif
+#if defined(__APPLE__) && defined(SO_NOSIGPIPE)
+  {
+    int one = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+  }
+#endif
+
+  tune_socket_buffers(fd, busy_poll);
+  return fd;
+}
+
+}  // namespace
+
+Result<Ipv4Endpoint> parse_ipv4_endpoint(const EndpointAddress& ep,
+                                         bool allow_zero_port) noexcept {
+  if (!allow_zero_port && ep.port == 0) {
+    return salias::unexpected(Error::BadConfig);
+  }
+  auto addr = parse_ipv4_addr(ep.address);
+  if (!addr) return salias::unexpected(addr.error());
+
+  Ipv4Endpoint out{};
+  out.addr.sin_family = AF_INET;
+  out.addr.sin_addr = *addr;
+  out.addr.sin_port = htons(ep.port);
+#if defined(__APPLE__)
+  out.addr.sin_len = sizeof(sockaddr_in);
+#endif
+  return out;
+}
+
+EndpointAddress to_endpoint_address(const Ipv4Endpoint& ep) {
+  char buf[INET_ADDRSTRLEN]{};
+  const char* res = ::inet_ntop(AF_INET, &ep.addr.sin_addr, buf, sizeof(buf));
+  EndpointAddress out{};
+  out.address = (res != nullptr) ? res : "0.0.0.0";
+  out.port = ntohs(ep.addr.sin_port);
+  return out;
+}
+
+bool is_multicast_ipv4(const Ipv4Endpoint& ep) noexcept {
+  const std::uint32_t host_ip = ntohl(ep.addr.sin_addr.s_addr);
+  return (host_ip & 0xF000'0000u) == 0xE000'0000u;  // 224.0.0.0/4
+}
+
+UdpSocket::~UdpSocket() noexcept { close(); }
+
+UdpSocket::UdpSocket(UdpSocket&& other) noexcept
+    : fd_(std::exchange(other.fd_, -1)), connected_(std::exchange(other.connected_, false)) {}
+
+UdpSocket& UdpSocket::operator=(UdpSocket&& other) noexcept {
+  if (this != &other) {
+    close();
+    fd_ = std::exchange(other.fd_, -1);
+    connected_ = std::exchange(other.connected_, false);
+  }
+  return *this;
+}
+
+void UdpSocket::close() noexcept {
+  if (fd_ >= 0) {
+    ::close(fd_);
+    fd_ = -1;
+  }
+  connected_ = false;
+}
+
+Result<UdpSocket> UdpSocket::open_unicast(const EndpointAddress& local, bool reuse_port,
+                                          bool busy_poll) noexcept {
+  auto bind_ep = parse_ipv4_endpoint(local, /*allow_zero_port=*/true);
+  if (!bind_ep) return salias::unexpected(bind_ep.error());
+
+  auto fd = create_nonblocking_udp_fd(/*reuse_addr=*/reuse_port, reuse_port, busy_poll);
+  if (!fd) return salias::unexpected(fd.error());
+
+  if (::bind(*fd, reinterpret_cast<const sockaddr*>(&bind_ep->addr), sizeof(sockaddr_in)) < 0) {
+    ::close(*fd);
+    return salias::unexpected(Error::PlatformFail);
+  }
+  return UdpSocket(*fd);
+}
+
+Result<UdpSocket> UdpSocket::open_multicast_tx(const EndpointAddress& local,
+                                               std::string_view multicast_if, std::uint8_t ttl,
+                                               bool loop, bool busy_poll) noexcept {
+  auto bind_ep = parse_ipv4_endpoint(local, /*allow_zero_port=*/true);
+  if (!bind_ep) return salias::unexpected(bind_ep.error());
+
+  auto fd = create_nonblocking_udp_fd(/*reuse_addr=*/true, /*reuse_port=*/false, busy_poll);
+  if (!fd) return salias::unexpected(fd.error());
+
+  if (::bind(*fd, reinterpret_cast<const sockaddr*>(&bind_ep->addr), sizeof(sockaddr_in)) < 0) {
+    ::close(*fd);
+    return salias::unexpected(Error::PlatformFail);
+  }
+
+  const unsigned char ttl_opt = ttl;
+  const unsigned char loop_opt = loop ? 1u : 0u;
+  (void)::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_TTL, &ttl_opt, sizeof(ttl_opt));
+  (void)::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop_opt, sizeof(loop_opt));
+
+  if (!multicast_if.empty()) {
+    auto if_addr = parse_ipv4_addr(multicast_if);
+    if (!if_addr) {
+      ::close(*fd);
+      return salias::unexpected(Error::BadConfig);
+    }
+    if (::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_IF, &(*if_addr), sizeof(*if_addr)) < 0) {
+      ::close(*fd);
+      return salias::unexpected(Error::PlatformFail);
+    }
+  }
+  return UdpSocket(*fd);
+}
+
+Result<UdpSocket> UdpSocket::open_multicast_rx(const EndpointAddress& local_bind,
+                                               const EndpointAddress& multicast_group,
+                                               std::string_view multicast_if,
+                                               bool busy_poll) noexcept {
+  auto group_ep = parse_ipv4_endpoint(multicast_group, /*allow_zero_port=*/false);
+  if (!group_ep || !is_multicast_ipv4(*group_ep)) {
+    return salias::unexpected(Error::BadConfig);
+  }
+
+  EndpointAddress bind_cfg = local_bind;
+  if (bind_cfg.port == 0) bind_cfg.port = multicast_group.port;
+  // 组播接收需绑定 INADDR_ANY（或组播地址）才能在跨平台收到组播报文
+  if (bind_cfg.address.empty() || bind_cfg.address == "127.0.0.1") {
+    bind_cfg.address = "0.0.0.0";
+  }
+  auto bind_ep = parse_ipv4_endpoint(bind_cfg, /*allow_zero_port=*/false);
+  if (!bind_ep) return salias::unexpected(bind_ep.error());
+
+  auto fd = create_nonblocking_udp_fd(/*reuse_addr=*/true, /*reuse_port=*/true, busy_poll);
+  if (!fd) return salias::unexpected(fd.error());
+
+  if (::bind(*fd, reinterpret_cast<const sockaddr*>(&bind_ep->addr), sizeof(sockaddr_in)) < 0) {
+    ::close(*fd);
+    return salias::unexpected(Error::PlatformFail);
+  }
+
+  ip_mreq mreq{};
+  mreq.imr_multiaddr = group_ep->addr.sin_addr;
+  if (!multicast_if.empty()) {
+    auto if_addr = parse_ipv4_addr(multicast_if);
+    if (!if_addr) {
+      ::close(*fd);
+      return salias::unexpected(Error::BadConfig);
+    }
+    mreq.imr_interface = *if_addr;
+  } else if (local_bind.address == "127.0.0.1") {
+    (void)::inet_pton(AF_INET, "127.0.0.1", &mreq.imr_interface);
+  } else {
+    mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  }
+
+  if (::setsockopt(*fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+    // macOS 无默认公网路由时回退绑定 127.0.0.1 环回接口加组，保证离线/单机环境 100% 可用
+    (void)::inet_pton(AF_INET, "127.0.0.1", &mreq.imr_interface);
+    if (::setsockopt(*fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
+      ::close(*fd);
+      return salias::unexpected(Error::PlatformFail);
+    }
+  }
+  return UdpSocket(*fd);
+}
+
+Result<void> UdpSocket::connect_peer(const Ipv4Endpoint& peer) noexcept {
+  if (fd_ < 0 || !peer.valid_port()) return salias::unexpected(Error::BadConfig);
+  if (::connect(fd_, reinterpret_cast<const sockaddr*>(&peer.addr), sizeof(sockaddr_in)) < 0) {
+    return salias::unexpected(Error::PlatformFail);
+  }
+  connected_ = true;
+  return {};
+}
+
+Result<bool> UdpSocket::send_one(const OutgoingDatagram& dgram) noexcept {
+  if (fd_ < 0) return salias::unexpected(Error::BadConfig);
+  msghdr msg{};
+  if (dgram.peer != nullptr && !connected_) {
+    msg.msg_name = const_cast<sockaddr_in*>(&dgram.peer->addr);
+    msg.msg_namelen = sizeof(sockaddr_in);
+  }
+  msg.msg_iov = const_cast<iovec*>(dgram.iov.data());
+  msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(dgram.iov_count);
+
+  for (;;) {
+#if defined(MSG_NOSIGNAL)
+    const ssize_t n = ::sendmsg(fd_, &msg, MSG_DONTWAIT | MSG_NOSIGNAL);
+#else
+    const ssize_t n = ::sendmsg(fd_, &msg, MSG_DONTWAIT);
+#endif
+    if (n >= 0) return true;
+    if (errno == EINTR) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) return false;
+    if (errno == ECONNREFUSED) {
+      // connected UDP 在对端尚未绑定或刚退出时可能收到 ICMP Port Unreachable，忽略以允许握手重试
+      return true;
+    }
+    return salias::unexpected(Error::PlatformFail);
+  }
+}
+
+Result<std::size_t> UdpSocket::send_batch(std::span<OutgoingDatagram> specs) noexcept {
+  if (fd_ < 0) return salias::unexpected(Error::BadConfig);
+  if (specs.empty()) return std::size_t{0};
+
+#if defined(__linux__)
+  std::size_t total_sent = 0;
+  while (total_sent < specs.size()) {
+    const std::size_t chunk = std::min<std::size_t>(kMaxMmsgBatch, specs.size() - total_sent);
+    std::array<mmsghdr, kMaxMmsgBatch> msgs{};
+    for (std::size_t i = 0; i < chunk; ++i) {
+      auto& d = specs[total_sent + i];
+      auto& hdr = msgs[i].msg_hdr;
+      if (d.peer != nullptr && !connected_) {
+        hdr.msg_name = const_cast<sockaddr_in*>(&d.peer->addr);
+        hdr.msg_namelen = sizeof(sockaddr_in);
+      }
+      hdr.msg_iov = d.iov.data();
+      hdr.msg_iovlen = d.iov_count;
+    }
+    const int rc = ::sendmmsg(fd_, msgs.data(), static_cast<unsigned int>(chunk),
+                              MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (rc > 0) {
+      total_sent += static_cast<std::size_t>(rc);
+      if (static_cast<std::size_t>(rc) < chunk) break;
+      continue;
+    }
+    if (rc < 0 && errno == EINTR) continue;
+    if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) break;
+    if (rc < 0 && errno == ECONNREFUSED) {
+      // Connected socket 收到前一次发送的延迟 ICMP 错误（Linux 已在本次错误读取后自动清除 sk_err），立即重试当前批
+      continue;
+    }
+    if (total_sent > 0) break;
+    return salias::unexpected(Error::PlatformFail);
+  }
+  return total_sent;
+#else
+  std::size_t sent = 0;
+  for (const auto& d : specs) {
+    auto ok = send_one(d);
+    if (!ok) {
+      if (sent > 0) break;
+      return salias::unexpected(ok.error());
+    }
+    if (!*ok) break;
+    ++sent;
+  }
+  return sent;
+#endif
+}
+
+Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets) noexcept {
+  if (fd_ < 0) return salias::unexpected(Error::BadConfig);
+  if (packets.empty()) return std::size_t{0};
+
+#if defined(__linux__)
+  const std::size_t chunk = std::min<std::size_t>(kMaxMmsgBatch, packets.size());
+  std::array<mmsghdr, kMaxMmsgBatch> msgs{};
+  std::array<iovec, kMaxMmsgBatch> iovs{};
+  for (std::size_t i = 0; i < chunk; ++i) {
+    iovs[i].iov_base = packets[i].buffer;
+    iovs[i].iov_len = packets[i].capacity;
+    msgs[i].msg_hdr.msg_name = &packets[i].sender.addr;
+    msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
+    msgs[i].msg_hdr.msg_iov = &iovs[i];
+    msgs[i].msg_hdr.msg_iovlen = 1;
+  }
+  for (;;) {
+    const int rc = ::recvmmsg(fd_, msgs.data(), static_cast<unsigned int>(chunk), MSG_DONTWAIT,
+                              nullptr);
+    if (rc >= 0) {
+      for (int i = 0; i < rc; ++i) {
+        packets[static_cast<std::size_t>(i)].size = msgs[static_cast<std::size_t>(i)].msg_len;
+      }
+      return static_cast<std::size_t>(rc);
+    }
+    if (errno == EINTR || errno == ECONNREFUSED) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) return std::size_t{0};
+    return salias::unexpected(Error::PlatformFail);
+  }
+#else
+  std::size_t count = 0;
+  while (count < packets.size()) {
+    auto& pkt = packets[count];
+    iovec iov{};
+    iov.iov_base = pkt.buffer;
+    iov.iov_len = pkt.capacity;
+    msghdr msg{};
+    msg.msg_name = &pkt.sender.addr;
+    msg.msg_namelen = sizeof(sockaddr_in);
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+
+    const ssize_t n = ::recvmsg(fd_, &msg, MSG_DONTWAIT);
+    if (n >= 0) {
+      pkt.size = static_cast<std::size_t>(n);
+      ++count;
+      continue;
+    }
+    if (errno == EINTR || errno == ECONNREFUSED) continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+    if (count > 0) break;
+    return salias::unexpected(Error::PlatformFail);
+  }
+  return count;
+#endif
+}
+
+EndpointAddress UdpSocket::local_endpoint() const noexcept {
+  if (fd_ < 0) return {};
+  Ipv4Endpoint ep{};
+  socklen_t len = sizeof(sockaddr_in);
+  if (::getsockname(fd_, reinterpret_cast<sockaddr*>(&ep.addr), &len) < 0) {
+    return {};
+  }
+  return to_endpoint_address(ep);
+}
+
+}  // namespace salias::udp

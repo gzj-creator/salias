@@ -249,7 +249,12 @@ def write_text(path, text):
 
 
 def compile_renames(pairs):
-    return [(re.compile(r"(?<!\w)" + re.escape(old) + r"(?!\w)"), new) for old, new in pairs]
+    compiled = []
+    for old, new in pairs:
+        left = r"(?<!\w)" if (old[0].isalnum() or old[0] == "_") else ""
+        right = r"(?!\w)" if (old[-1].isalnum() or old[-1] == "_") else ""
+        compiled.append((re.compile(left + re.escape(old) + right), new))
+    return compiled
 
 
 def apply_renames(text, renames):

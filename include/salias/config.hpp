@@ -1,17 +1,16 @@
 /**
- * @file src/salias/include/salias/config.hpp
- * @brief salias 公共 API 的通道配置与协议/大页枚举。
- * @details 位于 L7 公共外观层，定义用户创建 IPC 通道所需的全部可调参数。
- *          Config 由 Channel::create() 消费，并据此初始化 L0 平台层（mmap/memfd_create、
- *          huge page 选择）、L1 ring（capacity 决定环形缓冲几何）、L3 flow（num_producers/
- *          num_consumers 决定 per-producer 双模引擎布局与流控窗口）。通道一经创建，配置即
- *          持久化于共享内存命名控制块，连接者据此校验版本一致性。
+ * @file include/salias/config.hpp
+ * @brief salias 公共 API 的通道配置、传输后端枚举与 IPC / UDP / Both 参数结构体。
+ * @details 位于 L7 公共外观层，定义用户创建 IPC、UDP 与 Both（SHM + UDP）通道所需的全部可调参数。
+ *          纯 SHM Config 保持原有字段与默认值零变更，UdpConfig 与 BothConfig 正交扩展跨机能力。
  */
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
@@ -34,18 +33,60 @@ enum class Mode {
   FifoSpmc = 6,
 };
 
+/// 编译期传输后端选择。默认 Ipc 保持现有全部三通道签名与热路径 100% 兼容。
+enum class Transport : std::uint8_t {
+  Ipc = 0,   ///< 纯本机共享内存（零网络代码、零符号与热路径变化）。
+  Udp = 1,   ///< 纯跨机 UDP（底层采用专用 UdpFixedRing / UdpVarRing 滑窗）。
+  Both = 2,  ///< 混合模式：本机具名 SHM（本机进程可直接用 Ipc::connect 挂载）+ 远端 UDP 同步收发。
+};
+
 /**
  * @brief None 使用系统普通页，显式大页使用 Linux hugetlbfs，无法满足时创建失败。
  */
 enum class HugePage { None, Size2MB, Size1GB };
 
-/// 可靠通道由创建者选择发布协议，连接方从共享控制段读取。
+/// 可靠通道由创建者选择发布协议，连接方从共享控制段或握手包读取。
 enum class Profile : std::uint8_t {
-  Throughput,  ///< 按已提交尾位置成批读取，默认使用整个环。
-  LowLatency,  ///< 直接读取下一帧的原子帧头，保留一个空帧头阻止误读。
+  Throughput,  ///< 按已提交尾位置成批读取/MTU 合并打包发送，吞吐最高。
+  LowLatency,  ///< 零等待立即推进单帧/紧轮询收包，单跳延迟最低。
 };
 
-/// 创建具名通道所需的参数。排序和订阅拓扑只由 Channel 的 Mode 决定。
+/// UDP 多订阅者（SPMC / MPMC）网络扇出策略。
+enum class UdpFanout : std::uint8_t {
+  Unicast = 0,       ///< SPSC / MPSC 单播点对点。
+  Multicast = 1,     ///< SPMC / MPMC L2/L3 硬件组播（物理机房首选，O(1) 发包）。
+  MultiUnicast = 2,  ///< SPMC / MPMC 云 VPC 无组播环境的共享 iovec sendmmsg 多单播 + 精准单播补包。
+};
+
+/// Transport::Both 模式下 SHM <-> UDP 桥接引擎的驱动方式。
+enum class BothDriveMode : std::uint8_t {
+  DedicatedThread = 0,  ///< 后台独立可绑核 I/O 泵线程（默认最强性能：业务写线程零 syscall 抖动）。
+  Inline = 1,           ///< 单核协作式（无后台线程，由 progress() 内联调用同一 step()）。
+  ExternalBridge = 2,   ///< 仅创建兼容 SHM，由独立 UdpBridge 进程挂载转发（支持多进程干线汇聚）。
+};
+
+/// 后台 I/O 泵线程的空闲等待策略。
+enum class IoWaitPolicy : std::uint8_t {
+  AdaptiveSpin = 0,  ///< 短暂忙轮询后礼让/微睡（兼顾微秒级响应与空载 CPU 占用）。
+  BusySpin = 1,      ///< 独占核 100% 紧轮询（极致低延迟）。
+  Futex = 2,         ///< 空闲时短周期休眠等待（低功耗后台桥接）。
+};
+
+/// Transport::Both 模式下本机 SHM 与远端 UDP 的背压耦合策略。
+enum class BothBackpressurePolicy : std::uint8_t {
+  StrictReliable = 0,  ///< 远端 SM 确认前保留 SHM 环空间，满环背压生产者（远端绝对零丢包）。
+  LocalPriority = 1,   ///< 永不因远端慢而阻塞本机 SHM，环追尾时向远端发送 GAP 跳读通知。
+};
+
+/// IPv4 地址与 UDP 端口描述（port = 0 表示由操作系统分配临时端口）。
+struct EndpointAddress {
+  std::string address = "127.0.0.1";
+  std::uint16_t port = 0;
+
+  friend bool operator==(const EndpointAddress&, const EndpointAddress&) = default;
+};
+
+/// 创建具名 SHM 通道所需的参数。排序和订阅拓扑只由 Channel 的 Mode 决定。
 struct Config {
   std::string name;                  ///< 通道名称，作为共享内存命名控制块的键，必须非空。
   std::size_t capacity = 1u << 20;   ///< 可靠通道每环字节数，须为 2 的幂且按系统页对齐。
@@ -58,6 +99,44 @@ struct Config {
   // 每个 producer ring 的消息数窗口，0 表示不限制。可靠模式按最慢订阅者进度背压。
   std::size_t publication_window_messages = 0;
   Profile profile = Profile::Throughput;
+};
+
+/// 创建或连接跨机 UDP 通道所需的参数。
+struct UdpConfig {
+  std::uint32_t channel_id = 0;                ///< 非零通道标识，收发两端须一致。
+  std::uint16_t producer_id = 0;               ///< MPSC/MPMC 发送者 lane 索引 [0, num_producers)。
+  std::uint16_t num_producers = 1;             ///< MPSC/MPMC 生产者总数。
+  std::uint16_t num_consumers = 1;             ///< SPMC/MPMC 远端消费者容量上限。
+  UdpFanout fanout = UdpFanout::Unicast;       ///< 单播、硬件组播或共享 iovec 多单播。
+  EndpointAddress local{};                     ///< 本端绑定地址与端口。
+  EndpointAddress peer{};                      ///< 对端单播地址，或 SPMC/MPMC 组播组地址。
+  EndpointAddress control_local{};             ///< 组播发送端可选独立控制接收地址（空则复用 local）。
+  std::string multicast_interface{};           ///< 组播绑定网卡 IPv4（空表示系统默认接口）。
+  std::uint8_t multicast_ttl = 1;              ///< IP 组播 TTL。
+  bool multicast_loop = true;                  ///< 是否启用同机组播环回。
+  std::vector<EndpointAddress> unicast_peers{};  ///< MultiUnicast 模式下的静态或初始远端订阅者列表。
+
+  std::size_t ring_bytes = 1u << 20;           ///< 变长环滑窗字节数（2 的幂，会自动向上页对齐）。
+  std::uint16_t mtu_bytes = 1472;              ///< UDP 报文总上限（标准以太网 1472，Jumbo Frame 可设 8972）。
+  Profile profile = Profile::Throughput;       ///< LowLatency 或 Throughput。
+  bool busy_poll = false;                      ///< Linux SO_BUSY_POLL 忙轮询开关。
+  bool enable_crc32c = false;                  ///< 是否附加并校验 32 位硬件 CRC32C 尾校验码。
+  bool port_sharding = false;                  ///< MPMC 多端口 RSS 硬件分流（peer.port + producer_id % num_rx_queues）。
+  std::uint16_t num_rx_queues = 1;             ///< port_sharding 开启时的接收端口队列数。
+  std::chrono::microseconds nak_delay{50};     ///< 乱序容忍等待 / 组播 NAK 随机退避上限（0 表示立即发 NAK）。
+  std::chrono::milliseconds handshake_timeout{1000};   ///< wait_ready 建连握手超时。
+  std::chrono::milliseconds slow_consumer_timeout{0};  ///< SPMC/MPMC 慢远端熔断阈值（0 表示不驱逐）。
+};
+
+/// 创建或连接混合模式（本机具名 SHM + 远端 UDP）通道所需的参数。
+struct BothConfig {
+  Config shm{};                                ///< 原生具名 SHM 配置（本机进程可直接用 Ipc::connect(shm.name) 挂载）。
+  UdpConfig udp{};                             ///< 远端 UDP 传输配置。
+  BothDriveMode drive_mode = BothDriveMode::DedicatedThread;
+  IoWaitPolicy io_wait = IoWaitPolicy::AdaptiveSpin;
+  BothBackpressurePolicy backpressure = BothBackpressurePolicy::StrictReliable;
+  int io_thread_cpu = -1;                      ///< DedicatedThread 模式下后台 I/O 泵线程绑核编号（-1 不绑核）。
+  bool ingress = false;                        ///< false=本机写 SHM 并向远端 UDP Egress 广播；true=收远端 UDP 灌入本机 SHM。
 };
 
 }  // namespace salias

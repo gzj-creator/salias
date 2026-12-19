@@ -33,6 +33,9 @@ enum class Error {
   PayloadSizeMismatch = 12,  ///< 类型化接收时 payload 大小与 sizeof(T) 不一致。
   SchemaMismatch = 13,       ///< 连接端的消息 schema 与共享通道 schema 不一致。
   NoPublisherSlots = 14,     ///< 所有发布槽均已占用。
+  TimedOut = 15,             ///< 网络建连握手或等待远端就绪超时。
+  SessionLost = 16,          ///< 远端会话重置、对端重启或慢消费者熔断驱逐。
+  ChecksumMismatch = 17,     ///< 开启 CRC32C 校验时检测到线上载荷损坏。
 };
 
 // 公共 API 使用的显式结果类型；C++20 与 C++23 下无条件采用固定 ABI 的 detail::Expected。

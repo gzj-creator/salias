@@ -1,0 +1,402 @@
+/**
+ * @file include/salias/detail/udp/udp_subscriber.hpp
+ * @brief Transport::Udp 变长与定长订阅端内联热路径（纯 C++20，零 OS 系统头，编译期四拓扑特化）。
+ * @details - 单生产者拓扑（FifoSpsc / FifoSpmc）：编译期剥离多 lane 数组轮询，直接对单环执行紧循环内联交付。
+ *          - 多生产者拓扑（FifoMpsc / FifoMpmc）：O(1) 扁平连续数组 + kLaneBatch (32) 同 lane 连续排空，
+ *            最大化 L1d 局部性并防止单流饿死。
+ *          - 稀疏 SM 流控：仅当累计消费跨越 1/4 接收窗口阈值时才触发反向 SM 报文发送。
+ */
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <optional>
+#include <span>
+#include <type_traits>
+#include <utility>
+
+#include "salias/config.hpp"
+#include "salias/detail/common/expected.hpp"
+#include "salias/detail/udp/udp_fixed_ring.hpp"
+#include "salias/detail/udp/udp_publisher.hpp"
+#include "salias/detail/udp/udp_var_ring.hpp"
+#include "salias/error.hpp"
+#include "salias/message.hpp"
+#include "salias/subscriber.hpp"
+
+namespace salias::detail::udp {
+
+struct VarRxBinding {
+  std::shared_ptr<UdpVarRxImpl> handle{};
+  std::span<UdpVarRxRing> lanes{};
+  std::uint64_t* last_sm_pos = nullptr;
+  std::size_t sm_threshold_bytes = 0;
+  Profile profile = Profile::Throughput;
+};
+
+Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannelImpl>& ch,
+                                             std::size_t consumer_index) noexcept;
+Result<std::uint64_t> pump_var_udp_rx(UdpVarRxImpl* rx) noexcept;
+Error var_udp_rx_sticky_error(const UdpVarRxImpl* rx) noexcept;
+void notify_var_udp_rx_consumed(UdpVarRxImpl* rx, std::size_t lane_index,
+                                std::uint64_t consumed_pos) noexcept;
+int var_udp_rx_native_handle(const UdpVarRxImpl* rx) noexcept;
+std::chrono::nanoseconds var_udp_rx_next_timeout(const UdpVarRxImpl* rx) noexcept;
+Result<void> var_udp_rx_wait_ready(UdpVarRxImpl* rx, std::chrono::milliseconds timeout) noexcept;
+
+struct FixedRxLaneOps {
+  void* ctx = nullptr;
+  std::size_t payload_size = 0;
+  std::size_t capacity_slots = 0;
+  void (*reset_session)(void* ctx, std::uint64_t start_seq) noexcept = nullptr;
+  bool (*ingest_slots)(void* ctx, std::uint64_t start_seq,
+                       std::span<const std::byte> data) noexcept = nullptr;
+  void (*skip_to_gap)(void* ctx, std::uint64_t new_seq) noexcept = nullptr;
+  void (*read_cursors)(const void* ctx, std::uint64_t* consumed,
+                       std::uint64_t* contiguous) noexcept = nullptr;
+  std::uint32_t (*first_missing)(const void* ctx, std::uint64_t expected_seq,
+                                 std::uint64_t* out_sack_mask) noexcept = nullptr;
+};
+
+template <class FixedRxRingType>
+FixedRxLaneOps make_fixed_rx_lane_ops(FixedRxRingType* ring) noexcept {
+  FixedRxLaneOps ops{};
+  ops.ctx = ring;
+  ops.payload_size = FixedRxRingType::payload_size();
+  ops.capacity_slots = FixedRxRingType::capacity_slots();
+  ops.reset_session = [](void* c, std::uint64_t start) noexcept {
+    static_cast<FixedRxRingType*>(c)->reset_session(start);
+  };
+  ops.ingest_slots = [](void* c, std::uint64_t start, std::span<const std::byte> d) noexcept {
+    return static_cast<FixedRxRingType*>(c)->ingest_slots(start, d);
+  };
+  ops.skip_to_gap = [](void* c, std::uint64_t n) noexcept {
+    static_cast<FixedRxRingType*>(c)->skip_to_gap(n);
+  };
+  ops.read_cursors = [](const void* c, std::uint64_t* cons, std::uint64_t* cont) noexcept {
+    const auto* r = static_cast<const FixedRxRingType*>(c);
+    *cons = r->consumed_head();
+    *cont = r->contiguous_tail();
+  };
+  ops.first_missing = [](const void* c, std::uint64_t exp, std::uint64_t* out_mask) noexcept {
+    const auto& sack = static_cast<const FixedRxRingType*>(c)->sack();
+    const std::uint32_t miss = sack.first_missing_count(exp);
+    *out_mask = (miss > 0) ? sack.sack_mask_after(exp + miss - 1u) : 0u;
+    return miss;
+  };
+  return ops;
+}
+
+Result<std::shared_ptr<UdpFixedRxImpl>> open_fixed_udp_subscriber(
+    const std::shared_ptr<UdpFixedChannelImpl>& ch, std::size_t consumer_index,
+    std::span<const FixedRxLaneOps> lane_ops) noexcept;
+Result<void> pump_fixed_udp_rx(UdpFixedRxImpl* rx) noexcept;
+Error fixed_udp_rx_sticky_error(const UdpFixedRxImpl* rx) noexcept;
+void notify_fixed_udp_rx_consumed(UdpFixedRxImpl* rx, std::size_t lane_index,
+                                  std::uint64_t consumed_slots) noexcept;
+int fixed_udp_rx_native_handle(const UdpFixedRxImpl* rx) noexcept;
+std::chrono::nanoseconds fixed_udp_rx_next_timeout(const UdpFixedRxImpl* rx) noexcept;
+Result<void> fixed_udp_rx_wait_ready(UdpFixedRxImpl* rx, std::chrono::milliseconds timeout) noexcept;
+
+}  // namespace salias::detail::udp
+
+namespace salias {
+
+template <Mode M>
+class Subscriber<M, RawPayloadSchema, Transport::Udp> {
+  static constexpr bool kSingleProducer = (M == Mode::FifoSpsc || M == Mode::FifoSpmc);
+  static constexpr std::uint32_t kLaneBatch = 32;
+
+ public:
+  Subscriber() noexcept = default;
+  Subscriber(const Subscriber&) noexcept = default;
+  Subscriber& operator=(const Subscriber&) noexcept = default;
+  Subscriber(Subscriber&&) noexcept = default;
+  Subscriber& operator=(Subscriber&&) noexcept = default;
+
+  [[nodiscard]] std::optional<Message> try_recv() noexcept {
+    if (!rx_ || lanes_.empty()) return std::nullopt;
+    auto pumped = detail::udp::pump_var_udp_rx(rx_.get());
+    if (!pumped) return std::nullopt;
+    const std::uint64_t now_ns = *pumped;
+
+    if constexpr (kSingleProducer) {
+      return lanes_[0].try_read(now_ns);
+    } else {
+      const std::size_t n = lanes_.size();
+      for (std::size_t step = 0; step < n; ++step) {
+        const std::size_t idx = (rr_cursor_ + step) % n;
+        if (auto msg = lanes_[idx].try_read(now_ns)) {
+          rr_cursor_ = (idx + 1) % n;
+          return msg;
+        }
+      }
+      return std::nullopt;
+    }
+  }
+
+  void release(const Message& message) noexcept {
+    if (!rx_ || lanes_.empty()) return;
+    const std::size_t idx =
+        kSingleProducer ? 0u : std::min<std::size_t>(message.producer_id, lanes_.size() - 1u);
+    lanes_[idx].release_message(message);
+    maybe_send_sparse_sm(idx);
+  }
+
+  template <detail::WireMessage T>
+  Result<std::optional<T>> try_recv_copy() noexcept {
+    if (!rx_ || lanes_.empty()) return unexpected(Error::BadConfig);
+    auto pumped = detail::udp::pump_var_udp_rx(rx_.get());
+    if (!pumped) return unexpected(pumped.error());
+    const Error sticky = detail::udp::var_udp_rx_sticky_error(rx_.get());
+    if (sticky != Error::Ok) return unexpected(sticky);
+
+    std::optional<Message> msg;
+    std::size_t lane_idx = 0;
+    if constexpr (kSingleProducer) {
+      msg = lanes_[0].try_read(*pumped);
+    } else {
+      const std::size_t n = lanes_.size();
+      for (std::size_t step = 0; step < n; ++step) {
+        const std::size_t idx = (rr_cursor_ + step) % n;
+        msg = lanes_[idx].try_read(*pumped);
+        if (msg) {
+          lane_idx = idx;
+          rr_cursor_ = (idx + 1) % n;
+          break;
+        }
+      }
+    }
+    if (!msg) return std::optional<T>{};
+    if (msg->payload.size() != sizeof(T)) {
+      lanes_[lane_idx].release_message(*msg);
+      maybe_send_sparse_sm(lane_idx);
+      return unexpected(Error::PayloadSizeMismatch);
+    }
+    const T value = detail::copy_from_bytes<T>(msg->payload);
+    lanes_[lane_idx].release_message(*msg);
+    maybe_send_sparse_sm(lane_idx);
+    return std::optional<T>{value};
+  }
+
+  template <std::uint32_t Chunk, std::uint32_t MaxMessages = Chunk, class Handler>
+    requires(Chunk > 0 && MaxMessages > 0 && requires(Handler& handle, const Message& msg) {
+      { handle(msg) } noexcept;
+    })
+  std::size_t poll(Handler&& handler) noexcept {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
+      if (!handler) return 0;
+    }
+    if (!rx_ || lanes_.empty()) return 0;
+
+    auto pumped = detail::udp::pump_var_udp_rx(rx_.get());
+    if (!pumped) return 0;
+    const std::uint64_t now_ns = *pumped;
+
+    std::uint32_t total = 0;
+    if constexpr (kSingleProducer) {
+      auto& ring = lanes_[0];
+      while (total < MaxMessages) {
+        const std::uint32_t end = total + std::min(Chunk, MaxMessages - total);
+        const std::uint32_t start = total;
+        while (total < end) {
+          auto msg = ring.try_read(now_ns);
+          if (!msg) break;
+          handler(std::as_const(*msg));
+          ++total;
+        }
+        if (total != start) {
+          ring.release_to_read_cursor();
+          maybe_send_sparse_sm(0);
+        }
+        if (total < end) break;
+      }
+    } else {
+      const std::size_t num_lanes = lanes_.size();
+      std::size_t empty_lanes = 0;
+      while (total < MaxMessages && empty_lanes < num_lanes) {
+        const std::size_t idx = rr_cursor_;
+        auto& ring = lanes_[idx];
+        const std::uint32_t burst_limit =
+            std::min<std::uint32_t>({Chunk, kLaneBatch, MaxMessages - total});
+        std::uint32_t burst = 0;
+        while (burst < burst_limit) {
+          auto msg = ring.try_read(now_ns);
+          if (!msg) break;
+          handler(std::as_const(*msg));
+          ++burst;
+        }
+        if (burst > 0) {
+          ring.release_to_read_cursor();
+          maybe_send_sparse_sm(idx);
+          total += burst;
+          empty_lanes = 0;
+          if (burst == burst_limit) {
+            rr_cursor_ = (idx + 1) % num_lanes;
+          }
+        } else {
+          ++empty_lanes;
+          rr_cursor_ = (idx + 1) % num_lanes;
+        }
+      }
+    }
+    return total;
+  }
+
+  template <class Handler>
+    requires requires(Handler& handle, const Message& msg) { { handle(msg) } noexcept; }
+  std::size_t poll(Handler&& handler) noexcept {
+    return (profile_ == Profile::LowLatency) ? poll<8>(std::forward<Handler>(handler))
+                                             : poll<32>(std::forward<Handler>(handler));
+  }
+
+  [[nodiscard]] std::uint64_t expired_messages() const noexcept {
+    std::uint64_t sum = 0;
+    for (const auto& lane : lanes_) sum += lane.expired_messages();
+    return sum;
+  }
+
+  Result<void> progress() noexcept {
+    if (!rx_) return unexpected(Error::BadConfig);
+    auto r = detail::udp::pump_var_udp_rx(rx_.get());
+    if (!r) return unexpected(r.error());
+    const Error sticky = detail::udp::var_udp_rx_sticky_error(rx_.get());
+    if (sticky != Error::Ok) return unexpected(sticky);
+    return {};
+  }
+
+  [[nodiscard]] int native_handle() const noexcept {
+    return rx_ ? detail::udp::var_udp_rx_native_handle(rx_.get()) : -1;
+  }
+
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    return rx_ ? detail::udp::var_udp_rx_next_timeout(rx_.get()) : std::chrono::nanoseconds::zero();
+  }
+
+  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
+    if (!rx_) return unexpected(Error::BadConfig);
+    return detail::udp::var_udp_rx_wait_ready(rx_.get(), timeout);
+  }
+
+ private:
+  explicit Subscriber(detail::udp::VarRxBinding binding) noexcept
+      : rx_(std::move(binding.handle)),
+        lanes_(binding.lanes),
+        last_sm_pos_(binding.last_sm_pos),
+        sm_threshold_bytes_(binding.sm_threshold_bytes),
+        profile_(binding.profile) {}
+
+  void maybe_send_sparse_sm(std::size_t lane_idx) noexcept {
+    const std::uint64_t consumed = lanes_[lane_idx].consumed_head();
+    if (last_sm_pos_ != nullptr && sm_threshold_bytes_ > 0) {
+      if (consumed - last_sm_pos_[lane_idx] >= sm_threshold_bytes_) {
+        last_sm_pos_[lane_idx] = consumed;
+        detail::udp::notify_var_udp_rx_consumed(rx_.get(), lane_idx, consumed);
+      }
+    }
+  }
+
+  Result<std::optional<Message>> try_recv_checked_fixed(std::size_t expected_size) noexcept {
+    if (!rx_ || lanes_.empty()) return unexpected(Error::BadConfig);
+    auto pumped = detail::udp::pump_var_udp_rx(rx_.get());
+    if (!pumped) return unexpected(pumped.error());
+    const Error sticky = detail::udp::var_udp_rx_sticky_error(rx_.get());
+    if (sticky != Error::Ok) return unexpected(sticky);
+
+    std::optional<Message> msg;
+    std::size_t lane_idx = 0;
+    if constexpr (kSingleProducer) {
+      msg = lanes_[0].try_read(*pumped);
+    } else {
+      const std::size_t n = lanes_.size();
+      for (std::size_t step = 0; step < n; ++step) {
+        const std::size_t idx = (rr_cursor_ + step) % n;
+        msg = lanes_[idx].try_read(*pumped);
+        if (msg) {
+          lane_idx = idx;
+          rr_cursor_ = (idx + 1) % n;
+          break;
+        }
+      }
+    }
+    if (!msg) return std::optional<Message>{};
+    if (msg->payload.size() != expected_size) {
+      lanes_[lane_idx].release_message(*msg);
+      maybe_send_sparse_sm(lane_idx);
+      return unexpected(Error::PayloadSizeMismatch);
+    }
+    return msg;
+  }
+
+  std::shared_ptr<detail::udp::UdpVarRxImpl> rx_{};
+  std::span<detail::udp::UdpVarRxRing> lanes_{};
+  std::uint64_t* last_sm_pos_ = nullptr;
+  std::size_t sm_threshold_bytes_ = 0;
+  std::size_t rr_cursor_ = 0;
+  Profile profile_ = Profile::Throughput;
+
+  template <Mode, class, Transport>
+  friend class Channel;
+  template <Mode, class, Transport>
+  friend class Subscriber;
+};
+
+template <Mode M, detail::WireSchema Schema>
+class Subscriber<M, Schema, Transport::Udp> {
+ public:
+  using T = typename Schema::message_type;
+
+  Subscriber() noexcept = default;
+
+  template <std::uint32_t... Limits, class Handler>
+    requires(sizeof...(Limits) <= 2 && ((Limits > 0) && ...) &&
+             requires(Handler& handle, const T& value) { { handle(value) } noexcept; })
+  std::size_t poll(Handler&& handler) noexcept {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
+      if (!handler) return 0;
+    }
+    return subscriber_.template poll<Limits...>([&](const Message& msg) noexcept {
+      if (msg.payload.size() == sizeof(T)) {
+        const T value = detail::copy_from_bytes<T>(msg.payload);
+        handler(value);
+      }
+    });
+  }
+
+  Result<std::optional<T>> try_recv_copy() noexcept {
+    auto received = subscriber_.try_recv_checked_fixed(sizeof(T));
+    if (!received) return unexpected(received.error());
+    if (!*received) return std::optional<T>{};
+    const T value = detail::copy_from_bytes<T>((**received).payload);
+    subscriber_.release(**received);
+    return std::optional<T>{value};
+  }
+
+  [[nodiscard]] std::uint64_t expired_messages() const noexcept {
+    return subscriber_.expired_messages();
+  }
+
+  Result<void> progress() noexcept { return subscriber_.progress(); }
+  [[nodiscard]] int native_handle() const noexcept { return subscriber_.native_handle(); }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    return subscriber_.next_timeout();
+  }
+  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
+    return subscriber_.wait_ready(timeout);
+  }
+
+ private:
+  explicit Subscriber(Subscriber<M, RawPayloadSchema, Transport::Udp> subscriber) noexcept
+      : subscriber_(std::move(subscriber)) {}
+
+  Subscriber<M, RawPayloadSchema, Transport::Udp> subscriber_;
+
+  template <Mode, class, Transport>
+  friend class Channel;
+};
+
+}  // namespace salias

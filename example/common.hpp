@@ -93,6 +93,12 @@ inline const char* error_name(salias::Error error) noexcept {
       return "SchemaMismatch";
     case salias::Error::OutOfMemory:
       return "OutOfMemory";
+    case salias::Error::TimedOut:
+      return "TimedOut";
+    case salias::Error::SessionLost:
+      return "SessionLost";
+    case salias::Error::ChecksumMismatch:
+      return "ChecksumMismatch";
   }
   return "Unknown";
 }

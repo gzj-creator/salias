@@ -26,15 +26,15 @@
 namespace salias {
 
 // 前向声明：避免循环包含，实现细节定义于 L5 channel / L3 flow 实现层。
-template <Mode M, class Schema = RawPayloadSchema>
+template <Mode M, class Schema = RawPayloadSchema, Transport Backend = Transport::Ipc>
 class Channel;
 template <Mode M>
 struct ChannelState;
 template <Mode M>
 struct PublisherEndpoint;
-template <Mode M, class Schema = RawPayloadSchema>
+template <Mode M, class Schema = RawPayloadSchema, Transport Backend = Transport::Ipc>
 class Publisher;
-template <Mode M, class Schema = RawPayloadSchema>
+template <Mode M, class Schema = RawPayloadSchema, Transport Backend = Transport::Ipc>
 class PublishClaim;
 
 /**
@@ -237,7 +237,7 @@ class PublishClaim<M, Schema> {
 
   PublishClaim<M, RawPayloadSchema> claim_;
 
-  template <Mode, class>
+  template <Mode, class, Transport>
   friend class Publisher;
 };
 
@@ -295,7 +295,7 @@ class Publisher<M, Schema> {
 
   Publisher<M, RawPayloadSchema> publisher_;
 
-  template <Mode, class>
+  template <Mode, class, Transport>
   friend class Channel;
 };
 

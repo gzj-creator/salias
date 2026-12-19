@@ -111,7 +111,8 @@ struct LatestRxScratch<Schema, true> {
 
 template <LatestTopology Topology, class Schema, std::size_t Capacity,
           std::size_t ProducerCount =
-              (Topology == LatestTopology::Spsc || Topology == LatestTopology::Spmc ? 1 : 2)>
+              (Topology == LatestTopology::Spsc || Topology == LatestTopology::Spmc ? 1 : 2),
+          Transport Backend = Transport::Ipc>
 class LatestChannel;
 
 template <class Ring, class Schema>
@@ -227,7 +228,7 @@ class LatestPublisher {
     return commit(std::move(*claim));
   }
   std::shared_ptr<WriterState> state_;
-  template <LatestTopology, class, std::size_t, std::size_t>
+  template <LatestTopology, class, std::size_t, std::size_t, Transport>
   friend class LatestChannel;
 };
 
@@ -408,13 +409,13 @@ class LatestSubscriber {
   std::shared_ptr<detail::LatestSharedSegment> owner_;
   typename Ring::Consumer consumer_;
   [[no_unique_address]] detail::LatestRxScratch<Schema> scratch_;
-  template <LatestTopology, class, std::size_t, std::size_t>
+  template <LatestTopology, class, std::size_t, std::size_t, Transport>
   friend class LatestChannel;
 };
 
 // Capacity 对 WireSchema 表示每 lane 槽数，对 RawPayloadSchema 表示每 lane 字节数。
 template <LatestTopology Topology, class Schema, std::size_t Capacity, std::size_t ProducerCount>
-class LatestChannel {
+class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   static constexpr bool kSingle =
       Topology == LatestTopology::Spsc || Topology == LatestTopology::Spmc;
   static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;

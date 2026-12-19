@@ -203,7 +203,7 @@ class FixedPublisher {
   std::shared_ptr<void> owner_;
   std::uint64_t publisher_id_;
 
-  template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t>
+  template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t, Transport>
   friend class FixedChannel;
 };
 
@@ -279,7 +279,7 @@ class FixedSubscriber {
   // 只有一个活动读端持有这份游标。owner_ 保护映射，并标识移出的端点。
   typename Ring::Consumer consumer_;
 
-  template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t>
+  template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t, Transport>
   friend class FixedChannel;
 };
 
@@ -295,8 +295,14 @@ template <FixedTopology Topology, detail::WireSchema Schema, std::size_t Capacit
           std::size_t ProducerCount =
               (Topology == FixedTopology::Spsc || Topology == FixedTopology::Spmc ? 1 : 2),
           std::size_t ConsumerCount =
-              (Topology == FixedTopology::Spsc || Topology == FixedTopology::Mpsc ? 1 : 2)>
-class FixedChannel {
+              (Topology == FixedTopology::Spsc || Topology == FixedTopology::Mpsc ? 1 : 2),
+          Transport Backend = Transport::Ipc>
+class FixedChannel;
+
+template <FixedTopology Topology, detail::WireSchema Schema, std::size_t CapacitySlotCount,
+          std::size_t ProducerCount, std::size_t ConsumerCount>
+class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerCount,
+                   Transport::Ipc> {
   static_assert(Topology != FixedTopology::Spsc || (ProducerCount == 1 && ConsumerCount == 1),
                 "Fixed Spsc topology requires one producer and one consumer");
   static_assert(Topology != FixedTopology::Mpsc || ConsumerCount == 1,
@@ -433,3 +439,5 @@ class FixedChannel {
 };
 
 }  // namespace salias
+
+#include "salias/detail/udp/udp_channel.hpp"

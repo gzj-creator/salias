@@ -29,7 +29,7 @@ namespace salias {
 // 前向声明：通道的共享状态实现细节，定义于 L5 channel 实现层，公共头仅暴露指针。
 template <Mode M>
 struct ChannelState;
-template <Mode M, class Schema>
+template <Mode M, class Schema, Transport Backend>
 class Channel;
 
 /**
@@ -109,7 +109,7 @@ class Channel<M, RawPayloadSchema> {
 
   std::shared_ptr<ChannelState<M>> state_;
 
-  template <Mode, class>
+  template <Mode, class, Transport>
   friend class Channel;
 };
 
@@ -170,3 +170,5 @@ class Channel<M, Schema> {
 };
 
 }  // namespace salias
+
+#include "salias/detail/udp/udp_channel.hpp"
