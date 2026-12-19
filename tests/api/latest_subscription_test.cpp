@@ -55,36 +55,75 @@ TEST(LatestSubscription, EmptyFrameShortBufferAndOwnedCopyAcrossWrap) {
   EXPECT_TRUE(std::ranges::all_of(buffer, [](std::byte b) { return b == std::byte{0xa5}; }));
 }
 
-TEST(LatestSubscription, HysteresisEvictsWholeFramesAndSeparatesLossFromSeek) {
+TEST(LatestSubscription, ArenaWrapKeepsNewestUnreadAndSeparatesLossFromSeek) {
   auto channel = Raw::create(channel_name()).value();
   auto publisher = channel.publisher().value();
   auto checked = channel.subscriber().value();
   auto poller = channel.subscriber().value();
   auto seek = channel.subscriber().value();
   std::array<std::byte, 8> bytes{};
-  // 921 帧共 14736 字节。第 922 帧触发 90% 高水位，淘汰至 80% 后剩 819 帧。
-  for (std::uint64_t i = 0; i < 922; ++i)
+  // 2100 帧共 16800 字节；按 1024B 分块前哨推进至 17544，前 145 帧被淘汰，后 1955 帧仍在窗口内。
+  for (std::uint64_t i = 0; i < 2100; ++i)
     ASSERT_TRUE(publisher.send(std::bit_cast<decltype(bytes)>(i)));
   EXPECT_EQ(checked.try_recv_copy(bytes).error(), Error::Lagged);
-  EXPECT_EQ(checked.lagged_messages(), 103u);
+  EXPECT_EQ(checked.lagged_messages(), 2099u);
   EXPECT_EQ(checked.try_recv_copy(bytes).value(), bytes.size());
-  EXPECT_EQ(std::bit_cast<std::uint64_t>(bytes), 103u);
-  EXPECT_EQ(seek.skip_to_latest().value(), 921u);
-  EXPECT_EQ(seek.lagged_messages(), 103u);
-  EXPECT_EQ(seek.skipped_messages(), 818u);
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(bytes), 2099u);
+  EXPECT_EQ(seek.skip_to_latest().value(), 2099u);
+  EXPECT_EQ(seek.lagged_messages(), 145u);
+  EXPECT_EQ(seek.skipped_messages(), 1954u);
   EXPECT_EQ(seek.skip_to_latest().value(), 0u);
   EXPECT_EQ(seek.try_recv_copy(bytes).value(), bytes.size());
-  EXPECT_EQ(std::bit_cast<std::uint64_t>(bytes), 921u);
-  std::uint64_t next = 103;
+  EXPECT_EQ(std::bit_cast<std::uint64_t>(bytes), 2099u);
+  std::uint64_t delivered = 0;
   const auto visit = [&](std::span<const std::byte> body) noexcept {
     EXPECT_EQ(body.data(), bytes.data());
     EXPECT_EQ(body.size(), 8u);
-    EXPECT_EQ(std::bit_cast<std::uint64_t>(bytes), next++);
+    EXPECT_EQ(std::bit_cast<std::uint64_t>(bytes), 2099u);
+    ++delivered;
   };
-  EXPECT_EQ(poller.poll<8>(bytes, visit), 8u);
-  EXPECT_EQ(poller.poll<1000>(bytes, visit), 811u);
-  EXPECT_EQ(poller.lagged_messages(), 103u);
-  EXPECT_EQ(next, 922u);
+  EXPECT_EQ(poller.poll<8>(bytes, visit), 1u);
+  EXPECT_EQ(poller.poll<8>(bytes, visit), 0u);
+  EXPECT_EQ(poller.lagged_messages(), 2099u);
+  EXPECT_EQ(delivered, 1u);
+}
+
+TEST(LatestSubscription, TryPollSurfacesShortBufferAfterFittingPrefix) {
+  auto channel = Multi::create(channel_name()).value();
+  auto pub0 = channel.publisher(0).value();
+  auto pub1 = channel.publisher(1).value();
+  auto sub = channel.subscriber().value();
+  std::array<std::byte, 16> small{};
+  small.fill(std::byte{0x11});
+  std::array<std::byte, 128> large{};
+  large.fill(std::byte{0x22});
+  ASSERT_TRUE(pub0.send(small));
+  ASSERT_TRUE(pub1.send(large));
+
+  std::array<std::byte, 32> scratch{};
+  std::size_t seen = 0;
+  // 首轮先交付 lane 0 的 16B 帧，遇到 lane 1 的 128B 短缓冲时保留该帧并返回已交付条数 1。
+  auto first = sub.try_poll(scratch, [&](std::span<const std::byte> body) noexcept {
+    EXPECT_EQ(body.size(), 16u);
+    ++seen;
+  });
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(*first, 1u);
+  EXPECT_EQ(seen, 1u);
+
+  // 下一轮在 lane 1 队首直接报告 PayloadSizeMismatch，扩容后即可正常消费。
+  auto second = sub.try_poll(scratch, [&](std::span<const std::byte>) noexcept { ++seen; });
+  ASSERT_FALSE(second.has_value());
+  EXPECT_EQ(second.error(), Error::PayloadSizeMismatch);
+
+  std::array<std::byte, 128> bigger{};
+  auto third = sub.try_poll(bigger, [&](std::span<const std::byte> body) noexcept {
+    EXPECT_EQ(body.size(), 128u);
+    ++seen;
+  });
+  ASSERT_TRUE(third.has_value());
+  EXPECT_EQ(*third, 1u);
+  EXPECT_EQ(seen, 2u);
 }
 
 TEST(LatestSubscription, MaximumFrameAndAbandonedClaimDoNotChangePublishedTail) {

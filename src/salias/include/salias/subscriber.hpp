@@ -46,6 +46,22 @@ template <Mode M>
 class Subscriber<M, RawPayloadSchema> {
  public:
   Subscriber() noexcept = default;
+  Subscriber(const Subscriber&) noexcept = default;
+  Subscriber& operator=(const Subscriber&) noexcept = default;
+  Subscriber(Subscriber&& other) noexcept
+      : registration_(std::exchange(other.registration_, nullptr)),
+        token_(std::exchange(other.token_, 0)),
+        lanes_(std::exchange(other.lanes_, {})),
+        endpoint_(std::move(other.endpoint_)) {}
+  Subscriber& operator=(Subscriber&& other) noexcept {
+    if (this != &other) {
+      registration_ = std::exchange(other.registration_, nullptr);
+      token_ = std::exchange(other.token_, 0);
+      lanes_ = std::exchange(other.lanes_, {});
+      endpoint_ = std::move(other.endpoint_);
+    }
+    return *this;
+  }
 
   /**
    * @brief 非阻塞尝试接收一条已提交消息。

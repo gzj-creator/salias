@@ -172,4 +172,57 @@ TEST(LatestRing, ConcurrentVariableWrapNeverTears) {
   auto ring = Ring::create(storage, {data.slice_mut(0, 16384).data(), 32768}).value();
   stress(ring, true);
 }
+
+TEST(LatestRing, UncommittedArenaOverwriteRecoversWithoutFalseEmpty) {
+  using Ring = VarLatestSpmcRing<256>;
+  alignas(128) std::array<std::byte, 512> raw_data{};
+  alignas(128) std::array<std::byte, Ring::required_storage_size()> control{};
+  auto ring = Ring::create(control, raw_data).value();
+  auto pub = ring.producer();
+  auto sub = ring.consumer();
+
+  std::array<std::byte, 48> payload{};
+  for (int i = 0; i < 4; ++i) {
+    payload.fill(static_cast<std::byte>(i + 1));
+    ASSERT_TRUE(pub.try_push(payload));
+  }
+  // 模拟写端已推进 reserve_end 覆盖第 0 帧，但尚未提交第 4 帧（如抢占或写端异常中断）。
+  fast_ring_detail::atomic_at(control.data(), 128).store(304, std::memory_order_release);
+
+  std::array<std::byte, 64> out{};
+  auto first = sub.try_read_copy(out);
+  ASSERT_FALSE(first);
+  EXPECT_EQ(first.error(), FastRingError::Lagged);
+  EXPECT_EQ(sub.lagged_messages(), 3u);
+
+  auto recovered = sub.try_read_copy(out);
+  ASSERT_TRUE(recovered);
+  EXPECT_EQ(*recovered, 48u);
+  EXPECT_EQ(out.front(), std::byte{4});
+  EXPECT_EQ(sub.try_read_copy(out).error(), FastRingError::Empty);
+}
+
+TEST(LatestRing, MultiLaneLagImmediatelyReadsRecoveredLaneBeforeRotating) {
+  using Ring = LatestMpmcRing<8, 2, 2>;
+  alignas(128) std::array<std::byte, Ring::required_storage_size()> storage{};
+  auto ring = Ring::create(storage).value();
+  auto p0 = ring.producer(0).value();
+  auto p1 = ring.producer(1).value();
+  auto sub = ring.consumer();
+
+  for (std::uint64_t i = 1; i <= 5; ++i) {
+    ASSERT_TRUE(p0.try_push(std::as_bytes(std::span{&i, 1})));
+  }
+  const std::uint64_t lane1_val = 99;
+  ASSERT_TRUE(p1.try_push(std::as_bytes(std::span{&lane1_val, 1})));
+
+  std::uint64_t out = 0;
+  EXPECT_EQ(sub.try_read_copy(std::as_writable_bytes(std::span{&out, 1})).error(),
+            FastRingError::Lagged);
+  // 紧接着的重试必须先取走 lane 0 刚恢复出的最新帧 5，随后再轮转到 lane 1 取走 99。
+  ASSERT_TRUE(sub.try_read_copy(std::as_writable_bytes(std::span{&out, 1})));
+  EXPECT_EQ(out, 5u);
+  ASSERT_TRUE(sub.try_read_copy(std::as_writable_bytes(std::span{&out, 1})));
+  EXPECT_EQ(out, 99u);
+}
 }  // namespace

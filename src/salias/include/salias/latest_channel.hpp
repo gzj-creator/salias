@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <new>
 #include <optional>
@@ -87,6 +88,25 @@ struct LatestFormat<RawPayloadSchema> {
                                   ring::VarLatestMpmcRing<Capacity, Producers>>;
 };
 
+template <class Schema,
+          bool Heap = (!std::same_as<Schema, RawPayloadSchema> &&
+                       sizeof(typename LatestFormat<Schema>::T) >
+                           ring::latest_detail::kInlineScratchLimit)>
+struct LatestRxScratch {};
+
+template <class Schema>
+struct LatestRxScratch<Schema, true> {
+  using T = typename LatestFormat<Schema>::T;
+  struct Deleter {
+    void operator()(std::byte* ptr) const noexcept {
+      ::operator delete[](ptr, std::align_val_t{alignof(T)});
+    }
+  };
+  std::unique_ptr<std::byte[], Deleter> data{
+      static_cast<std::byte*>(::operator new[](sizeof(T), std::align_val_t{alignof(T)}))};
+  std::span<std::byte> view() noexcept { return {data.get(), sizeof(T)}; }
+};
+
 }  // namespace detail
 
 template <LatestTopology Topology, class Schema, std::size_t Capacity,
@@ -158,9 +178,9 @@ class LatestPublisher {
   }
   Result<void> commit(Claim&& claim) noexcept {
     if (!state_ || claim.owner_ != state_) return std::unexpected(Error::BadConfig);
+    claim.owner_.reset();
     auto result = state_->producer.commit();
     if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
-    claim.owner_.reset();
     return {};
   }
 
@@ -192,17 +212,13 @@ class LatestPublisher {
   template <class... Size>
   Result<Claim> reserve(Size... size) noexcept {
     if (!state_) return std::unexpected(Error::BadConfig);
-    try {
-      auto result = state_->producer.try_claim(size...);
-      if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
-      return Claim(state_, *result);
-    } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
-    }
+    auto result = state_->producer.try_claim(size...);
+    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    return Claim(state_, *result);
   }
   template <class Writer, class... Size>
   Result<void> publish(Writer& writer, Size... size) noexcept {
-    if constexpr (std::is_pointer_v<Writer>) {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Writer>>) {
       if (!writer) return std::unexpected(Error::BadConfig);
     }
     auto claim = reserve(size...);
@@ -218,6 +234,9 @@ class LatestPublisher {
 template <class Ring, class Schema>
 class LatestSubscriber {
   static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
+  static constexpr bool kHeapScratch =
+      !kRaw && sizeof(typename detail::LatestFormat<Schema>::T) >
+                   ring::latest_detail::kInlineScratchLimit;
 
  public:
   using T = typename detail::LatestFormat<Schema>::T;
@@ -227,12 +246,24 @@ class LatestSubscriber {
   Result<std::optional<T>> try_recv_copy() noexcept
     requires(!kRaw)
   {
-    std::array<std::byte, sizeof(T)> bytes;
-    auto read = copy(bytes);
-    if (!read) return std::unexpected(read.error());
-    if (!*read) return std::optional<T>{};
-    const T value = std::bit_cast<T>(bytes);
-    return std::optional<T>{value};
+    if constexpr (kHeapScratch) {
+      if (!owner_ || !scratch_.data) return std::unexpected(Error::BadConfig);
+      auto bytes = scratch_.view();
+      auto read = copy(bytes);
+      if (!read) return std::unexpected(read.error());
+      if (!*read) return std::optional<T>{};
+      std::memmove(bytes.data(), bytes.data(), sizeof(T));
+      return Result<std::optional<T>>{std::in_place, std::in_place,
+                                      *std::launder(reinterpret_cast<const T*>(bytes.data()))};
+    } else {
+      alignas(T) std::byte bytes[sizeof(T)];
+      auto read = copy(bytes);
+      if (!read) return std::unexpected(read.error());
+      if (!*read) return std::optional<T>{};
+      std::memmove(bytes, bytes, sizeof(T));
+      return Result<std::optional<T>>{std::in_place, std::in_place,
+                                      *std::launder(reinterpret_cast<const T*>(bytes))};
+    }
   }
   // 成功时返回正文长度（含零长度）。缓冲区不足时游标停留在当前帧。
   Result<std::optional<std::size_t>> try_recv_copy(std::span<std::byte> dest) noexcept
@@ -247,8 +278,13 @@ class LatestSubscriber {
                { handle(value) } noexcept;
              })
   std::size_t poll(Handler&& handler) noexcept {
-    std::array<std::byte, sizeof(T)> bytes;
-    return drain<MaxMessages>(bytes, handler);
+    if constexpr (kHeapScratch) {
+      if (!owner_ || !scratch_.data) return 0;
+      return drain<MaxMessages>(scratch_.view(), handler);
+    } else {
+      alignas(T) std::byte bytes[sizeof(T)];
+      return drain<MaxMessages>(bytes, handler);
+    }
   }
   template <std::size_t MaxMessages = 32, class Handler>
     requires(kRaw && MaxMessages > 0 &&
@@ -257,6 +293,19 @@ class LatestSubscriber {
              })
   std::size_t poll(std::span<std::byte> dest, Handler&& handler) noexcept {
     return drain<MaxMessages>(dest, handler);
+  }
+  // 显式报告短缓冲等接收错误；若本批已成功投递部分消息，先返回已投递条数。
+  template <std::size_t MaxMessages = 32, class Handler>
+    requires(kRaw && MaxMessages > 0 &&
+             requires(Handler& handle, const T& bytes) {
+               { handle(bytes) } noexcept;
+             })
+  Result<std::size_t> try_poll(std::span<std::byte> dest, Handler&& handler) noexcept {
+    if (!owner_) return std::unexpected(Error::BadConfig);
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
+      if (!handler) return std::unexpected(Error::BadConfig);
+    }
+    return drain_checked<MaxMessages>(dest, handler);
   }
 
   std::uint64_t lagged_messages() const noexcept {
@@ -295,7 +344,7 @@ class LatestSubscriber {
  private:
   LatestSubscriber(std::shared_ptr<detail::LatestSharedSegment> owner,
                    typename Ring::Consumer consumer)
-      : owner_(std::move(owner)), consumer_(std::move(consumer)) {}
+      : owner_(std::move(owner)), consumer_(std::move(consumer)), scratch_{} {}
   Result<std::optional<std::size_t>> copy(std::span<std::byte> dest) noexcept {
     if (!owner_) return std::unexpected(Error::BadConfig);
     auto read = consumer_.try_read_copy(dest);
@@ -304,14 +353,40 @@ class LatestSubscriber {
     return std::unexpected(detail::map_fixed_ring_error(read.error()));
   }
   template <std::size_t Limit, class Handler>
+  Result<std::size_t> drain_checked(std::span<std::byte> dest, Handler& handler) noexcept {
+    std::size_t received = 0;
+    std::size_t retries = 2 * Ring::producer_count();
+    while (received < Limit) {
+      auto read = consumer_.try_read_copy(dest);
+      if (!read) {
+        if (read.error() == ring::FastRingError::Empty) break;
+        if (read.error() == ring::FastRingError::Lagged) {
+          if (!retries) break;
+          --retries;
+          continue;
+        }
+        if (received > 0) return received;
+        return std::unexpected(detail::map_fixed_ring_error(read.error()));
+      }
+      if constexpr (kRaw) {
+        const std::span<const std::byte> bytes = dest.first(*read);
+        handler(bytes);
+      } else {
+        std::memmove(dest.data(), dest.data(), sizeof(T));
+        handler(*std::launder(reinterpret_cast<const T*>(dest.data())));
+      }
+      ++received;
+    }
+    return received;
+  }
+  template <std::size_t Limit, class Handler>
   std::size_t drain(std::span<std::byte> dest, Handler& handler) noexcept {
     if (!owner_) return 0;
-    if constexpr (std::is_pointer_v<Handler>) {
+    if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
       if (!handler) return 0;
     }
     std::size_t received = 0;
-    // 每条 lane 至多重试一次，持续覆盖时也能及时返回。
-    std::size_t retries = Ring::producer_count();
+    std::size_t retries = 2 * Ring::producer_count();
     while (received < Limit) {
       auto read = consumer_.try_read_copy(dest);
       if (!read) {
@@ -323,8 +398,8 @@ class LatestSubscriber {
         const std::span<const std::byte> bytes = dest.first(*read);
         handler(bytes);
       } else {
-        const T value = detail::copy_from_bytes<T>(dest);
-        handler(value);
+        std::memmove(dest.data(), dest.data(), sizeof(T));
+        handler(*std::launder(reinterpret_cast<const T*>(dest.data())));
       }
       ++received;
     }
@@ -332,6 +407,7 @@ class LatestSubscriber {
   }
   std::shared_ptr<detail::LatestSharedSegment> owner_;
   typename Ring::Consumer consumer_;
+  [[no_unique_address]] detail::LatestRxScratch<Schema> scratch_;
   template <LatestTopology, class, std::size_t, std::size_t>
   friend class LatestChannel;
 };
@@ -379,7 +455,11 @@ class LatestChannel {
   /// 独立读者从各 lane 的已提交尾开始，进度和计数全部在本地。
   Result<Subscriber> subscriber() const noexcept {
     if (!segment_) return std::unexpected(Error::BadConfig);
-    return Subscriber(segment_, ring_.consumer());
+    try {
+      return Subscriber(segment_, ring_.consumer());
+    } catch (const std::bad_alloc&) {
+      return std::unexpected(Error::OutOfMemory);
+    }
   }
 
  private:

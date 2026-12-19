@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
+#include <memory>
 #include <span>
 #include <utility>
 
@@ -23,6 +24,8 @@ using Bytes = std::span<std::byte>;
 using ReadBytes = std::span<const std::byte>;
 template <class T>
 using Result = std::expected<T, FastRingError>;
+
+inline constexpr std::size_t kInlineScratchLimit = 4096;
 
 static_assert(std::atomic_ref<std::uint64_t>::is_always_lock_free);
 inline auto load(const std::byte* base, std::size_t offset,
@@ -46,6 +49,28 @@ inline void load_bytes(const std::byte* source, Bytes dest) noexcept {
     std::memcpy(dest.data() + i, &word, std::min<std::size_t>(8, dest.size() - i));
   }
 }
+
+// 小消息内联未清零缓冲以保持 L1 局部性；大消息在可写端点构造期一次性分配堆缓冲，避免爆栈。
+template <std::size_t Size, bool Inline = (Size <= kInlineScratchLimit)>
+class FixedScratch {
+ public:
+  explicit FixedScratch(bool) noexcept {}
+  Bytes view() noexcept { return Bytes(data_, Size); }
+
+ private:
+  alignas(8) std::byte data_[Size];
+};
+
+template <std::size_t Size>
+class FixedScratch<Size, false> {
+ public:
+  explicit FixedScratch(bool writable)
+      : data_(writable ? std::make_unique_for_overwrite<std::byte[]>(Size) : nullptr) {}
+  Bytes view() noexcept { return data_ ? Bytes(data_.get(), Size) : Bytes{}; }
+
+ private:
+  std::unique_ptr<std::byte[]> data_;
+};
 
 struct alignas(kCacheLine) Identity {
   std::uint64_t magic;
@@ -136,8 +161,10 @@ class LatestSpmcRing {
 
   class Producer {
    public:
-    explicit Producer(std::byte* base) noexcept
-        : base_(base), pos_(base ? latest_detail::load(base, kTail) : 0) {}
+    explicit Producer(std::byte* base) noexcept(PayloadSize <= latest_detail::kInlineScratchLimit)
+        : base_(base),
+          pos_(base ? latest_detail::load(base, kTail) : 0),
+          scratch_(base != nullptr) {}
 
     latest_detail::Result<void> try_push(latest_detail::ReadBytes bytes) noexcept {
       if (!base_) return std::unexpected(FastRingError::InvalidArgument);
@@ -159,12 +186,12 @@ class LatestSpmcRing {
       if (!base_) return std::unexpected(FastRingError::InvalidArgument);
       if (claimed_) return std::unexpected(FastRingError::ClaimOutstanding);
       claimed_ = true;
-      return latest_detail::Bytes(scratch_);
+      return scratch_.view();
     }
     latest_detail::Result<void> commit() noexcept {
       if (!std::exchange(claimed_, false))
         return std::unexpected(FastRingError::NoOutstandingClaim);
-      return try_push(scratch_);
+      return try_push(scratch_.view());
     }
     void cancel() noexcept { claimed_ = false; }
 
@@ -172,7 +199,7 @@ class LatestSpmcRing {
     std::byte* base_;
     std::uint64_t pos_;
     bool claimed_ = false;
-    std::array<std::byte, PayloadSize> scratch_{};
+    latest_detail::FixedScratch<PayloadSize> scratch_;
   };
 
   class Consumer {
@@ -222,7 +249,9 @@ class LatestSpmcRing {
     std::uint64_t skipped_ = 0;
   };
 
-  Producer producer() const noexcept { return Producer(write_); }
+  Producer producer() const noexcept(PayloadSize <= latest_detail::kInlineScratchLimit) {
+    return Producer(write_);
+  }
   Consumer consumer() const noexcept { return Consumer(read_); }
 
  private:

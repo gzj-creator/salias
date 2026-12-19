@@ -228,9 +228,21 @@ int main() {
   {
     auto publisher = latest_owner->publisher(0);
     if (!publisher) return 30;
+    std::array<std::byte, 64> sample{};
     FailureInjection failure(0);
     auto subscriber = latest_owner->subscriber();
     if (!subscriber || !publisher->send({}) || subscriber->try_recv_copy({}).value() != 0) return 31;
+    auto claim = publisher->try_claim(sample.size());
+    if (!claim || claim->payload().size() != sample.size() || !publisher->commit(std::move(*claim)))
+      return 32;
+    if (subscriber->try_recv_copy(sample).value() != sample.size()) return 33;
+    auto published = publisher->try_publish(128, [](std::span<std::byte> buf) noexcept {
+      buf.front() = std::byte{0x7f};
+    });
+    std::array<std::byte, 128> out{};
+    if (!published || subscriber->try_recv_copy(out).value() != out.size() ||
+        out.front() != std::byte{0x7f})
+      return 34;
   }
 
   fail_next_allocation.store(true, std::memory_order_relaxed);

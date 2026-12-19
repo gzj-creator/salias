@@ -7,14 +7,14 @@
 namespace salias::ring {
 namespace latest_detail {
 
-// 两种格式共用轮转和统计。每次命中（包括失步）后切换 lane，避免热写者饿死其他 lane。
+// 两种格式共用轮转和统计。首次失步后先留在当前 lane 取回最新帧，随后轮转避免热写者饿死其他 lane。
 template <class Lane, std::size_t ProducerCount>
 class MultiLatest {
   static constexpr bool kRaw = Lane::identity.payload == 0;
   static constexpr auto kStride = Lane::required_storage_size();
   static_assert(ProducerCount > 0 && ProducerCount <= (SIZE_MAX - kCacheLine) / kStride);
   static_assert(kStride % kCacheLine == 0);
-  static constexpr Identity identity{kRaw ? 0x53414C564D504D31ull : 0x53414C4D504D4331ull,
+  static constexpr Identity identity{kRaw ? 0x53414C564D504D32ull : 0x53414C4D504D4331ull,
                                      1,
                                      Lane::identity.payload,
                                      Lane::identity.capacity,
@@ -48,6 +48,11 @@ class MultiLatest {
       for (std::size_t i = 0; i < ProducerCount; ++i) {
         auto& lane = lanes_[next_];
         auto read = lane.try_read_copy(dest);
+        if (!read && read.error() == FastRingError::Lagged && !retrying_lag_) {
+          retrying_lag_ = true;
+          return read;
+        }
+        retrying_lag_ = false;
         next_ = (next_ + 1) % ProducerCount;
         if (read || read.error() != FastRingError::Empty) return read;
       }
@@ -64,12 +69,14 @@ class MultiLatest {
       return total;
     }
     std::uint64_t skip_to_latest() noexcept {
+      retrying_lag_ = false;
       std::uint64_t total = 0;
       for (auto& lane : lanes_) total += lane.skip_to_latest();
       return total;
     }
     Result<std::uint64_t> skip_to_latest(std::size_t index) noexcept {
       if (index >= ProducerCount) return std::unexpected(FastRingError::InvalidArgument);
+      if (index == next_) retrying_lag_ = false;
       return lanes_[index].skip_to_latest();
     }
     Result<std::uint64_t> lagged_messages(std::size_t index) const noexcept {
@@ -83,9 +90,11 @@ class MultiLatest {
         : lanes_{lanes[Index]->consumer()...} {}
     std::array<typename Lane::Consumer, ProducerCount> lanes_;
     std::size_t next_ = 0;
+    bool retrying_lag_ = false;
   };
 
-  Result<Producer> producer(std::size_t index) const noexcept {
+  Result<Producer> producer(std::size_t index) const
+      noexcept(noexcept(std::declval<const Lane&>().producer())) {
     if (index >= ProducerCount || !writable_)
       return std::unexpected(FastRingError::InvalidArgument);
     return lanes_[index]->producer();

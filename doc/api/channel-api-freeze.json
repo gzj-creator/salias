@@ -1,5 +1,5 @@
 {
-  "aggregate_sha256": "b5350e67efcdfbf2931c132e646b3f26f4a4a8a7d1f6a3fe1edd0bb32db14ebf",
+  "aggregate_sha256": "f86866057aa67818822b4ca79575b8af08d08c79dfd56cb8a334aa6717b48c61",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
@@ -7,7 +7,7 @@
     "extras": 0,
     "removed": 36
   },
-  "basis_commit": "89cbabbe262f5ad63a3ce77394b875574b173bc5",
+  "basis_commit": "bc9965caac8928ce63b0bc097badfbf27ffb7883",
   "files": [
     {
       "path": "build.mcpp",
@@ -15,7 +15,7 @@
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "a6dc10568f2428d69050471c7d3729611c4b89e7d85f2beeb70ee18bcab2b48e"
+      "sha256": "b2a15fef73aa21e835c4fd41ec805454a729ec67dd3b371f7a2e129ae16e41b9"
     },
     {
       "path": "mcpp.toml",
@@ -139,11 +139,11 @@
     },
     {
       "path": "src/salias/include/salias/detail/ring/latest_mpmc_ring.hpp",
-      "sha256": "15e7c6608fb807052566391d3d66f1d432d97ffda27de35d5d963eb475dfdb37"
+      "sha256": "7158a16792c69b332beaf7fba6135769a887a235762cee100ef5c529eef72089"
     },
     {
       "path": "src/salias/include/salias/detail/ring/latest_spmc_ring.hpp",
-      "sha256": "afaa43d0ab71eb0f2596064f61243226115ad87ca25538586d82ec4f04eb881f"
+      "sha256": "18acae15e3b8937368b6eb7a641473291f996c1ad2fa5b9b6318d7b357973ca4"
     },
     {
       "path": "src/salias/include/salias/detail/ring/var_latest_mpmc_ring.hpp",
@@ -151,7 +151,7 @@
     },
     {
       "path": "src/salias/include/salias/detail/ring/var_latest_spmc_ring.hpp",
-      "sha256": "2cfd6561a3dfca7f9b77aa56f0c4c0b953c4807409c59e58d1ab2067b71fab9e"
+      "sha256": "0e81e70ab7a0b173bb881bc34f0908e2c7785840c6d1c4939099e9e54b704bbd"
     },
     {
       "path": "src/salias/include/salias/error.hpp",
@@ -163,7 +163,7 @@
     },
     {
       "path": "src/salias/include/salias/latest_channel.hpp",
-      "sha256": "a86c022e8b2a08b80ecb41c1ef3755bc59f3859cde6950ba31ea788a0b8fd399"
+      "sha256": "e41a4cba592a6827f2d076216bb50d9e6eae145a5e5032da338767d4795a759d"
     },
     {
       "path": "src/salias/include/salias/message.hpp",
@@ -179,7 +179,7 @@
     },
     {
       "path": "src/salias/include/salias/subscriber.hpp",
-      "sha256": "2f66ab019988894efc8cdd2c3e39a355301e51171540adc21a53665b0a5124a1"
+      "sha256": "58860390c76e0a51a1942b5d1a486cc67a34c551d43561f6b4aad49276e6e292"
     }
   ],
   "freeze_date": "2026-12-19",

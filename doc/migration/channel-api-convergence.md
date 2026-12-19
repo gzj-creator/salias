@@ -8,7 +8,7 @@
 | 原有入口 | 当前入口 |
 |---|---|
 | `salias::LatestMpmcChannel<Bytes, Watermark, Schema>` | `salias::LatestChannel<salias::LatestTopology::Mpmc, Schema, Slots, Producers>`，定长容量改为槽数 |
-| `salias::LatestMpmcChannel<Bytes, Watermark>` | `salias::LatestChannel<salias::LatestTopology::Mpmc, salias::RawPayloadSchema, Bytes, Producers>`，按约 90% / 80% 批量淘汰 |
+| `salias::LatestMpmcChannel<Bytes, Watermark>` | `salias::LatestChannel<salias::LatestTopology::Mpmc, salias::RawPayloadSchema, Bytes, Producers>`，采用描述符 Seqlock 环 + 无头双映射字节环 |
 | `create(config)`、`connect(name)` 后发布 | `create(name)` 或 `connect(name, salias::OpenMode::ReadWrite)`，多写者调用 `publisher(index)` |
 | `subscriber(salias::SubscriptionPolicy::DropOldest)` | `subscriber()`。读者从已提交尾开始，可随时加入 |
 | `subscriber(salias::SubscriptionPolicy::Reliable)`、TTL、阻塞或共享正文借用 | 使用独立的 `salias::Channel` 可靠流，单写者可选 `FifoSpsc`、`FifoSpmc` |

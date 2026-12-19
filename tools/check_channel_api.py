@@ -11,8 +11,35 @@ import pathlib
 import re
 import subprocess
 import sys
-import tomllib
 from datetime import date
+
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # Python < 3.11 fallback for mcpp.toml subset
+    class _MiniToml:
+        @staticmethod
+        def loads(text: str) -> dict:
+            root: dict = {}
+            cur = root
+            for raw in text.splitlines():
+                line = raw.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                if line.startswith("[") and line.endswith("]"):
+                    cur = root
+                    for part in line[1:-1].strip().split("."):
+                        cur = cur.setdefault(part, {})
+                elif "=" in line:
+                    k, v = (x.strip() for x in line.split("=", 1))
+                    if v.startswith('"') and v.endswith('"'):
+                        cur[k] = v[1:-1]
+                    elif v.startswith("[") and v.endswith("]"):
+                        cur[k] = [x.strip().strip('"') for x in v[1:-1].split(",") if x.strip()]
+                    else:
+                        cur[k] = v
+            return root
+
+    tomllib = _MiniToml()  # type: ignore[assignment]
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]

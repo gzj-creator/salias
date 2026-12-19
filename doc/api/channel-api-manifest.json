@@ -260,7 +260,7 @@
       "name": "salias::LatestTopology",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 22, "declaration": "enum class LatestTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"},
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 23, "declaration": "enum class LatestTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"},
       "replacement": "salias::LatestTopology",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "members": [
@@ -274,7 +274,7 @@
       "name": "salias::OpenMode",
       "kind": "enum",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 23, "declaration": "enum class OpenMode : std::uint8_t { ReadOnly, ReadWrite };"},
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 24, "declaration": "enum class OpenMode : std::uint8_t { ReadOnly, ReadWrite };"},
       "replacement": "salias::OpenMode",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true},
       "members": [
@@ -286,7 +286,7 @@
       "name": "salias::LatestChannel",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 341, "declaration": "class LatestChannel {"},
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 417, "declaration": "class LatestChannel {"},
       "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
@@ -294,7 +294,7 @@
       "name": "salias::LatestPublisher",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 128, "declaration": "class LatestPublisher {"},
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 148, "declaration": "class LatestPublisher {"},
       "replacement": "salias::LatestPublisher",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
@@ -302,7 +302,7 @@
       "name": "salias::LatestSubscriber",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 219, "declaration": "class LatestSubscriber {"},
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 235, "declaration": "class LatestSubscriber {"},
       "replacement": "salias::LatestSubscriber",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },
@@ -310,7 +310,7 @@
       "name": "salias::LatestPublishClaim",
       "kind": "class_template",
       "status": "core",
-      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 102, "declaration": "class LatestPublishClaim {"},
+      "location": {"file": "src/salias/include/salias/latest_channel.hpp", "line": 122, "declaration": "class LatestPublishClaim {"},
       "replacement": "salias::LatestPublishClaim",
       "exports": {"header": true, "umbrella": true, "module": true, "mcpp": true}
     },

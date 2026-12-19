@@ -28,7 +28,7 @@ flowchart LR
   subgraph L1["专用底层 Ring 层"]
     FR["Fast{Spsc,Mpsc,Spmc,Mpmc}Ring"]
     LF["Phase 1: LatestSpmcRing / LatestMpmcRing\n(Per-slot Seqlock, PROT_READ)"]
-    LV["Phase 2: VarLatestSpmcRing / VarLatestMpmcRing\n(MagicRing + 滞回淘汰, PROT_READ)"]
+    LV["Phase 2: VarLatestSpmcRing / VarLatestMpmcRing\n(Seqlock 描述符环 + 无头 MagicRing, PROT_READ)"]
     SHM["Phase 3: SharedHybridMpscChannel\n(纯可靠流 + FifoSpsc/Spmc 单环快路径 + LowLatency 内联空轮询)"]
   end
 
@@ -43,7 +43,7 @@ flowchart LR
 ## 2. 分阶段实施路线
 
 1. **Phase 1（优先落地）**：定长丢旧 `LatestSpmcRing` / `LatestMpmcRing` + 统一 `LatestChannel<LatestTopology, WireSchema, CapacitySlots, P>`（覆盖 `Spsc / Mpsc / Spmc / Mpmc`）+ 单测/并发/跨进程测 + 基准验证。
-2. **Phase 2**：变长丢旧 `VarLatestSpmcRing` / `VarLatestMpmcRing`（基于 `MagicRing` + 滞回批量淘汰）+ 在同一 `LatestChannel` 模板下特化 `RawPayloadSchema` + 测试与基准。
+2. **Phase 2**：变长丢旧 `VarLatestSpmcRing` / `VarLatestMpmcRing`（基于 Per-slot Seqlock 描述符环 + 无帧头 `MagicRing` 字节 Arena）+ 在同一 `LatestChannel` 模板下特化 `RawPayloadSchema` + 测试与基准。
 3. **Phase 3**：`SharedHybridMpscChannel` 与 `Channel` 瘦身升级：
    - 移除旧 `LatestMpmcChannel`、`Mode::LatestMpmc`、`SubscriptionPolicy` 及 `shared_hybrid_mpsc.hpp` 中的 `DropOldest` 分支；
    - 新增 `Mode::FifoSpsc` 与 `Mode::FifoSpmc`（与 `FixedChannel` / `LatestChannel` 完整对齐 4 拓扑，编译期单环消除 `vector` 间接寻址与多生产者循环，`FifoSpsc` 省去多消费者最慢游标遍历）；
@@ -118,8 +118,8 @@ class LatestChannel;
 
 ## 4. Phase 2 概要设计：变长 `LatestChannel`（`RawPayloadSchema`）
 
-- 新增 `VarLatestSpmcRing`（`MagicRing` 双映射连续字节环 + 滞回批量淘汰，如 90% 触发一次推进 10% 窗口）与 `VarLatestMpmcRing`（`ProducerCount` 条独立 `VarLatestSpmcRing` lane）。
-- 读取端采用拷贝到调用方 `std::span<std::byte>` / 本地缓冲（不暴露跨调用零拷贝借用），读前/读后以 `acquire`/`release` 复核 `retained_pos` 与 `tail - read_pos < capacity`，彻底去掉 `seq_cst` lease 握手，兼容 `PROT_READ` 只读映射。
+- 新增 `VarLatestSpmcRing`（控制段 Per-slot Seqlock 描述符环 + `MagicRing` 无帧头双映射连续字节 Arena，`O(1)` 覆写前哨无扫帧淘汰）与 `VarLatestMpmcRing`（`ProducerCount` 条独立 `VarLatestSpmcRing` lane）。
+- 读取端采用拷贝到调用方 `std::span<std::byte>` / 本地缓冲（不暴露跨调用零拷贝借用），先以槽级 Seqlock 取元数据，再于字节复制前后复核 `reserve_end - offset <= Capacity`，彻底去掉 `seq_cst` lease 握手与水位扫帧毛刺，兼容 `PROT_READ` 只读映射。
 - 作为 `LatestChannel<LatestTopology, RawPayloadSchema, CapacityBytes, ProducerCount>` 的偏特化挂入同一模板。
 
 ---
@@ -161,13 +161,13 @@ mcpp run --profile release --features benchmarks salias_latest_ring_bench
 | 阶段 | 已完成的工作 | 验证重点 |
 |---|---|---|
 | 1 | 定长槽序号校验、独立发布环、四拓扑 `LatestChannel`、默认只读连接 | 内核映射权限、100 个独立订阅者、跨进程发布与广播、写端接替 |
-| 2 | `RawPayloadSchema`、双映射字节环、90% / 80% 整帧淘汰、双份游标快照 | 空帧、短缓冲重试、跨边界复制、失步恢复、并发跳读和计数 |
+| 2 | `RawPayloadSchema`、Seqlock 描述符环 + 无头双映射字节 Arena、预分配写缓冲 | 空帧、短缓冲 `try_poll`、跨边界复制、失步恢复、有界二分跳读和计数 |
 | 3 | 移除旧 Latest 与订阅策略，增加 `FifoSpsc`、`FifoSpmc` 单环路径，内联 `LowLatency` 判空并调整默认窗口 | 六种可靠模式、晚加入时的提交缺口、TTL、背压、批量收发与模块导入 |
 
 ### 审查决定
 
 - 覆盖写时，直接将共享槽的可写 `span` 交给调用方会让普通写与读者的原子读取发生竞争。`try_claim` 和 `try_publish` 使用写端本地缓冲，提交时按原子字复制，放弃预留会取消本次写入。
-- 新读者从各环已提交的尾部开始。定长失步后保留最新完整消息待取，变长失步后从最早保留的整帧继续。无参 `skip_to_latest()` 推进所有环，指定索引时仅推进该环。
+- 新读者从各环已提交的尾部开始。定长与变长失步后均跳至最新完整消息待取。无参 `skip_to_latest()` 推进所有环，指定索引时仅推进该环。
 - 每环只允许一个发布端，正常析构后可重新申请。发布进程异常退出可能留下占用标记，需协调重建。可靠控制段使用 v16，旧模式值 4 保留。Latest 和 Fixed 各自使用独立的 v1 控制段。升级时需统一重编并重建旧 Latest 通道。
 - macOS 的共享内存实现对名称长度、打开标志和文件大小取整有额外约束。调整了 Darwin 的 `shm_open` 标志、Fixed 名称前缀和页大小校验，并用系统链接器运行 macOS ASan。
 

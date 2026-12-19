@@ -19,6 +19,7 @@ namespace salias::detail {
 namespace {
 constexpr std::uint64_t kMagic = 0x53414C4C41544531ull;  // SALLATE1
 constexpr std::uint32_t kVersion = 1;
+constexpr int kOpenSpinAttempts = 100000;
 struct alignas(128) Control {
   std::uint64_t magic;
   std::uint32_t version;
@@ -46,6 +47,7 @@ struct Region {
   bool huge = false;
   std::byte* base = nullptr;
   std::size_t size = 0;
+  std::size_t backing_size = 0;
   ring::MagicRing mirror;
 
   ~Region() {
@@ -57,12 +59,13 @@ struct Region {
   Region& operator=(const Region&) = delete;
 
   Result<void> map(std::string name, std::size_t length, HugePage pages, bool create,
-                   bool read_only, bool mirrored = false) {
+                   bool read_only, bool mirrored = false, std::size_t min_control_length = 0) {
     if (!length) return std::unexpected(Error::BadConfig);
     huge = pages != HugePage::None;
     path =
         huge ? shm_detail::join_dir(shm_detail::hugetlbfs_dir(), name.substr(1)) : std::move(name);
     size = length;
+    backing_size = length;
     int fd;
     if (create) {
       fd = huge ? shm_detail::create_sized_file(path, size)
@@ -75,9 +78,31 @@ struct Region {
                 : ::shm_open(path.c_str(), access | shm_detail::kShmCloseOnExec, 0);
       if (fd < 0) return std::unexpected(errno == ENOENT ? Error::NotFound : Error::PlatformFail);
       struct stat status{};
-      if (::fstat(fd, &status) != 0 || status.st_size != static_cast<off_t>(size)) {
-        ::close(fd);
-        return std::unexpected(Error::VersionMismatch);
+      if (min_control_length > 0) {
+        // 创建端先 shm_open 再 ftruncate；等待控制段完成截断，避免将零长竞态误判为版本不匹配。
+        for (int attempt = 0; attempt < kOpenSpinAttempts; ++attempt) {
+          if (::fstat(fd, &status) != 0) {
+            ::close(fd);
+            return std::unexpected(Error::PlatformFail);
+          }
+          if (status.st_size != 0) break;
+          std::this_thread::yield();
+        }
+        if (status.st_size == 0) {
+          ::close(fd);
+          return std::unexpected(Error::NotFound);
+        }
+        if (status.st_size < static_cast<off_t>(min_control_length)) {
+          ::close(fd);
+          return std::unexpected(Error::VersionMismatch);
+        }
+        backing_size = static_cast<std::size_t>(status.st_size);
+        if (backing_size != length) size = min_control_length;
+      } else {
+        if (::fstat(fd, &status) != 0 || status.st_size != static_cast<off_t>(size)) {
+          ::close(fd);
+          return std::unexpected(Error::VersionMismatch);
+        }
       }
     }
     if (mirrored) {
@@ -132,16 +157,35 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
       (mode != OpenMode::ReadOnly && mode != OpenMode::ReadWrite) ||
       (create && mode != OpenMode::ReadWrite))
     return std::unexpected(Error::BadConfig);
+
+  const auto min_control_size = round_size(sizeof(Control), page);
+  const auto control_size =
+      round_size(sizeof(Control) + layout.producers * sizeof(std::uint32_t), page);
+  if (!min_control_size || !control_size) return std::unexpected(Error::BadConfig);
+
+  if (create) {
+    const HugePage req_pages = *create;
+    const auto req_align = req_pages == HugePage::None ? static_cast<std::size_t>(page)
+                                                       : shm_detail::huge_page_size(req_pages);
+    if (!req_align || (!layout.schema.typed && layout.capacity % req_align != 0)) {
+      return std::unexpected(Error::BadConfig);
+    }
+    if (!round_size(layout.storage_size, layout.schema.typed ? req_align : page)) {
+      return std::unexpected(Error::BadConfig);
+    }
+#if !defined(__linux__)
+    if (req_pages != HugePage::None) return std::unexpected(Error::PlatformFail);
+#endif
+  }
+
   auto segment = std::shared_ptr<LatestSharedSegment>(new LatestSharedSegment);
   auto& state = *segment->state_;
   state.producers = layout.producers;
   state.storage_size = layout.storage_size;
   state.read_only = mode == OpenMode::ReadOnly;
   const auto prefix = "/sl-" + shm_detail::encode_hex16(shm_detail::name_hash(name));
-  const auto control_size =
-      round_size(sizeof(Control) + layout.producers * sizeof(std::uint32_t), page);
   auto mapped = state.control.map(prefix + "-c", control_size, HugePage::None, create.has_value(),
-                                  state.read_only);
+                                  state.read_only, false, create ? 0 : min_control_size);
   if (!mapped) return std::unexpected(mapped.error());
   auto& shared = create ? *::new (state.control.base) Control
                         : *reinterpret_cast<Control*>(state.control.base);
@@ -159,7 +203,7 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
     shared.flags = shm_detail::encode_huge_flags(pages);
     shared.topology = layout.topology;
   } else {
-    for (int i = 0; i < 100000 && !state.ready().load(std::memory_order_acquire); ++i) {
+    for (int i = 0; i < kOpenSpinAttempts && !state.ready().load(std::memory_order_acquire); ++i) {
       std::this_thread::yield();
     }
     if (state.ready().load(std::memory_order_acquire) != 1) return std::unexpected(Error::NotFound);
@@ -174,6 +218,9 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
     if (shared.capacity != layout.capacity || shared.producers != layout.producers ||
         shared.storage_size != layout.storage_size || shared.topology != layout.topology) {
       return std::unexpected(Error::BadConfig);
+    }
+    if (state.control.backing_size != control_size) {
+      return std::unexpected(Error::VersionMismatch);
     }
     pages = *decoded;
   }

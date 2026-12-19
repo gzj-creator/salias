@@ -1,4 +1,7 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <pthread.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #if defined(__APPLE__)
@@ -7,15 +10,19 @@
 #endif
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "salias/salias.hpp"
+#include "salias/src/shm_util.hpp"
 
 namespace {
 using salias::Error;
@@ -235,5 +242,101 @@ TEST(LatestChannelTest, EndpointKeepsMappingAliveAndLateCleanupAllowsRecreation)
   auto next = Single::create(key).value();
   EXPECT_EQ(reader.try_recv_copy().value(), 42u);
   EXPECT_FALSE(next.subscriber()->try_recv_copy().value());
+}
+
+struct LargeFrame300K {
+  std::uint64_t seq;
+  std::array<std::byte, 300 * 1024 - 16> body;
+  std::uint64_t tail;
+};
+using LargeSchema = salias::Schema<LargeFrame300K, 9101, 1>;
+using LargeMany = LatestChannel<LatestTopology::Mpmc, LargeSchema, 4, 2>;
+
+struct WorkerArgs {
+  std::string key;
+  bool ok = false;
+};
+
+void* large_pod_worker(void* arg) {
+  auto* ctx = static_cast<WorkerArgs*>(arg);
+  auto ch = LargeMany::connect(ctx->key, OpenMode::ReadWrite);
+  if (!ch) return nullptr;
+  auto pub = ch->publisher(0);
+  auto sub = ch->subscriber();
+  if (!pub || !sub) return nullptr;
+  auto claim = pub->try_claim();
+  if (!claim || claim->payload().size() != sizeof(LargeFrame300K)) return nullptr;
+  std::memset(claim->payload().data(), 0x5A, claim->payload().size());
+  const std::uint64_t tag = 0x123456789ABCDEF0ull;
+  std::memcpy(claim->payload().data(), &tag, sizeof(tag));
+  std::memcpy(claim->payload().data() + offsetof(LargeFrame300K, tail), &tag, sizeof(tag));
+  if (!pub->commit(std::move(*claim))) return nullptr;
+
+  std::size_t got = sub->poll([&](const LargeFrame300K& frame) noexcept {
+    if (frame.seq == tag && frame.tail == tag && frame.body[150000] == std::byte{0x5A}) {
+      ctx->ok = true;
+    }
+  });
+  if (got != 1) ctx->ok = false;
+  return nullptr;
+}
+
+TEST(LatestChannelTest, LargePodWorksOn512KiBWorkerThreadStack) {
+  const auto key = name();
+  auto owner = LargeMany::create(key).value();
+  EXPECT_LE(sizeof(LargeMany::Ring::Producer), 128u);
+
+  WorkerArgs args{key, false};
+  pthread_attr_t attr;
+  ASSERT_EQ(pthread_attr_init(&attr), 0);
+  ASSERT_EQ(pthread_attr_setstacksize(&attr, 512 * 1024), 0);
+  pthread_t thread{};
+  ASSERT_EQ(pthread_create(&thread, &attr, &large_pod_worker, &args), 0);
+  pthread_attr_destroy(&attr);
+  ASSERT_EQ(pthread_join(thread, nullptr), 0);
+  EXPECT_TRUE(args.ok);
+}
+
+TEST(LatestChannelTest, ConnectSurvivesZeroLengthControlTruncateWindowAndBadCreateLeavesNoShm) {
+  using TinyInvalidRaw = LatestChannel<LatestTopology::Spmc, RawPayloadSchema, 64>;
+  const auto bad_key = name();
+  EXPECT_EQ(TinyInvalidRaw::create(bad_key).error(), Error::BadConfig);
+  const auto bad_ctrl =
+      "/sl-" + salias::shm_detail::encode_hex16(salias::shm_detail::name_hash(bad_key)) + "-c";
+  EXPECT_LT(::shm_open(bad_ctrl.c_str(), O_RDONLY, 0), 0);
+
+  // 模拟创建端刚完成 shm_open 但尚未 ftruncate 的 0 字节窗口。
+  const auto race_key = name();
+  const auto race_ctrl =
+      "/sl-" + salias::shm_detail::encode_hex16(salias::shm_detail::name_hash(race_key)) + "-c";
+  int fd = ::shm_open(race_ctrl.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
+  ASSERT_GE(fd, 0);
+  // 若创建端在 ftruncate 前死亡，连接端应返回 NotFound，而非误报 VersionMismatch。
+  EXPECT_EQ(Single::connect(race_key).error(), Error::NotFound);
+  ::close(fd);
+  ::shm_unlink(race_ctrl.c_str());
+}
+
+TEST(LatestChannelTest, ReliableLowLatencySubscriberMoveClearsFastPollState) {
+  salias::Config config;
+  config.name = name();
+  config.capacity = 16384;
+  config.profile = salias::Profile::LowLatency;
+  auto ch = salias::Channel<salias::Mode::FifoSpsc>::create(config).value();
+  auto pub = ch.publisher().value();
+  auto sub1 = ch.subscriber().value();
+  auto sub2 = std::move(sub1);
+  // 被移出的端点调用 poll 应安全返回 0，即使新端点随后析构解除映射也不悬垂。
+  EXPECT_EQ(sub1.poll([](const salias::Message&) noexcept {}), 0u);
+  const std::array<std::byte, 8> msg{std::byte{9}};
+  ASSERT_TRUE(pub.send(msg));
+  std::size_t count = 0;
+  EXPECT_EQ(sub2.poll([&](const salias::Message& m) noexcept {
+    if (!m.payload.empty() && m.payload.front() == std::byte{9}) ++count;
+  }), 1u);
+  EXPECT_EQ(count, 1u);
+  { auto drop = std::move(sub2); }
+  EXPECT_EQ(sub1.poll([](const salias::Message&) noexcept {}), 0u);
+  EXPECT_EQ(sub2.poll([](const salias::Message&) noexcept {}), 0u);
 }
 }  // namespace

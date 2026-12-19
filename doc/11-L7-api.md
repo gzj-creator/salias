@@ -162,11 +162,13 @@ int main() {
 - 定长 `Capacity` 是每环槽数，至少 2 且为 2 的幂。`send(value)` 发布，`try_recv_copy()` 返回本地值。
   发生覆盖或复制期间序号改变时，读取返回 `Error::Lagged`，跳到最新完整消息并保留该条未读。
 - `RawPayloadSchema` 的容量按字节计，须为 2 的幂并按系统页和指定大页对齐。`send(bytes)` 支持空消息。
-  帧长为 `8 + align_up(size, 8)`。单帧超过容量的 90% 返回 `MessageTooLarge`。
-  写入将突破 90% 时按完整帧批量淘汰至约 80%，至少保留新帧。失步时从最早保留帧恢复。
+  控制段维护 Per-slot Seqlock 帧描述符环，数据段为无帧头的 8B 对齐双映射字节环；单帧最大长度由
+  `Ring::max_payload_size()` 给出（约容量的 93.75%），超出返回 `MessageTooLarge`。环绕写按 `O(1)` 分块推进覆写前哨并原地覆盖，
+  失步时与定长环一致跳到最新完整消息并保留该条未读。
 - `try_recv_copy(buffer)` 返回 `Result<std::optional<std::size_t>>`，空值表示暂无消息，长度 0 表示空帧。
   目标空间不足返回 `PayloadSizeMismatch`，可用更大的缓冲区重试。只使用成功返回的有效字节。
-- `poll<N>(handler)` 或变长的 `poll<N>(buffer, handler)` 最多交付 N 条，默认 32。处理器须为 `noexcept`，
+- `poll<N>(handler)` 或变长的 `poll<N>(buffer, handler)` 最多交付 N 条，默认 32；变长另提供 `try_poll<N>(buffer, handler)`
+  显式报告 `PayloadSizeMismatch` 等接收错误。处理器须为 `noexcept`，
   分别接收 `const T&` 或 `std::span<const std::byte>`。变长回调复用调用方的缓冲区。
 - `lagged_messages()` 累计因失步未交付的条数。`skip_to_latest()` 将各环推进到最后一条未读消息，
   可传索引只处理一个环。返回本次总推进条数，已淘汰部分计入 `lagged_messages()`，主动跳过的部分计入
