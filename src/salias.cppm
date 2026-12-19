@@ -37,7 +37,9 @@ using ::salias::Schema;
 using ::salias::Subscriber;
 using ::salias::Transport;
 using ::salias::UdpConfig;
+using ::salias::UdpEgressBridge;
 using ::salias::UdpFanout;
+using ::salias::UdpIngressBridge;
 using ::salias::Unexpected;
 using ::salias::unexpected;
 }  // namespace salias

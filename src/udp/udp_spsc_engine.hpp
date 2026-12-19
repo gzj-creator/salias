@@ -51,7 +51,8 @@ inline constexpr std::uint32_t encode_wire_family_mode(bool is_fixed, std::uint8
 
 inline Error validate_hello_schema(const HelloBody& hello, detail::SchemaDescriptor expected_schema,
                                    std::uint32_t expected_family_mode) noexcept {
-  if (hello.wire_family_mode != expected_family_mode) {
+  // 严格校验通道家族（Fixed vs Var，bit16），允许单播/扇出/Both 干线在同家族且同 Schema 下跨拓扑互通
+  if ((hello.wire_family_mode >> 16u) != (expected_family_mode >> 16u)) {
     return Error::VersionMismatch;
   }
   const bool exp_has = expected_schema.typed;

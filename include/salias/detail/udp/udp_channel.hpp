@@ -7,6 +7,8 @@
  */
 #pragma once
 
+#define SALIAS_DETAIL_UDP_CHANNEL_IN_PROGRESS 1
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -590,3 +592,5 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
 };
 
 }  // namespace salias
+
+#undef SALIAS_DETAIL_UDP_CHANNEL_IN_PROGRESS

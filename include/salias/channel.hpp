@@ -171,4 +171,9 @@ class Channel<M, Schema> {
 
 }  // namespace salias
 
+#if !defined(SALIAS_DETAIL_UDP_CHANNEL_IN_PROGRESS)
 #include "salias/detail/udp/udp_channel.hpp"
+#if !defined(SALIAS_DETAIL_BOTH_BRIDGE_IN_PROGRESS)
+#include "salias/detail/both/both_channel.hpp"
+#endif
+#endif
