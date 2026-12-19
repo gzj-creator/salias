@@ -10,7 +10,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 #include <span>
 
 #include "salias/detail/common/channel_error.hpp"
@@ -74,7 +74,7 @@ struct BatchClaim {
 };
 
 /// Claim 操作的结果：成功返回 Claim，失败返回 PublishError。
-using ClaimResult = std::expected<Claim, PublishError>;
+using ClaimResult = salias::detail::Expected<Claim, PublishError>;
 
 }  // namespace channel
 

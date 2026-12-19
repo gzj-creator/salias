@@ -106,10 +106,10 @@ class Publisher<M, RawPayloadSchema> {
     }
   [[nodiscard]] Result<void> try_publish(std::size_t payload_len, Writer&& write) noexcept {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Writer>>) {
-      if (!write) return std::unexpected(Error::BadConfig);
+      if (!write) return salias::detail::unexpected(Error::BadConfig);
     }
     auto claim = try_claim(payload_len);
-    if (!claim) return std::unexpected(claim.error());
+    if (!claim) return salias::detail::unexpected(claim.error());
     write(claim->payload());
     return commit(std::move(*claim));
   }
@@ -271,7 +271,7 @@ class Publisher<M, Schema> {
   Result<PublishClaim<M, Schema>> try_claim() noexcept {
     auto claim = publisher_.try_claim(sizeof(T));
     if (!claim) {
-      return std::unexpected(claim.error());
+      return salias::detail::unexpected(claim.error());
     }
     return PublishClaim<M, Schema>(std::move(*claim));
   }
@@ -279,7 +279,7 @@ class Publisher<M, Schema> {
   Result<PublishClaim<M, Schema>> try_claim_for(std::chrono::nanoseconds ttl) noexcept {
     auto claim = publisher_.try_claim_for(sizeof(T), ttl);
     if (!claim) {
-      return std::unexpected(claim.error());
+      return salias::detail::unexpected(claim.error());
     }
     return PublishClaim<M, Schema>(std::move(*claim));
   }

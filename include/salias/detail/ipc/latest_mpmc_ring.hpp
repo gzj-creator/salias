@@ -56,7 +56,7 @@ class MultiLatest {
         next_ = (next_ + 1) % ProducerCount;
         if (read || read.error() != FastRingError::Empty) return read;
       }
-      return std::unexpected(FastRingError::Empty);
+      return salias::detail::unexpected(FastRingError::Empty);
     }
     std::uint64_t lagged_messages() const noexcept {
       std::uint64_t total = 0;
@@ -75,12 +75,12 @@ class MultiLatest {
       return total;
     }
     Result<std::uint64_t> skip_to_latest(std::size_t index) noexcept {
-      if (index >= ProducerCount) return std::unexpected(FastRingError::InvalidArgument);
+      if (index >= ProducerCount) return salias::detail::unexpected(FastRingError::InvalidArgument);
       if (index == next_) retrying_lag_ = false;
       return lanes_[index].skip_to_latest();
     }
     Result<std::uint64_t> lagged_messages(std::size_t index) const noexcept {
-      if (index >= ProducerCount) return std::unexpected(FastRingError::InvalidArgument);
+      if (index >= ProducerCount) return salias::detail::unexpected(FastRingError::InvalidArgument);
       return lanes_[index].lagged_messages();
     }
 
@@ -96,7 +96,7 @@ class MultiLatest {
   Result<Producer> producer(std::size_t index) const
       noexcept(noexcept(std::declval<const Lane&>().producer())) {
     if (index >= ProducerCount || !writable_)
-      return std::unexpected(FastRingError::InvalidArgument);
+      return salias::detail::unexpected(FastRingError::InvalidArgument);
     return lanes_[index]->producer();
   }
   Consumer consumer() const noexcept { return Consumer(lanes_); }
@@ -106,18 +106,18 @@ class MultiLatest {
   template <bool Create, class Storage>
   static Result<MultiLatest> open(Storage storage, std::span<const Storage> data) noexcept {
     auto ok = validate(storage, required_storage_size(), identity, Create);
-    if (!ok) return std::unexpected(ok.error());
+    if (!ok) return salias::detail::unexpected(ok.error());
     if (data.size() != (kRaw ? ProducerCount : 0))
-      return std::unexpected(FastRingError::InvalidArgument);
+      return salias::detail::unexpected(FastRingError::InvalidArgument);
     constexpr bool writable = std::same_as<Storage, Bytes>;
     if constexpr (Create) {
       // 先校验所有 lane，后续某条 lane 无效时整个存储区仍可重试创建。
       for (std::size_t i = 0; i < ProducerCount; ++i) {
         auto part = storage.subspan(kCacheLine + i * kStride, kStride);
         auto valid = validate(part, kStride, Lane::identity, true);
-        if (!valid) return std::unexpected(valid.error());
+        if (!valid) return salias::detail::unexpected(valid.error());
         if constexpr (kRaw) {
-          if (!Lane::valid_data(data[i])) return std::unexpected(FastRingError::InvalidArgument);
+          if (!Lane::valid_data(data[i])) return salias::detail::unexpected(FastRingError::InvalidArgument);
         }
       }
     }
@@ -138,7 +138,7 @@ class MultiLatest {
         else
           return open_lane();
       }();
-      if (!lane) return std::unexpected(lane.error());
+      if (!lane) return salias::detail::unexpected(lane.error());
       ring.lanes_[i] = *lane;
     }
     if constexpr (Create) initialize(storage, identity);

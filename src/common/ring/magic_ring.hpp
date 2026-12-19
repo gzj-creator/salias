@@ -14,7 +14,7 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 #include <span>
 #include <utility>
 
@@ -36,7 +36,7 @@ namespace salias::ring {
 class MagicRing {
  public:
   /// 创建结果类型：成功返回 MagicRing，失败返回 RingError。
-  using CreateResult = std::expected<MagicRing, RingError>;
+  using CreateResult = salias::detail::Expected<MagicRing, RingError>;
 
   /**
    * @brief 接管有效的 L0 双映射并校验其容量合法性。

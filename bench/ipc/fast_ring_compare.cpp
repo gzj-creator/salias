@@ -19,7 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 #include <iostream>
 #include <new>
 #include <optional>
@@ -230,7 +230,7 @@ auto make_producer(Ring& ring, std::size_t producer_index) noexcept {
   if constexpr (requires { ring.producer(producer_index); }) {
     return ring.producer(producer_index);
   } else {
-    return std::expected<typename Ring::Producer, salias::ring::FastRingError>(ring.producer());
+    return salias::detail::Expected<typename Ring::Producer, salias::ring::FastRingError>(ring.producer());
   }
 }
 
@@ -239,7 +239,7 @@ auto make_consumer(Ring& ring, std::size_t consumer_index) noexcept {
   if constexpr (requires { ring.consumer(consumer_index); }) {
     return ring.consumer(consumer_index);
   } else {
-    return std::expected<typename Ring::Consumer, salias::ring::FastRingError>(ring.consumer());
+    return salias::detail::Expected<typename Ring::Consumer, salias::ring::FastRingError>(ring.consumer());
   }
 }
 

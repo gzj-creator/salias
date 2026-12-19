@@ -19,7 +19,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 #include <limits>
 #include <optional>
 #include <span>
@@ -150,7 +150,7 @@ class SharedHybridMpscChannel {
                        std::vector<ConsumerSharedState>> consumers;
   };
 
-  using SendResult = std::expected<void, channel::PublishError>;
+  using SendResult = salias::detail::Expected<void, channel::PublishError>;
 
   class Tx;
   class Rx;
@@ -614,7 +614,7 @@ class SharedHybridMpscChannel {
   class Tx {
    public:
     /// claim_batch 的返回类型：成功返回 BatchClaim，失败返回 PublishError。
-    using BatchClaimResult = std::expected<channel::BatchClaim, channel::PublishError>;
+    using BatchClaimResult = salias::detail::Expected<channel::BatchClaim, channel::PublishError>;
 
     /**
      * @brief 构造发送端句柄。
@@ -668,23 +668,23 @@ class SharedHybridMpscChannel {
                                bool has_expiry = false) noexcept {
       if (channel_ == nullptr || !channel_->has_producer(producer_id_) ||
           (Ordering == Order::Ordered && channel_->control_.global_seq == nullptr)) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       auto& producer = channel_->producer_rings_[producer_id_];
       if (producer.shared.visible_producer_pos == nullptr || producer.shared.consumers.empty() ||
           (Ordering == Order::Fifo && producer.shared.local_sequence == nullptr)) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
       ClaimReservationGuard reservation_guard(channel_->control_, producer.shared,
                                               asymmetric_claim_fence_);
       if (!reservation_guard.acquired()) {
-        return std::unexpected(channel::PublishError::BackPressured);
+        return salias::detail::unexpected(channel::PublishError::BackPressured);
       }
 
       const std::size_t need = frame::frame_len(payload_len, has_expiry);
       if (need > channel_->effective_capacity(producer.ring.capacity())) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       // 单写者本地游标是当前可写入起点；无需每条消息重读共享 visible position。
@@ -697,7 +697,7 @@ class SharedHybridMpscChannel {
         cached_consumer_pos_ =
             std::min(published_pos_, channel_->minimum_consumer_position(producer, tail, need));
         if (!hybrid_detail::has_capacity(effective_cap, tail, cached_consumer_pos_, need)) {
-          return std::unexpected(channel::PublishError::BackPressured);
+          return salias::detail::unexpected(channel::PublishError::BackPressured);
         }
       }
       const auto message_window = channel_->control_.publication_window_messages;
@@ -708,7 +708,7 @@ class SharedHybridMpscChannel {
               channel_->minimum_consumer_message_sequence(producer);
           if (producer.message_sequence < cached_consumer_message_sequence_ ||
               producer.message_sequence - cached_consumer_message_sequence_ >= message_window) {
-            return std::unexpected(channel::PublishError::BackPressured);
+            return salias::detail::unexpected(channel::PublishError::BackPressured);
           }
         }
       }
@@ -759,24 +759,24 @@ class SharedHybridMpscChannel {
       if (channel_ == nullptr || !channel_->has_producer(producer_id_) ||
           (Ordering == Order::Ordered && channel_->control_.global_seq == nullptr) ||
           max_frames == 0) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       auto& producer = channel_->producer_rings_[producer_id_];
       if (producer.shared.visible_producer_pos == nullptr || producer.shared.consumers.empty() ||
           (Ordering == Order::Fifo && producer.shared.local_sequence == nullptr)) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
       ClaimReservationGuard reservation_guard(channel_->control_, producer.shared,
                                               asymmetric_claim_fence_);
       if (!reservation_guard.acquired()) {
-        return std::unexpected(channel::PublishError::BackPressured);
+        return salias::detail::unexpected(channel::PublishError::BackPressured);
       }
 
       const std::size_t per = frame::frame_len(payload_len, has_expiry);
       if (per > channel_->effective_capacity(producer.ring.capacity()) ||
           !std::in_range<std::uint32_t>(per)) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
 
       const std::uint64_t tail = producer_pos_;
@@ -792,7 +792,7 @@ class SharedHybridMpscChannel {
         fit =
             hybrid_detail::batch_fit(effective_cap, tail, cached_consumer_pos_, per, max_frames);
         if (fit == 0) {
-          return std::unexpected(channel::PublishError::BackPressured);
+          return salias::detail::unexpected(channel::PublishError::BackPressured);
         }
       }
       const auto message_window = channel_->control_.publication_window_messages;
@@ -815,7 +815,7 @@ class SharedHybridMpscChannel {
           allowed = fit_messages();
         }
         if (allowed == 0) {
-          return std::unexpected(channel::PublishError::BackPressured);
+          return salias::detail::unexpected(channel::PublishError::BackPressured);
         }
         fit = allowed;
       }
@@ -892,12 +892,12 @@ class SharedHybridMpscChannel {
     SendResult send(std::span<const std::byte> payload, std::uint64_t expires_at_monotonic_ns = 0,
                     bool has_expiry = false) noexcept {
       if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
-        return std::unexpected(channel::PublishError::MessageTooLarge);
+        return salias::detail::unexpected(channel::PublishError::MessageTooLarge);
       }
       auto claim_result =
           claim(static_cast<std::uint32_t>(payload.size()), expires_at_monotonic_ns, has_expiry);
       if (!claim_result) {
-        return std::unexpected(claim_result.error());
+        return salias::detail::unexpected(claim_result.error());
       }
       if (!payload.empty()) {
         std::memcpy(claim_result.value().payload.data(), payload.data(), payload.size());
@@ -1009,7 +1009,7 @@ class SharedHybridMpscChannel {
    */
   class Rx {
    public:
-    using ReceiveResult = std::expected<std::optional<salias::Message>, ReceiveError>;
+    using ReceiveResult = salias::detail::Expected<std::optional<salias::Message>, ReceiveError>;
     using WaitTicketState = typename SharedHybridMpscChannel::WaitTicketState;
 
     /**
@@ -1123,7 +1123,7 @@ class SharedHybridMpscChannel {
     template <bool FixedPayloadSize>
     ReceiveResult try_recv_checked_payload(std::uint32_t fixed_payload_size) noexcept {
       if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_)) {
-        return std::unexpected(ReceiveError::BadConfig);
+        return salias::detail::unexpected(ReceiveError::BadConfig);
       }
       return try_recv_payload<FixedPayloadSize>(fixed_payload_size);
     }

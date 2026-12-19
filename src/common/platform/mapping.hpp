@@ -7,12 +7,12 @@
  * 无需对 sequence 做 wraparound（低位环绕）判断即可线性写入/读取。
  * Mapping 通过 RAII 独占管理虚拟映射与文件描述符：移动语义转移所有权，
  * 禁止拷贝；析构时统一 munmap 双映射并 close fd。所有创建路径返回
- * std::expected<Mapping, PlatformError>，绝不抛异常。
+ * salias::detail::Expected<Mapping, PlatformError>，绝不抛异常。
  */
 #pragma once
 
 #include <cstddef>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 
 #include "common/platform/error.hpp"
 #include "common/platform/map_options.hpp"
@@ -40,7 +40,7 @@ namespace salias::platform {
 class Mapping {
  public:
   /// 工厂方法返回类型，成功携带 Mapping，失败携带 PlatformError。
-  using CreateResult = std::expected<Mapping, PlatformError>;
+  using CreateResult = salias::detail::Expected<Mapping, PlatformError>;
 
   /**
    * @brief 创建新的匿名文件后端并构造双映射。

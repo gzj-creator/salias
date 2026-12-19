@@ -10,7 +10,7 @@
  * 关键不变式：(1) 物理后端容量仅为 size 字节（ftruncate 设定），
  * 两段虚拟地址共享同一物理页；(2) 所有资源由 RAII 管理，映射失败路径
  * 一律 munmap 预留区间并 close fd；(3) 全部函数 noexcept，错误经
- * std::expected<Mapping, PlatformError> 返回。
+ * salias::detail::Expected<Mapping, PlatformError> 返回。
  *
  * 进程/线程模型：映射本身是进程内 RAII 对象；映射完成后得到的共享内存
  * 可被多进程/多线程并发访问，同步由上层 ring 的 atomic 操作保证。
@@ -231,7 +231,7 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
   void* const reserved = reserve_aligned_range(mapped_len, alignment);
   if (reserved == MAP_FAILED) {
     close_if_open(fd);
-    return std::unexpected(PlatformError::ReserveFailed);
+    return salias::detail::unexpected(PlatformError::ReserveFailed);
   }
 
   auto* const base = static_cast<std::byte*>(reserved);
@@ -245,9 +245,9 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
     static_cast<void>(::munmap(base, mapped_len));
     close_if_open(fd);
     if (huge_requested) {
-      return std::unexpected(PlatformError::HugePageUnavailable);
+      return salias::detail::unexpected(PlatformError::HugePageUnavailable);
     }
-    return std::unexpected(PlatformError::MapFixedFailed);
+    return salias::detail::unexpected(PlatformError::MapFixedFailed);
   }
 
   // 安全性：base + size 仍位于同一段 2*size 预留区间内。
@@ -258,9 +258,9 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
     static_cast<void>(::munmap(base, mapped_len));
     close_if_open(fd);
     if (huge_requested) {
-      return std::unexpected(PlatformError::HugePageUnavailable);
+      return salias::detail::unexpected(PlatformError::HugePageUnavailable);
     }
-    return std::unexpected(PlatformError::MapFixedFailed);
+    return salias::detail::unexpected(PlatformError::MapFixedFailed);
   }
 
   if (self_check) {
@@ -274,7 +274,7 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
     if (!aliases_same_physical_page) {
       static_cast<void>(::munmap(base, mapped_len));
       close_if_open(fd);
-      return std::unexpected(PlatformError::MapFixedFailed);
+      return salias::detail::unexpected(PlatformError::MapFixedFailed);
     }
   }
 
@@ -284,31 +284,31 @@ Mapping::CreateResult Mapping::map_owned_fd(int fd, std::size_t size, bool self_
 // 创建新的 memfd 后端双映射。
 Mapping::CreateResult Mapping::create(const MapOptions& options) noexcept {
   if (!is_valid_size(options.size)) {
-    return std::unexpected(PlatformError::InvalidSize);
+    return salias::detail::unexpected(PlatformError::InvalidSize);
   }
   if (!is_valid_huge_size(options.size, options.huge)) {
-    return std::unexpected(PlatformError::InvalidSize);
+    return salias::detail::unexpected(PlatformError::InvalidSize);
   }
   if (options.numa_node >= 0) {
-    return std::unexpected(PlatformError::NumaUnavailable);
+    return salias::detail::unexpected(PlatformError::NumaUnavailable);
   }
 
   const int fd = create_memfd(options.huge);
   if (fd < 0) {
     // 大页路径失败时映射为更具体的 HugePageUnavailable，便于上层降级处理。
     if (options.huge != HugePage::None) {
-      return std::unexpected(PlatformError::HugePageUnavailable);
+      return salias::detail::unexpected(PlatformError::HugePageUnavailable);
     }
-    return std::unexpected(PlatformError::MemfdCreateFailed);
+    return salias::detail::unexpected(PlatformError::MemfdCreateFailed);
   }
 
   if (::ftruncate(fd, static_cast<off_t>(options.size)) != 0) {
     close_if_open(fd);
     // 大页 ftruncate 失败通常因大页资源不足，同样映射为 HugePageUnavailable。
     if (options.huge != HugePage::None) {
-      return std::unexpected(PlatformError::HugePageUnavailable);
+      return salias::detail::unexpected(PlatformError::HugePageUnavailable);
     }
-    return std::unexpected(PlatformError::FtruncateFailed);
+    return salias::detail::unexpected(PlatformError::FtruncateFailed);
   }
 
   const std::size_t alignment = huge_page_size(options.huge);
@@ -319,22 +319,22 @@ Mapping::CreateResult Mapping::create(const MapOptions& options) noexcept {
 Mapping::CreateResult Mapping::map_shared_fd(int fd, const MapOptions& options,
                                               bool read_only) noexcept {
   if (fd < 0 || !is_valid_size(options.size) || !is_valid_huge_size(options.size, options.huge)) {
-    return std::unexpected(PlatformError::InvalidSize);
+    return salias::detail::unexpected(PlatformError::InvalidSize);
   }
   if (options.numa_node >= 0) {
-    return std::unexpected(PlatformError::NumaUnavailable);
+    return salias::detail::unexpected(PlatformError::NumaUnavailable);
   }
 
   // mmap 允许映射超过文件末尾的区域。访问整页缺口会导致 SIGBUS。
   struct stat info{};
   if (::fstat(fd, &info) != 0 || info.st_size < static_cast<off_t>(options.size)) {
-    return std::unexpected(PlatformError::InvalidSize);
+    return salias::detail::unexpected(PlatformError::InvalidSize);
   }
 
   // dup 复制 fd，使 Mapping 持有独立描述符，原始 fd 不受影响。
   const int owned_fd = ::dup(fd);
   if (owned_fd < 0) {
-    return std::unexpected(PlatformError::MemfdCreateFailed);
+    return salias::detail::unexpected(PlatformError::MemfdCreateFailed);
   }
 
   const std::size_t alignment = huge_page_size(options.huge);

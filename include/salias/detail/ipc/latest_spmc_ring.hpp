@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 #include <memory>
 #include <span>
 #include <utility>
@@ -23,7 +23,7 @@ using fast_ring_detail::kCacheLine;
 using Bytes = std::span<std::byte>;
 using ReadBytes = std::span<const std::byte>;
 template <class T>
-using Result = std::expected<T, FastRingError>;
+using Result = salias::detail::Expected<T, FastRingError>;
 
 inline constexpr std::size_t kInlineScratchLimit = 4096;
 
@@ -85,21 +85,21 @@ static_assert(offsetof(Identity, ready) == fast_ring_detail::kIdentityReadyOffse
 
 inline Result<void> validate(ReadBytes storage, std::size_t size, const Identity& expected,
                              bool create) noexcept {
-  if (storage.size() < size) return std::unexpected(FastRingError::StorageTooSmall);
+  if (storage.size() < size) return salias::detail::unexpected(FastRingError::StorageTooSmall);
   if (reinterpret_cast<std::uintptr_t>(storage.data()) % kCacheLine) {
-    return std::unexpected(FastRingError::UnalignedStorage);
+    return salias::detail::unexpected(FastRingError::UnalignedStorage);
   }
   const auto ready = load(storage.data(), offsetof(Identity, ready));
   if (create) {
-    if (ready) return std::unexpected(FastRingError::AlreadyInitialized);
+    if (ready) return salias::detail::unexpected(FastRingError::AlreadyInitialized);
     return {};
   }
-  if (ready != 1) return std::unexpected(FastRingError::IncompatibleLayout);
+  if (ready != 1) return salias::detail::unexpected(FastRingError::IncompatibleLayout);
   const auto& id = *reinterpret_cast<const Identity*>(storage.data());
-  if (id.magic != expected.magic) return std::unexpected(FastRingError::BadMagic);
+  if (id.magic != expected.magic) return salias::detail::unexpected(FastRingError::BadMagic);
   if (id.version != expected.version || id.payload != expected.payload ||
       id.capacity != expected.capacity || id.producers != expected.producers) {
-    return std::unexpected(FastRingError::IncompatibleLayout);
+    return salias::detail::unexpected(FastRingError::IncompatibleLayout);
   }
   return {};
 }
@@ -140,7 +140,7 @@ class LatestSpmcRing {
 
   static latest_detail::Result<LatestSpmcRing> create(latest_detail::Bytes storage) noexcept {
     auto ok = latest_detail::validate(storage, required_storage_size(), identity, true);
-    if (!ok) return std::unexpected(ok.error());
+    if (!ok) return salias::detail::unexpected(ok.error());
     std::memset(storage.data() + kTail, 0, required_storage_size() - kTail);
     latest_detail::initialize(storage, identity);
     return LatestSpmcRing(storage.data(), storage.data());
@@ -148,7 +148,7 @@ class LatestSpmcRing {
 
   static latest_detail::Result<LatestSpmcRing> attach(latest_detail::ReadBytes storage) noexcept {
     auto ok = latest_detail::validate(storage, required_storage_size(), identity, false);
-    if (!ok) return std::unexpected(ok.error());
+    if (!ok) return salias::detail::unexpected(ok.error());
     return LatestSpmcRing(storage.data(), nullptr);
   }
 
@@ -167,9 +167,9 @@ class LatestSpmcRing {
           scratch_(base != nullptr) {}
 
     latest_detail::Result<void> try_push(latest_detail::ReadBytes bytes) noexcept {
-      if (!base_) return std::unexpected(FastRingError::InvalidArgument);
-      if (claimed_) return std::unexpected(FastRingError::ClaimOutstanding);
-      if (bytes.size() != PayloadSize) return std::unexpected(FastRingError::PayloadSizeMismatch);
+      if (!base_) return salias::detail::unexpected(FastRingError::InvalidArgument);
+      if (claimed_) return salias::detail::unexpected(FastRingError::ClaimOutstanding);
+      if (bytes.size() != PayloadSize) return salias::detail::unexpected(FastRingError::PayloadSizeMismatch);
       auto* address = base_ + slot(pos_);
       auto sequence = fast_ring_detail::atomic_at(address, 0);
       sequence.store(2 * pos_ + 1, std::memory_order_relaxed);
@@ -183,14 +183,14 @@ class LatestSpmcRing {
 
     // 写入器使用本地缓冲。直接给出共享槽的可写 span 会与读者的原子拷贝竞争。
     latest_detail::Result<latest_detail::Bytes> try_claim() noexcept {
-      if (!base_) return std::unexpected(FastRingError::InvalidArgument);
-      if (claimed_) return std::unexpected(FastRingError::ClaimOutstanding);
+      if (!base_) return salias::detail::unexpected(FastRingError::InvalidArgument);
+      if (claimed_) return salias::detail::unexpected(FastRingError::ClaimOutstanding);
       claimed_ = true;
       return scratch_.view();
     }
     latest_detail::Result<void> commit() noexcept {
       if (!std::exchange(claimed_, false))
-        return std::unexpected(FastRingError::NoOutstandingClaim);
+        return salias::detail::unexpected(FastRingError::NoOutstandingClaim);
       return try_push(scratch_.view());
     }
     void cancel() noexcept { claimed_ = false; }
@@ -208,11 +208,11 @@ class LatestSpmcRing {
         : base_(base), next_(latest_detail::load(base, kTail)) {}
 
     latest_detail::Result<std::size_t> try_read_copy(latest_detail::Bytes dest) noexcept {
-      if (dest.size() < PayloadSize) return std::unexpected(FastRingError::PayloadSizeMismatch);
+      if (dest.size() < PayloadSize) return salias::detail::unexpected(FastRingError::PayloadSizeMismatch);
       const auto* address = base_ + slot(next_);
       const auto version = latest_detail::load(address, 0);
       const auto expected = 2 * next_ + 2;
-      if (version < expected) return std::unexpected(FastRingError::Empty);
+      if (version < expected) return salias::detail::unexpected(FastRingError::Empty);
       if (version != expected) return recover(version);
       latest_detail::load_bytes(address + 8, dest.first(PayloadSize));
       std::atomic_thread_fence(std::memory_order_acquire);
@@ -241,7 +241,7 @@ class LatestSpmcRing {
       const auto tail = std::max(version / 2, latest_detail::load(base_, kTail));
       lagged_ += tail - 1 - next_;
       next_ = tail - 1;
-      return std::unexpected(FastRingError::Lagged);
+      return salias::detail::unexpected(FastRingError::Lagged);
     }
     const std::byte* base_;
     std::uint64_t next_;

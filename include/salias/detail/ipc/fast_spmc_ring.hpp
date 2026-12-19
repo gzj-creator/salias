@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <expected>
+#include "salias/detail/common/expected.hpp"
 #include <limits>
 #include <span>
 
@@ -68,7 +68,7 @@ class FastSpmcRing {
 
  public:
   using Layout = fast_spmc_detail::Layout<PayloadSize, CapacitySlotCount, ConsumerCount>;
-  using CreateResult = std::expected<FastSpmcRing, FastRingError>;
+  using CreateResult = salias::detail::Expected<FastSpmcRing, FastRingError>;
 
   static constexpr std::size_t payload_size() noexcept { return PayloadSize; }
   static constexpr std::size_t capacity_slots() noexcept { return CapacitySlotCount; }
@@ -77,15 +77,15 @@ class FastSpmcRing {
 
   static CreateResult create(std::span<std::byte> storage) noexcept {
     if (storage.size() < required_storage_size()) {
-      return std::unexpected(FastRingError::StorageTooSmall);
+      return salias::detail::unexpected(FastRingError::StorageTooSmall);
     }
     if (!fast_ring_detail::storage_aligned(storage)) {
-      return std::unexpected(FastRingError::UnalignedStorage);
+      return salias::detail::unexpected(FastRingError::UnalignedStorage);
     }
     auto ready = fast_ring_detail::atomic_at(
         storage.data(), fast_ring_detail::kIdentityOffset + fast_ring_detail::kIdentityReadyOffset);
     if (ready.load(std::memory_order_acquire) == 1) {
-      return std::unexpected(FastRingError::AlreadyInitialized);
+      return salias::detail::unexpected(FastRingError::AlreadyInitialized);
     }
 
     std::memset(storage.data(), 0, required_storage_size());
@@ -105,19 +105,19 @@ class FastSpmcRing {
 
   static CreateResult attach(std::span<std::byte> storage) noexcept {
     if (storage.size() < required_storage_size()) {
-      return std::unexpected(FastRingError::StorageTooSmall);
+      return salias::detail::unexpected(FastRingError::StorageTooSmall);
     }
     if (!fast_ring_detail::storage_aligned(storage)) {
-      return std::unexpected(FastRingError::UnalignedStorage);
+      return salias::detail::unexpected(FastRingError::UnalignedStorage);
     }
     auto ready = fast_ring_detail::atomic_at(
         storage.data(), fast_ring_detail::kIdentityOffset + fast_ring_detail::kIdentityReadyOffset);
     if (ready.load(std::memory_order_acquire) != 1) {
-      return std::unexpected(FastRingError::IncompatibleLayout);
+      return salias::detail::unexpected(FastRingError::IncompatibleLayout);
     }
     if (*reinterpret_cast<const std::uint64_t*>(
             storage.data() + fast_ring_detail::kIdentityOffset) != fast_spmc_detail::kMagic) {
-      return std::unexpected(FastRingError::BadMagic);
+      return salias::detail::unexpected(FastRingError::BadMagic);
     }
     if (*reinterpret_cast<const std::uint32_t*>(storage.data() + fast_ring_detail::kIdentityOffset +
                                                 8) != fast_spmc_detail::kVersion ||
@@ -127,14 +127,14 @@ class FastSpmcRing {
                                                 24) != CapacitySlotCount ||
         *reinterpret_cast<const std::uint64_t*>(storage.data() + fast_ring_detail::kIdentityOffset +
                                                 40) != ConsumerCount) {
-      return std::unexpected(FastRingError::IncompatibleLayout);
+      return salias::detail::unexpected(FastRingError::IncompatibleLayout);
     }
     return FastSpmcRing(storage.data());
   }
 
   class Producer {
    public:
-    using ClaimResult = std::expected<std::span<std::byte>, FastRingError>;
+    using ClaimResult = salias::detail::Expected<std::span<std::byte>, FastRingError>;
 
     explicit Producer(std::byte* storage) noexcept : storage_(storage) {
       slowest_cache_ = load_slowest();
@@ -142,12 +142,12 @@ class FastSpmcRing {
 
     ClaimResult try_claim() noexcept {
       if (claim_outstanding_) {
-        return std::unexpected(FastRingError::ClaimOutstanding);
+        return salias::detail::unexpected(FastRingError::ClaimOutstanding);
       }
       if (published_ - slowest_cache_ >= CapacitySlotCount) {
         slowest_cache_ = load_slowest();
         if (published_ - slowest_cache_ >= CapacitySlotCount) {
-          return std::unexpected(FastRingError::BackPressured);
+          return salias::detail::unexpected(FastRingError::BackPressured);
         }
       }
       const auto next_index = (published_ + 1) & (CapacitySlotCount - 1);
@@ -158,9 +158,9 @@ class FastSpmcRing {
           PayloadSize);
     }
 
-    std::expected<void, FastRingError> commit() noexcept {
+    salias::detail::Expected<void, FastRingError> commit() noexcept {
       if (!claim_outstanding_) {
-        return std::unexpected(FastRingError::NoOutstandingClaim);
+        return salias::detail::unexpected(FastRingError::NoOutstandingClaim);
       }
       claim_outstanding_ = false;
       auto sequence = fast_ring_detail::atomic_at(
@@ -171,13 +171,13 @@ class FastSpmcRing {
       return {};
     }
 
-    std::expected<void, FastRingError> try_push(std::span<const std::byte> payload) noexcept {
+    salias::detail::Expected<void, FastRingError> try_push(std::span<const std::byte> payload) noexcept {
       if (payload.size() != PayloadSize) {
-        return std::unexpected(FastRingError::PayloadSizeMismatch);
+        return salias::detail::unexpected(FastRingError::PayloadSizeMismatch);
       }
       auto claim = try_claim();
       if (!claim) {
-        return std::unexpected(claim.error());
+        return salias::detail::unexpected(claim.error());
       }
       std::memcpy(claim->data(), payload.data(), PayloadSize);
       return commit();
@@ -204,7 +204,7 @@ class FastSpmcRing {
 
   class Consumer {
    public:
-    using ReadResult = std::expected<std::span<const std::byte>, FastRingError>;
+    using ReadResult = salias::detail::Expected<std::span<const std::byte>, FastRingError>;
 
     Consumer(std::byte* storage, std::size_t consumer_index) noexcept
         : storage_(storage), consumer_index_(consumer_index) {
@@ -214,14 +214,14 @@ class FastSpmcRing {
 
     ReadResult try_read() noexcept {
       if (read_outstanding_) {
-        return std::unexpected(FastRingError::ReadOutstanding);
+        return salias::detail::unexpected(FastRingError::ReadOutstanding);
       }
       const auto sequence =
           fast_ring_detail::atomic_at(
               storage_, Layout::slot_offset(consumed_) + fast_spmc_detail::kSlotSequenceOffset)
               .load(std::memory_order_acquire);
       if (sequence != consumed_ + 1) {
-        return std::unexpected(FastRingError::Empty);
+        return salias::detail::unexpected(FastRingError::Empty);
       }
       read_outstanding_ = true;
       return std::span<const std::byte>(
@@ -229,9 +229,9 @@ class FastSpmcRing {
           PayloadSize);
     }
 
-    std::expected<void, FastRingError> release(bool publish = true) noexcept {
+    salias::detail::Expected<void, FastRingError> release(bool publish = true) noexcept {
       if (!read_outstanding_) {
-        return std::unexpected(FastRingError::NoOutstandingRead);
+        return salias::detail::unexpected(FastRingError::NoOutstandingRead);
       }
       read_outstanding_ = false;
       ++consumed_;
@@ -242,21 +242,21 @@ class FastSpmcRing {
       return {};
     }
 
-    std::expected<void, FastRingError> flush_release() noexcept {
+    salias::detail::Expected<void, FastRingError> flush_release() noexcept {
       if (read_outstanding_) {
-        return std::unexpected(FastRingError::ReadOutstanding);
+        return salias::detail::unexpected(FastRingError::ReadOutstanding);
       }
       publish_consumed();
       return {};
     }
 
-    std::expected<void, FastRingError> try_pop(std::span<std::byte> destination) noexcept {
+    salias::detail::Expected<void, FastRingError> try_pop(std::span<std::byte> destination) noexcept {
       if (destination.size() != PayloadSize) {
-        return std::unexpected(FastRingError::PayloadSizeMismatch);
+        return salias::detail::unexpected(FastRingError::PayloadSizeMismatch);
       }
       auto read = try_read();
       if (!read) {
-        return std::unexpected(read.error());
+        return salias::detail::unexpected(read.error());
       }
       std::memcpy(destination.data(), read->data(), PayloadSize);
       return release();
@@ -281,9 +281,9 @@ class FastSpmcRing {
 
   Producer producer() noexcept { return Producer(storage_); }
 
-  std::expected<Consumer, FastRingError> consumer(std::size_t consumer_index) noexcept {
+  salias::detail::Expected<Consumer, FastRingError> consumer(std::size_t consumer_index) noexcept {
     if (consumer_index >= ConsumerCount) {
-      return std::unexpected(FastRingError::InvalidArgument);
+      return salias::detail::unexpected(FastRingError::InvalidArgument);
     }
     return Consumer(storage_, consumer_index);
   }

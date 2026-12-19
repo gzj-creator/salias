@@ -212,7 +212,7 @@
       "location": {
         "file": "include/salias/error.hpp",
         "line": 40,
-        "declaration": "using Result = std::expected<T, Error>;"
+        "declaration": "using Result = detail::Expected<T, Error>;"
       },
       "replacement": "salias::Result<T> (self)",
       "exports": {
@@ -369,7 +369,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 42,
+        "line": 41,
         "declaration": "enum class FixedTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"
       },
       "replacement": "salias::FixedTopology (self)",
@@ -422,7 +422,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 300,
+        "line": 299,
         "declaration": "class FixedChannel {"
       },
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
@@ -439,7 +439,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 133,
+        "line": 132,
         "declaration": "class FixedPublisher {"
       },
       "replacement": "salias::FixedPublisher (self; returned by FixedChannel)",
@@ -456,7 +456,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 218,
+        "line": 217,
         "declaration": "class FixedSubscriber {"
       },
       "replacement": "salias::FixedSubscriber (self; returned by FixedChannel)",
@@ -473,7 +473,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 101,
+        "line": 100,
         "declaration": "class FixedPublishClaim {"
       },
       "replacement": "salias::FixedPublishClaim (self; returned by FixedPublisher)",

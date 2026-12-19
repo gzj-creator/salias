@@ -3,7 +3,7 @@
  * @brief 定义 channel 通道层的错误码枚举。
  * @details 位于 L5 channel 层，为 HybridMpscChannel / SharedHybridMpscChannel 等
  *          通道类型在创建(create)与连接(attach)阶段提供统一的错误分类。错误码经
- *          std::expected<Channel, ChannelError> 返回，避免异常开销，契合无锁热路径
+ *          salias::detail::Expected<Channel, ChannelError> 返回，避免异常开销，契合无锁热路径
  *          的 noexcept 风格。所有值均为编译期常量，可在共享内存与跨进程场景下安全传递。
  */
 #pragma once

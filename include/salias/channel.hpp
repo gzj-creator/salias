@@ -123,14 +123,14 @@ class Channel<M, Schema> {
   static Result<Channel> create(const Config& config) {
     auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
         config, detail::schema_descriptor<Schema>());
-    if (!raw) return std::unexpected(raw.error());
+    if (!raw) return salias::detail::unexpected(raw.error());
     return Channel(std::move(*raw));
   }
 
   static Result<Channel> connect(std::string_view name) {
     auto raw = Channel<M, RawPayloadSchema>::connect_with_schema(
         name, detail::schema_descriptor<Schema>());
-    if (!raw) return std::unexpected(raw.error());
+    if (!raw) return salias::detail::unexpected(raw.error());
     return Channel(std::move(*raw));
   }
 
@@ -142,14 +142,14 @@ class Channel<M, Schema> {
   /// 与变长通道相同的独占发布槽，写入长度由 Schema 决定。
   [[nodiscard]] Result<Publisher<M, Schema>> publisher() noexcept {
     auto raw = channel_.publisher();
-    if (!raw) return std::unexpected(raw.error());
+    if (!raw) return salias::detail::unexpected(raw.error());
     return Publisher<M, Schema>(std::move(*raw));
   }
 
   /// 订阅本类型的消息。只返回本地值，不要求手动释放。
   [[nodiscard]] Result<Subscriber<M, Schema>> subscriber() noexcept {
     auto raw = channel_.subscriber();
-    if (!raw) return std::unexpected(raw.error());
+    if (!raw) return salias::detail::unexpected(raw.error());
     return Subscriber<M, Schema>(std::move(*raw));
   }
 

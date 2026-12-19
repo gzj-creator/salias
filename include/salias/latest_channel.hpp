@@ -177,10 +177,10 @@ class LatestPublisher {
     return reserve(size);
   }
   Result<void> commit(Claim&& claim) noexcept {
-    if (!state_ || claim.owner_ != state_) return std::unexpected(Error::BadConfig);
+    if (!state_ || claim.owner_ != state_) return salias::detail::unexpected(Error::BadConfig);
     claim.owner_.reset();
     auto result = state_->producer.commit();
-    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    if (!result) return salias::detail::unexpected(detail::map_fixed_ring_error(result.error()));
     return {};
   }
 
@@ -204,25 +204,25 @@ class LatestPublisher {
  private:
   explicit LatestPublisher(std::shared_ptr<WriterState> state) : state_(std::move(state)) {}
   Result<void> push(std::span<const std::byte> bytes) noexcept {
-    if (!state_) return std::unexpected(Error::BadConfig);
+    if (!state_) return salias::detail::unexpected(Error::BadConfig);
     auto result = state_->producer.try_push(bytes);
-    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    if (!result) return salias::detail::unexpected(detail::map_fixed_ring_error(result.error()));
     return {};
   }
   template <class... Size>
   Result<Claim> reserve(Size... size) noexcept {
-    if (!state_) return std::unexpected(Error::BadConfig);
+    if (!state_) return salias::detail::unexpected(Error::BadConfig);
     auto result = state_->producer.try_claim(size...);
-    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    if (!result) return salias::detail::unexpected(detail::map_fixed_ring_error(result.error()));
     return Claim(state_, *result);
   }
   template <class Writer, class... Size>
   Result<void> publish(Writer& writer, Size... size) noexcept {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Writer>>) {
-      if (!writer) return std::unexpected(Error::BadConfig);
+      if (!writer) return salias::detail::unexpected(Error::BadConfig);
     }
     auto claim = reserve(size...);
-    if (!claim) return std::unexpected(claim.error());
+    if (!claim) return salias::detail::unexpected(claim.error());
     writer(claim->payload());
     return commit(std::move(*claim));
   }
@@ -247,10 +247,10 @@ class LatestSubscriber {
     requires(!kRaw)
   {
     if constexpr (kHeapScratch) {
-      if (!owner_ || !scratch_.data) return std::unexpected(Error::BadConfig);
+      if (!owner_ || !scratch_.data) return salias::detail::unexpected(Error::BadConfig);
       auto bytes = scratch_.view();
       auto read = copy(bytes);
-      if (!read) return std::unexpected(read.error());
+      if (!read) return salias::detail::unexpected(read.error());
       if (!*read) return std::optional<T>{};
       std::memmove(bytes.data(), bytes.data(), sizeof(T));
       return Result<std::optional<T>>{std::in_place, std::in_place,
@@ -258,7 +258,7 @@ class LatestSubscriber {
     } else {
       alignas(T) std::byte bytes[sizeof(T)];
       auto read = copy(bytes);
-      if (!read) return std::unexpected(read.error());
+      if (!read) return salias::detail::unexpected(read.error());
       if (!*read) return std::optional<T>{};
       std::memmove(bytes, bytes, sizeof(T));
       return Result<std::optional<T>>{std::in_place, std::in_place,
@@ -301,9 +301,9 @@ class LatestSubscriber {
                { handle(bytes) } noexcept;
              })
   Result<std::size_t> try_poll(std::span<std::byte> dest, Handler&& handler) noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
-      if (!handler) return std::unexpected(Error::BadConfig);
+      if (!handler) return salias::detail::unexpected(Error::BadConfig);
     }
     return drain_checked<MaxMessages>(dest, handler);
   }
@@ -315,28 +315,28 @@ class LatestSubscriber {
     return owner_ ? consumer_.skipped_messages() : 0;
   }
   Result<std::uint64_t> skip_to_latest() noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     return consumer_.skip_to_latest();
   }
   Result<std::uint64_t> skip_to_latest(std::size_t index) noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     if constexpr (requires { consumer_.skip_to_latest(index); }) {
       auto result = consumer_.skip_to_latest(index);
-      if (!result) return std::unexpected(Error::BadConfig);
+      if (!result) return salias::detail::unexpected(Error::BadConfig);
       return *result;
     } else {
-      if (index != 0) return std::unexpected(Error::BadConfig);
+      if (index != 0) return salias::detail::unexpected(Error::BadConfig);
       return consumer_.skip_to_latest();
     }
   }
   Result<std::uint64_t> lagged_messages(std::size_t index) const noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     if constexpr (requires { consumer_.lagged_messages(index); }) {
       auto result = consumer_.lagged_messages(index);
-      if (!result) return std::unexpected(Error::BadConfig);
+      if (!result) return salias::detail::unexpected(Error::BadConfig);
       return *result;
     } else {
-      if (index != 0) return std::unexpected(Error::BadConfig);
+      if (index != 0) return salias::detail::unexpected(Error::BadConfig);
       return consumer_.lagged_messages();
     }
   }
@@ -346,11 +346,11 @@ class LatestSubscriber {
                    typename Ring::Consumer consumer)
       : owner_(std::move(owner)), consumer_(std::move(consumer)), scratch_{} {}
   Result<std::optional<std::size_t>> copy(std::span<std::byte> dest) noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     auto read = consumer_.try_read_copy(dest);
     if (read) return std::optional<std::size_t>{*read};
     if (read.error() == ring::FastRingError::Empty) return std::optional<std::size_t>{};
-    return std::unexpected(detail::map_fixed_ring_error(read.error()));
+    return salias::detail::unexpected(detail::map_fixed_ring_error(read.error()));
   }
   template <std::size_t Limit, class Handler>
   Result<std::size_t> drain_checked(std::span<std::byte> dest, Handler& handler) noexcept {
@@ -366,7 +366,7 @@ class LatestSubscriber {
           continue;
         }
         if (received > 0) return received;
-        return std::unexpected(detail::map_fixed_ring_error(read.error()));
+        return salias::detail::unexpected(detail::map_fixed_ring_error(read.error()));
       }
       if constexpr (kRaw) {
         const std::span<const std::byte> bytes = dest.first(*read);
@@ -454,11 +454,11 @@ class LatestChannel {
   }
   /// 独立读者从各 lane 的已提交尾开始，进度和计数全部在本地。
   Result<Subscriber> subscriber() const noexcept {
-    if (!segment_) return std::unexpected(Error::BadConfig);
+    if (!segment_) return salias::detail::unexpected(Error::BadConfig);
     try {
       return Subscriber(segment_, ring_.consumer());
     } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
+      return salias::detail::unexpected(Error::OutOfMemory);
     }
   }
 
@@ -471,7 +471,7 @@ class LatestChannel {
                                           Ring::required_storage_size()};
     try {
       auto segment = Segment::open(name, layout, mode, huge);
-      if (!segment) return std::unexpected(segment.error());
+      if (!segment) return salias::detail::unexpected(segment.error());
       auto attach = [&](auto storage, auto... data) {
         if constexpr (std::is_const_v<typename decltype(storage)::element_type>) {
           return Ring::attach(storage, data...);
@@ -490,17 +490,17 @@ class LatestChannel {
       auto ring = mode == OpenMode::ReadOnly
                       ? bind((*segment)->storage(), (*segment)->data())
                       : bind((*segment)->writable_storage(), (*segment)->writable_data());
-      if (!ring) return std::unexpected(detail::map_fixed_ring_error(ring.error()));
+      if (!ring) return salias::detail::unexpected(detail::map_fixed_ring_error(ring.error()));
       if (huge) (*segment)->publish_ready();
       return LatestChannel(std::move(*segment), std::move(*ring));
     } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
+      return salias::detail::unexpected(Error::OutOfMemory);
     }
   }
   Result<Publisher> open_publisher(std::size_t index) noexcept {
-    if (!segment_ || index >= ProducerCount) return std::unexpected(Error::BadConfig);
+    if (!segment_ || index >= ProducerCount) return salias::detail::unexpected(Error::BadConfig);
     auto pid = segment_->acquire(index);
-    if (!pid) return std::unexpected(pid.error());
+    if (!pid) return salias::detail::unexpected(pid.error());
     try {
       auto producer = [&] {
         if constexpr (kSingle)
@@ -512,7 +512,7 @@ class LatestChannel {
           std::make_shared<detail::LatestWriter<Ring>>(segment_, index, *pid, std::move(producer)));
     } catch (const std::bad_alloc&) {
       segment_->release(index, *pid);
-      return std::unexpected(Error::OutOfMemory);
+      return salias::detail::unexpected(Error::OutOfMemory);
     }
   }
   std::shared_ptr<Segment> segment_;

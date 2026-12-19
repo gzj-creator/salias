@@ -18,7 +18,6 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <expected>
 #include <memory>
 #include <new>
 #include <optional>
@@ -144,10 +143,10 @@ class FixedPublisher {
   template <class U>
     requires std::same_as<std::remove_cvref_t<U>, T>
   Result<void> send(U&& value) noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     auto pushed = producer_.try_push(detail::as_bytes(value));
     if (!pushed) {
-      return std::unexpected(detail::map_fixed_ring_error(pushed.error()));
+      return salias::detail::unexpected(detail::map_fixed_ring_error(pushed.error()));
     }
     return {};
   }
@@ -159,24 +158,24 @@ class FixedPublisher {
       { write(std::span<std::byte>{}) } noexcept -> std::same_as<void>;
     }
   [[nodiscard]] Result<void> try_publish(Writer&& write) noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     if constexpr (std::is_pointer_v<std::remove_reference_t<Writer>>) {
-      if (!write) return std::unexpected(Error::BadConfig);
+      if (!write) return salias::detail::unexpected(Error::BadConfig);
     }
     auto payload = producer_.try_claim();
-    if (!payload) return std::unexpected(detail::map_fixed_ring_error(payload.error()));
+    if (!payload) return salias::detail::unexpected(detail::map_fixed_ring_error(payload.error()));
     write(std::move(*payload));
     auto result = producer_.commit();
-    if (!result) return std::unexpected(detail::map_fixed_ring_error(result.error()));
+    if (!result) return salias::detail::unexpected(detail::map_fixed_ring_error(result.error()));
     return {};
   }
 
   /// @brief 预留一条固定大小的共享 ring 写入区。
   Result<FixedPublishClaim<Ring>> try_claim() noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     auto claimed = producer_.try_claim();
     if (!claimed) {
-      return std::unexpected(detail::map_fixed_ring_error(claimed.error()));
+      return salias::detail::unexpected(detail::map_fixed_ring_error(claimed.error()));
     }
     return FixedPublishClaim<Ring>(owner_, publisher_id_, *claimed);
   }
@@ -184,11 +183,11 @@ class FixedPublisher {
   /// @brief 提交由当前 producer 申请的 claim。
   Result<void> commit(FixedPublishClaim<Ring>&& claim) noexcept {
     if (!owner_ || claim.owner_ != owner_ || claim.publisher_id_ != publisher_id_) {
-      return std::unexpected(Error::BadConfig);
+      return salias::detail::unexpected(Error::BadConfig);
     }
     auto committed = producer_.commit();
     if (!committed) {
-      return std::unexpected(detail::map_fixed_ring_error(committed.error()));
+      return salias::detail::unexpected(detail::map_fixed_ring_error(committed.error()));
     }
     claim.payload_ = {};
     claim.owner_.reset();
@@ -226,18 +225,18 @@ class FixedSubscriber {
   ~FixedSubscriber() noexcept = default;
 
   Result<std::optional<T>> try_recv_copy() noexcept {
-    if (!owner_) return std::unexpected(Error::BadConfig);
+    if (!owner_) return salias::detail::unexpected(Error::BadConfig);
     auto read = consumer_.try_read();
     if (!read) {
       if (read.error() == ring::FastRingError::Empty) {
         return std::optional<T>{};
       }
-      return std::unexpected(detail::map_fixed_ring_error(read.error()));
+      return salias::detail::unexpected(detail::map_fixed_ring_error(read.error()));
     }
     const T value = detail::copy_from_bytes<T>(*read);
     auto released = consumer_.release();
     if (!released) {
-      return std::unexpected(detail::map_fixed_ring_error(released.error()));
+      return salias::detail::unexpected(detail::map_fixed_ring_error(released.error()));
     }
     return std::optional<T>{value};
   }
@@ -332,17 +331,17 @@ class FixedChannel {
       auto segment = detail::FixedSharedSegment::create(
           name, huge, detail::schema_descriptor<Schema>(), layout());
       if (!segment) {
-        return std::unexpected(segment.error());
+        return salias::detail::unexpected(segment.error());
       }
       auto created = Ring::create(segment->ring_storage());
       if (!created) {
-        return std::unexpected(detail::map_fixed_ring_error(created.error()));
+        return salias::detail::unexpected(detail::map_fixed_ring_error(created.error()));
       }
       auto state = std::make_shared<State>(std::move(*segment), std::move(*created));
       state->segment.publish_ready();
       return FixedChannel(std::move(state));
     } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
+      return salias::detail::unexpected(Error::OutOfMemory);
     }
   }
 
@@ -351,15 +350,15 @@ class FixedChannel {
       auto segment =
           detail::FixedSharedSegment::connect(name, detail::schema_descriptor<Schema>(), layout());
       if (!segment) {
-        return std::unexpected(segment.error());
+        return salias::detail::unexpected(segment.error());
       }
       auto attached = Ring::attach(segment->ring_storage());
       if (!attached) {
-        return std::unexpected(detail::map_fixed_ring_error(attached.error()));
+        return salias::detail::unexpected(detail::map_fixed_ring_error(attached.error()));
       }
       return FixedChannel(std::make_shared<State>(std::move(*segment), std::move(*attached)));
     } catch (const std::bad_alloc&) {
-      return std::unexpected(Error::OutOfMemory);
+      return salias::detail::unexpected(Error::OutOfMemory);
     }
   }
 
@@ -386,25 +385,25 @@ class FixedChannel {
 
  private:
   Result<Publisher> open_publisher(std::size_t index) noexcept {
-    if (index >= ProducerCount || !state_) return std::unexpected(Error::BadConfig);
+    if (index >= ProducerCount || !state_) return salias::detail::unexpected(Error::BadConfig);
     // 用映射和本地编号校验手动预留，移动端点也不会改变身份。只在打开端点时取号。
     const auto id = state_->next_publisher_id.fetch_add(1, std::memory_order_relaxed);
     if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Spmc) {
       return Publisher(state_, id, state_->ring.producer());
     } else {
       auto producer = state_->ring.producer(index);
-      if (!producer) return std::unexpected(detail::map_fixed_ring_error(producer.error()));
+      if (!producer) return salias::detail::unexpected(detail::map_fixed_ring_error(producer.error()));
       return Publisher(state_, id, std::move(*producer));
     }
   }
 
   Result<Subscriber> open_subscriber(std::size_t index) noexcept {
-    if (index >= ConsumerCount || !state_) return std::unexpected(Error::BadConfig);
+    if (index >= ConsumerCount || !state_) return salias::detail::unexpected(Error::BadConfig);
     if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Mpsc) {
       return Subscriber(state_, state_->ring.consumer());
     } else {
       auto consumer = state_->ring.consumer(index);
-      if (!consumer) return std::unexpected(detail::map_fixed_ring_error(consumer.error()));
+      if (!consumer) return salias::detail::unexpected(detail::map_fixed_ring_error(consumer.error()));
       return Subscriber(state_, std::move(*consumer));
     }
   }

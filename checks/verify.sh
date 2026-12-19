@@ -20,6 +20,7 @@ fi
 mcpp build --strict
 mcpp test --strict
 (cd checks/consumer && mcpp run salias_consumer)
+bash checks/cxx20_abi_link.sh
 bash checks/package.sh
 bash example/example_smoke.sh
 bench_bin="$(python3 tools/mcpp/bin_dir.py . --strict --features benchmarks)"

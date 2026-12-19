@@ -50,8 +50,8 @@ class VarLatestSpmcRing {
   static latest_detail::Result<VarLatestSpmcRing> create(latest_detail::Bytes control,
                                                          latest_detail::Bytes data) noexcept {
     auto ok = latest_detail::validate(control, required_storage_size(), identity, true);
-    if (!ok) return std::unexpected(ok.error());
-    if (!valid_data(data)) return std::unexpected(FastRingError::InvalidArgument);
+    if (!ok) return salias::detail::unexpected(ok.error());
+    if (!valid_data(data)) return salias::detail::unexpected(FastRingError::InvalidArgument);
     std::memset(control.data() + kLine, 0, required_storage_size() - kLine);
     latest_detail::initialize(control, identity);
     return VarLatestSpmcRing(control.data(), data.data(), control.data(), data.data());
@@ -59,14 +59,14 @@ class VarLatestSpmcRing {
   static latest_detail::Result<VarLatestSpmcRing> attach(latest_detail::ReadBytes control,
                                                          latest_detail::ReadBytes data) noexcept {
     auto ok = latest_detail::validate(control, required_storage_size(), identity, false);
-    if (!ok) return std::unexpected(ok.error());
-    if (!valid_data(data)) return std::unexpected(FastRingError::InvalidArgument);
+    if (!ok) return salias::detail::unexpected(ok.error());
+    if (!valid_data(data)) return salias::detail::unexpected(FastRingError::InvalidArgument);
     return VarLatestSpmcRing(control.data(), data.data(), nullptr, nullptr);
   }
   static latest_detail::Result<VarLatestSpmcRing> attach_writable(
       latest_detail::Bytes control, latest_detail::Bytes data) noexcept {
     auto ring = attach(control, data);
-    if (!ring) return std::unexpected(ring.error());
+    if (!ring) return salias::detail::unexpected(ring.error());
     return VarLatestSpmcRing(control.data(), data.data(), control.data(), data.data());
   }
 
@@ -97,9 +97,9 @@ class VarLatestSpmcRing {
     }
 
     latest_detail::Result<void> try_push(latest_detail::ReadBytes bytes) noexcept {
-      if (!control_) return std::unexpected(FastRingError::InvalidArgument);
-      if (claimed_) return std::unexpected(FastRingError::ClaimOutstanding);
-      if (bytes.size() > max_payload_size()) return std::unexpected(FastRingError::MessageTooLarge);
+      if (!control_) return salias::detail::unexpected(FastRingError::InvalidArgument);
+      if (claimed_) return salias::detail::unexpected(FastRingError::ClaimOutstanding);
+      if (bytes.size() > max_payload_size()) return salias::detail::unexpected(FastRingError::MessageTooLarge);
 
       const auto idx = count_;
       const auto offset = arena_pos_;
@@ -130,16 +130,16 @@ class VarLatestSpmcRing {
     }
 
     latest_detail::Result<latest_detail::Bytes> try_claim(std::size_t size) noexcept {
-      if (!control_ || !scratch_) return std::unexpected(FastRingError::InvalidArgument);
-      if (claimed_) return std::unexpected(FastRingError::ClaimOutstanding);
-      if (size > max_payload_size()) return std::unexpected(FastRingError::MessageTooLarge);
+      if (!control_ || !scratch_) return salias::detail::unexpected(FastRingError::InvalidArgument);
+      if (claimed_) return salias::detail::unexpected(FastRingError::ClaimOutstanding);
+      if (size > max_payload_size()) return salias::detail::unexpected(FastRingError::MessageTooLarge);
       claimed_ = true;
       claimed_size_ = size;
       return latest_detail::Bytes(scratch_.get(), size);
     }
     latest_detail::Result<void> commit() noexcept {
       if (!std::exchange(claimed_, false))
-        return std::unexpected(FastRingError::NoOutstandingClaim);
+        return salias::detail::unexpected(FastRingError::NoOutstandingClaim);
       const auto size = std::exchange(claimed_size_, 0);
       return try_push(latest_detail::ReadBytes(scratch_.get(), size));
     }
@@ -170,7 +170,7 @@ class VarLatestSpmcRing {
       const auto* desc = control_ + desc_offset(next_);
       const auto v1 = latest_detail::load(desc, 0);
       const auto expected = 2 * next_ + 2;
-      if (v1 < expected) return std::unexpected(FastRingError::Empty);
+      if (v1 < expected) return salias::detail::unexpected(FastRingError::Empty);
       if (v1 != expected) return recover(v1 / 2);
 
       const auto offset = latest_detail::load(desc, 8, std::memory_order_relaxed);
@@ -180,12 +180,12 @@ class VarLatestSpmcRing {
       if (v2 != expected) return recover(v2 / 2);
 
       if (size > max_payload_size()) {
-        return std::unexpected(FastRingError::IncompatibleLayout);
+        return salias::detail::unexpected(FastRingError::IncompatibleLayout);
       }
       const auto r1 = latest_detail::load(control_, kReserveEnd);
       if (r1 < offset || r1 - offset > Capacity) return recover(next_ + 1);
 
-      if (size > dest.size()) return std::unexpected(FastRingError::PayloadSizeMismatch);
+      if (size > dest.size()) return salias::detail::unexpected(FastRingError::PayloadSizeMismatch);
 
       if (size > 0) {
         latest_detail::load_bytes(data_ + (offset & (Capacity - 1)), dest.first(size));
@@ -252,12 +252,12 @@ class VarLatestSpmcRing {
         if (frame_alive(target)) {
           lagged_ += target - next_;
           next_ = target;
-          return std::unexpected(FastRingError::Lagged);
+          return salias::detail::unexpected(FastRingError::Lagged);
         }
       }
       lagged_ += tail - next_;
       next_ = tail;
-      return std::unexpected(FastRingError::Lagged);
+      return salias::detail::unexpected(FastRingError::Lagged);
     }
 
     const std::byte* control_;

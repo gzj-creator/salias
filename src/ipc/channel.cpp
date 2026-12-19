@@ -460,7 +460,7 @@ class ControlMapping {
   static Result<ControlMapping> create(const std::string& name) noexcept {
     const int fd = shm_detail::create_sized_shm(name, kControlSize);
     if (fd < 0) {
-      return std::unexpected(Error::PlatformFail);
+      return salias::detail::unexpected(Error::PlatformFail);
     }
     auto result = map_fd(fd);
     if (!result) static_cast<void>(::shm_unlink(name.c_str()));
@@ -477,16 +477,16 @@ class ControlMapping {
   static Result<ControlMapping> open(const std::string& name) noexcept {
     const int fd = ::shm_open(name.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
     if (fd < 0) {
-      return std::unexpected(Error::NotFound);
+      return salias::detail::unexpected(Error::NotFound);
     }
     struct stat status {};
     if (::fstat(fd, &status) != 0) {
       shm_detail::close_if_open(fd);
-      return std::unexpected(Error::PlatformFail);
+      return salias::detail::unexpected(Error::PlatformFail);
     }
     if (status.st_size != static_cast<off_t>(kControlSize)) {
       shm_detail::close_if_open(fd);
-      return std::unexpected(Error::NotFound);
+      return salias::detail::unexpected(Error::NotFound);
     }
     return map_fd(fd);
   }
@@ -523,7 +523,7 @@ class ControlMapping {
                           shm_detail::populate_mmap_flags(), fd, 0);
     if (mapped == MAP_FAILED) {
       shm_detail::close_if_open(fd);
-      return std::unexpected(Error::PlatformFail);
+      return salias::detail::unexpected(Error::PlatformFail);
     }
     return ControlMapping(static_cast<std::byte*>(mapped), kControlSize, fd);
   }
@@ -562,11 +562,11 @@ Error map_publish_error(channel::PublishError error) noexcept {
 
 Result<std::uint64_t> expiry_deadline(std::chrono::nanoseconds ttl) noexcept {
   if (ttl.count() < 0) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   const auto now = platform::monotonic_now_ns();
   if (!now) {
-    return std::unexpected(Error::PlatformFail);
+    return salias::detail::unexpected(Error::PlatformFail);
   }
   const auto duration = static_cast<std::uint64_t>(ttl.count());
   if (duration > std::numeric_limits<std::uint64_t>::max() - *now) {
@@ -592,11 +592,11 @@ Result<ring::MagicRing> map_ring_from_fd(int fd, std::size_t capacity, HugePage 
       fd, platform::MapOptions{.size = capacity, .huge = to_platform_huge_page(huge)});
   shm_detail::close_if_open(fd);
   if (!mapped) {
-    return std::unexpected(map_platform_error(mapped.error()));
+    return salias::detail::unexpected(map_platform_error(mapped.error()));
   }
   auto ring = ring::MagicRing::create(std::move(mapped).value());
   if (!ring) {
-    return std::unexpected(Error::PlatformFail);
+    return salias::detail::unexpected(Error::PlatformFail);
   }
   return std::move(ring).value();
 }
@@ -607,7 +607,7 @@ Result<ring::MagicRing> create_named_ring(const std::string& path, std::size_t c
   const bool huge = spec.backend == NamedRingBackend::Hugetlbfs;
   const int fd = huge ? shm_detail::create_sized_file(path, capacity)
                       : shm_detail::create_sized_shm(path, capacity);
-  if (fd < 0) return std::unexpected(Error::PlatformFail);
+  if (fd < 0) return salias::detail::unexpected(Error::PlatformFail);
   auto ring = map_ring_from_fd(fd, capacity, spec.huge);
   if (!ring) shm_detail::unlink_by_backend(path, huge);
   return ring;
@@ -626,7 +626,7 @@ Result<ring::MagicRing> open_named_ring(std::string_view public_name, const std:
                      ? ::open(huge_ring_path(public_name).c_str(), O_RDWR | O_CLOEXEC)
                      : ::shm_open(shm_name.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
   if (fd < 0) {
-    return std::unexpected(Error::NotFound);
+    return salias::detail::unexpected(Error::NotFound);
   }
   return map_ring_from_fd(fd, capacity, spec.huge);
 }
@@ -645,21 +645,21 @@ Result<ControlMapping> open_control_when_ready(const std::string& name) {
       NamedControl* control = mapping.control();
       for (int ready_attempt = 0; ready_attempt < 100000; ++ready_attempt) {
         const auto status = std::atomic_ref(control->ready).load(std::memory_order_acquire);
-        if (status == kRetired) return std::unexpected(Error::NotFound);
+        if (status == kRetired) return salias::detail::unexpected(Error::NotFound);
         if (status == kReady) {
           return mapping;
         }
         std::this_thread::yield();
       }
-      return std::unexpected(Error::NotFound);
+      return salias::detail::unexpected(Error::NotFound);
     }
     open_error = opened.error();
     if (open_error != Error::NotFound) {
-      return std::unexpected(open_error);
+      return salias::detail::unexpected(open_error);
     }
     std::this_thread::yield();
   }
-  return std::unexpected(open_error);
+  return salias::detail::unexpected(open_error);
 }
 
 /// @brief 按 Mode 选定底层 SharedHybridMpscChannel 的 ordering 类型的别名。
@@ -901,15 +901,15 @@ class NamedChannelState {
   Result<ConsumerRegistration> acquire_consumer() noexcept {
     NamedControl* control = control_.control();
     if (control == nullptr) {
-      return std::unexpected(Error::BadConfig);
+      return salias::detail::unexpected(Error::BadConfig);
     }
     auto gate = acquire_registration_gate(*control);
     if (!gate) {
-      return std::unexpected(gate.error());
+      return salias::detail::unexpected(gate.error());
     }
     RegistrationGateGuard gate_guard(control, *gate);
     if (!enter_registration_barrier(*control)) {
-      return std::unexpected(Error::PlatformFail);
+      return salias::detail::unexpected(Error::PlatformFail);
     }
     wait_for_claims(*control);
 
@@ -995,7 +995,7 @@ class NamedChannelState {
       state.store(active, std::memory_order_release);
       return ConsumerRegistration(this, consumer_id, active);
     }
-    return std::unexpected(Error::NoSubscriberSlots);
+    return salias::detail::unexpected(Error::NoSubscriberSlots);
   }
 
  private:
@@ -1192,12 +1192,12 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
       !valid_frame_budget(capacity, window, config.profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
           sequence_domains, window)) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
 
 #if !defined(__linux__)
   if (config.huge != HugePage::None) {
-    return std::unexpected(Error::PlatformFail);
+    return salias::detail::unexpected(Error::PlatformFail);
   }
 #endif
 
@@ -1205,7 +1205,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
   const NamedRingSpec ring_spec = named_ring_spec_for(config.huge);
   auto control_mapping = ControlMapping::create(control_name);
   if (!control_mapping) {
-    return std::unexpected(control_mapping.error());
+    return salias::detail::unexpected(control_mapping.error());
   }
 
   std::vector<ring::MagicRing> rings;
@@ -1228,7 +1228,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
       auto ring = create_named_ring(cleanup_name, capacity, ring_spec);
       if (!ring) {
         cleanup_created_names();
-        return std::unexpected(ring.error());
+        return salias::detail::unexpected(ring.error());
       }
       cleanup_names.push_back(std::move(cleanup_name));
       rings.push_back(std::move(ring).value());
@@ -1267,7 +1267,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
                                 ring_spec.backend == NamedRingBackend::Hugetlbfs);
   } catch (const std::bad_alloc&) {
     cleanup_created_names();
-    return std::unexpected(Error::OutOfMemory);
+    return salias::detail::unexpected(Error::OutOfMemory);
   }
 }
 
@@ -1282,21 +1282,21 @@ template <Mode M>
 Result<NamedChannelState<M>> connect_named_state(std::string_view name,
                                                  detail::SchemaDescriptor schema) {
   if (!shm_detail::valid_name(name)) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   const std::string control_name = control_shm_name(name);
   auto control_mapping = open_control_when_ready(control_name);
   if (!control_mapping) {
-    return std::unexpected(control_mapping.error());
+    return salias::detail::unexpected(control_mapping.error());
   }
   NamedControl* control = control_mapping->control();
   if (control->magic != kNamedMagic || control->version != kNamedVersion) {
-    return std::unexpected(Error::VersionMismatch);
+    return salias::detail::unexpected(Error::VersionMismatch);
   }
   if (control->fixed_payload_size != schema.payload_size ||
       control->schema_id != schema.schema_id || control->schema_version != schema.version ||
       control->schema_flags != (schema.typed ? 1u : 0u)) {
-    return std::unexpected(Error::SchemaMismatch);
+    return salias::detail::unexpected(Error::SchemaMismatch);
   }
   const std::uint32_t sequence_domains =
       kOrdering<M> == channel::Order::Ordered ? control->num_producers : 1;
@@ -1304,7 +1304,7 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
   // 未知协议值必须显式拒绝：否则本端可能不发 heavy fence，却与依赖它的发布端通信。
   if (control->claim_fence_protocol >
       static_cast<std::uint8_t>(platform::fence::ClaimFenceProtocol::kMembarrier)) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   if (control->mode != static_cast<std::uint32_t>(M) ||
       !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
@@ -1315,11 +1315,11 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
                           control->profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
           sequence_domains, control->publication_window)) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   const auto ring_spec = named_ring_spec_from_flags(control->flags);
   if (!ring_spec || !is_valid_huge_capacity(control->capacity, ring_spec->huge)) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
 
   std::vector<ring::MagicRing> rings;
@@ -1331,7 +1331,7 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
     const std::string public_name = ring_public_name(name, producer_id);
     auto ring = open_named_ring(public_name, shm_name, control->capacity, *ring_spec);
     if (!ring) {
-      return std::unexpected(ring.error());
+      return salias::detail::unexpected(ring.error());
     }
     ring_names.push_back(ring_cleanup_name(public_name, shm_name, *ring_spec));
     rings.push_back(std::move(ring).value());
@@ -1339,7 +1339,7 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
 
   // 同名重建必须先退役旧控制段。禁止旧控制段与新映射混用。
   if (std::atomic_ref(control->ready).load(std::memory_order_acquire) != kReady) {
-    return std::unexpected(Error::NotFound);
+    return salias::detail::unexpected(Error::NotFound);
   }
   SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
                            make_shared_control<M>(*control));
@@ -1444,14 +1444,14 @@ template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
     const Config& config, detail::SchemaDescriptor schema) {
   try {
-    if (!is_valid_huge_capacity(config.capacity, config.huge)) return std::unexpected(Error::BadConfig);
+    if (!is_valid_huge_capacity(config.capacity, config.huge)) return salias::detail::unexpected(Error::BadConfig);
     auto named = ChannelTraits<M>::create(config, schema);
     if (!named) {
-      return std::unexpected(named.error());
+      return salias::detail::unexpected(named.error());
     }
     return Channel(std::make_shared<ChannelState<M>>(std::move(named).value()));
   } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory);
+    return salias::detail::unexpected(Error::OutOfMemory);
   }
 }
 
@@ -1470,11 +1470,11 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::connect_with_schema(
   try {
     auto named = ChannelTraits<M>::connect(name, schema);
     if (!named) {
-      return std::unexpected(named.error());
+      return salias::detail::unexpected(named.error());
     }
     return Channel(std::make_shared<ChannelState<M>>(std::move(named).value()));
   } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory);
+    return salias::detail::unexpected(Error::OutOfMemory);
   }
 }
 
@@ -1482,13 +1482,13 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::connect_with_schema(
 /// @return 发布槽独占失败和内存分配失败均在取得端点时报告。
 template <Mode M>
 Result<Publisher<M>> Channel<M, RawPayloadSchema>::publisher() noexcept {
-  if (!state_) return std::unexpected(Error::BadConfig);
+  if (!state_) return salias::detail::unexpected(Error::BadConfig);
   try {
     auto endpoint = std::make_shared<PublisherEndpoint<M>>(state_);
-    if (endpoint->producer_id == kInvalidEndpoint) return std::unexpected(Error::NoPublisherSlots);
+    if (endpoint->producer_id == kInvalidEndpoint) return salias::detail::unexpected(Error::NoPublisherSlots);
     return Publisher<M>(std::move(endpoint));
   } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory);
+    return salias::detail::unexpected(Error::OutOfMemory);
   }
 }
 
@@ -1516,17 +1516,17 @@ std::size_t Channel<M, RawPayloadSchema>::publication_window() const noexcept {
 template <Mode M>
 Result<Subscriber<M>> Channel<M, RawPayloadSchema>::subscriber() noexcept {
   if (state_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   try {
     auto registration = state_->channel.acquire_consumer();
     if (!registration) {
-      return std::unexpected(registration.error());
+      return salias::detail::unexpected(registration.error());
     }
     return Subscriber<M>(
         std::make_shared<SubscriberEndpoint<M>>(state_, std::move(registration).value()));
   } catch (const std::bad_alloc&) {
-    return std::unexpected(Error::OutOfMemory);
+    return salias::detail::unexpected(Error::OutOfMemory);
   }
 }
 
@@ -1587,7 +1587,7 @@ template <Mode M>
 Result<void> Publisher<M, RawPayloadSchema>::commit(
     PublishClaim<M, RawPayloadSchema>&& claim) noexcept {
   if (claim.committed_ || !endpoint_ || claim.owner_ != endpoint_.get()) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   endpoint_->tx.commit(claim.claim_);
   claim.mark_committed();
@@ -1604,13 +1604,13 @@ template <Mode M>
 Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim(
     std::size_t payload_len) noexcept {
   if (endpoint_ == nullptr || payload_len > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(payload_len > std::numeric_limits<std::uint32_t>::max()
+    return salias::detail::unexpected(payload_len > std::numeric_limits<std::uint32_t>::max()
                                ? Error::MessageTooLarge
                                : Error::BadConfig);
   }
   auto claim = endpoint_->tx.claim(static_cast<std::uint32_t>(payload_len));
   if (!claim) {
-    return std::unexpected(map_publish_error(claim.error()));
+    return salias::detail::unexpected(map_publish_error(claim.error()));
   }
   return PublishClaim<M>(endpoint_.get(), claim.value());
 }
@@ -1619,17 +1619,17 @@ template <Mode M>
 Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim_for(
     std::size_t payload_len, std::chrono::nanoseconds ttl) noexcept {
   if (endpoint_ == nullptr || payload_len > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(payload_len > std::numeric_limits<std::uint32_t>::max()
+    return salias::detail::unexpected(payload_len > std::numeric_limits<std::uint32_t>::max()
                                ? Error::MessageTooLarge
                                : Error::BadConfig);
   }
   auto deadline = expiry_deadline(ttl);
   if (!deadline) {
-    return std::unexpected(deadline.error());
+    return salias::detail::unexpected(deadline.error());
   }
   auto claim = endpoint_->tx.claim(static_cast<std::uint32_t>(payload_len), *deadline, true);
   if (!claim) {
-    return std::unexpected(map_publish_error(claim.error()));
+    return salias::detail::unexpected(map_publish_error(claim.error()));
   }
   return PublishClaim<M>(endpoint_.get(), claim.value());
 }
@@ -1641,11 +1641,11 @@ Result<PublishClaim<M>> Publisher<M, RawPayloadSchema>::try_claim_for(
 template <Mode M>
 Result<void> Publisher<M, RawPayloadSchema>::send(std::span<const std::byte> payload) noexcept {
   if (endpoint_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   auto result = endpoint_->tx.send(payload);
   if (!result) {
-    return std::unexpected(map_publish_error(result.error()));
+    return salias::detail::unexpected(map_publish_error(result.error()));
   }
   return {};
 }
@@ -1654,18 +1654,18 @@ template <Mode M>
 Result<void> Publisher<M, RawPayloadSchema>::send_for(std::span<const std::byte> payload,
                                                        std::chrono::nanoseconds ttl) noexcept {
   if (endpoint_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   if (payload.size() > std::numeric_limits<std::uint32_t>::max()) {
-    return std::unexpected(Error::MessageTooLarge);
+    return salias::detail::unexpected(Error::MessageTooLarge);
   }
   auto deadline = expiry_deadline(ttl);
   if (!deadline) {
-    return std::unexpected(deadline.error());
+    return salias::detail::unexpected(deadline.error());
   }
   auto result = endpoint_->tx.send(payload, *deadline, true);
   if (!result) {
-    return std::unexpected(map_publish_error(result.error()));
+    return salias::detail::unexpected(map_publish_error(result.error()));
   }
   return {};
 }
@@ -1680,7 +1680,7 @@ template <Mode M>
 Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_for(
     std::span<const std::span<const std::byte>> payloads, std::chrono::nanoseconds ttl) noexcept {
   auto deadline = expiry_deadline(ttl);
-  if (!deadline) return std::unexpected(deadline.error());
+  if (!deadline) return salias::detail::unexpected(deadline.error());
   return send_batch_impl(payloads, *deadline);
 }
 
@@ -1689,13 +1689,13 @@ template <Mode M>
 Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
     std::span<const std::span<const std::byte>> payloads,
     std::optional<std::uint64_t> deadline) noexcept {
-  if (!endpoint_) return std::unexpected(Error::BadConfig);
+  if (!endpoint_) return salias::detail::unexpected(Error::BadConfig);
   if (payloads.empty()) return 0;
 
   const auto size = payloads.front().size();
   bool uniform = true;
   for (const auto payload : payloads) {
-    if (!std::in_range<std::uint32_t>(payload.size())) return std::unexpected(Error::MessageTooLarge);
+    if (!std::in_range<std::uint32_t>(payload.size())) return salias::detail::unexpected(Error::MessageTooLarge);
     uniform = uniform && payload.size() == size;
   }
 
@@ -1705,7 +1705,7 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
     for (const auto payload : payloads) {
       auto result = tx.send(payload, deadline.value_or(0), deadline.has_value());
       if (!result) {
-        if (published == 0) return std::unexpected(map_publish_error(result.error()));
+        if (published == 0) return salias::detail::unexpected(map_publish_error(result.error()));
         break;
       }
       ++published;
@@ -1716,7 +1716,7 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
   const auto limit = std::min<std::size_t>(payloads.size(), std::numeric_limits<std::uint32_t>::max());
   auto batch = tx.claim_batch(static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(limit),
                               deadline.value_or(0), deadline.has_value());
-  if (!batch) return std::unexpected(map_publish_error(batch.error()));
+  if (!batch) return salias::detail::unexpected(map_publish_error(batch.error()));
   const auto header = frame::kHeaderSize + (deadline ? sizeof(std::uint64_t) : 0);
   if (size != 0) {
     for (std::size_t i = 0; i < batch->frame_count; ++i) {
@@ -1751,11 +1751,11 @@ std::optional<Message> Subscriber<M, RawPayloadSchema>::try_recv() noexcept {
 template <Mode M>
 Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::receive_checked() noexcept {
   if (endpoint_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   auto received = endpoint_->rx.try_recv_checked();
   if (!received) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   return *received;
 }
@@ -1764,11 +1764,11 @@ template <Mode M>
 Result<std::optional<Message>> Subscriber<M, RawPayloadSchema>::try_recv_checked_fixed(
     std::uint32_t payload_size) noexcept {
   if (endpoint_ == nullptr) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   auto received = endpoint_->rx.template try_recv_checked_payload<true>(payload_size);
   if (!received) {
-    return std::unexpected(Error::BadConfig);
+    return salias::detail::unexpected(Error::BadConfig);
   }
   return *received;
 }

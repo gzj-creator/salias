@@ -81,7 +81,7 @@ class Subscriber<M, RawPayloadSchema> {
   Result<std::optional<T>> try_recv_copy() noexcept {
     auto received = receive_checked();
     if (!received) {
-      return std::unexpected(received.error());
+      return salias::detail::unexpected(received.error());
     }
     if (!*received) {
       return std::optional<T>{};
@@ -112,7 +112,7 @@ class Subscriber<M, RawPayloadSchema> {
   template <detail::WireMessage T>
   Result<T> recv_copy() noexcept {
     if (!valid()) {
-      return std::unexpected(Error::BadConfig);
+      return salias::detail::unexpected(Error::BadConfig);
     }
 
     const Message message = recv();
@@ -168,7 +168,7 @@ class Subscriber<M, RawPayloadSchema> {
   Result<T> copy_received(const Message& message) noexcept {
     if (message.payload.size() != sizeof(T)) {
       release(message);
-      return std::unexpected(Error::PayloadSizeMismatch);
+      return salias::detail::unexpected(Error::PayloadSizeMismatch);
     }
 
     const T value = detail::copy_from_bytes<T>(message.payload);
@@ -249,7 +249,7 @@ class Subscriber<M, Schema> {
   Result<std::optional<T>> try_recv_copy() noexcept {
     auto received = subscriber_.try_recv_checked_fixed(sizeof(T));
     if (!received) {
-      return std::unexpected(received.error());
+      return salias::detail::unexpected(received.error());
     }
     if (!*received) {
       return std::optional<T>{};
@@ -262,7 +262,7 @@ class Subscriber<M, Schema> {
 
   Result<T> recv_copy() noexcept {
     if (!subscriber_.valid()) {
-      return std::unexpected(Error::BadConfig);
+      return salias::detail::unexpected(Error::BadConfig);
     }
     const Message message = subscriber_.recv_fixed(sizeof(T));
     const T value = detail::copy_from_bytes<T>(message.payload);

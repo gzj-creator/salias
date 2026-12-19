@@ -3,7 +3,7 @@
  * @brief 平台层错误码定义。
  * @details 本文件位于 salias 分层架构的 L0 平台层，集中定义 mmap/memfd_create/
  * huge page 等系统调用失败时返回的强类型错误码。上层（L1 ring、L5 channel 等）
- * 通过 std::expected<Mapping, PlatformError> 携带这些错误码，从而避免异常开销，
+ * 通过 salias::detail::Expected<Mapping, PlatformError> 携带这些错误码，从而避免异常开销，
  * 保持无锁热路径上的确定性。错误码为 scoped enum（enum class），零值表示成功。
  */
 #pragma once
