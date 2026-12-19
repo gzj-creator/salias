@@ -11,6 +11,7 @@
 
 #define SALIAS_DETAIL_BOTH_BRIDGE_IN_PROGRESS 1
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -83,10 +84,18 @@ class VarEgressEngine {
     UdpConfig eff = udp_cfg;
     eff.num_producers = 1;
     eff.producer_id = 0;
-    if (eff.fanout == UdpFanout::Unicast) eff.num_consumers = 1;
+    const bool multi_remote = (eff.fanout != UdpFanout::Unicast) ||
+                              !eff.unicast_peers.empty() || (eff.num_consumers > 1);
+    if (multi_remote && eff.num_consumers < 2) {
+      eff.num_consumers = static_cast<std::uint16_t>(
+          std::max<std::size_t>(64u, eff.unicast_peers.size()));
+    } else if (!multi_remote) {
+      eff.num_consumers = 1;
+    }
 
+    const Mode wire_mode = multi_remote ? Mode::FifoSpmc : Mode::FifoSpsc;
     auto udp_state =
-        detail::udp::open_var_udp_channel(kWireMode, eff, schema, /*is_connect=*/true);
+        detail::udp::open_var_udp_channel(wire_mode, eff, schema, /*is_connect=*/true);
     if (!udp_state) return unexpected(udp_state.error());
     auto pub_bind = detail::udp::open_var_udp_publisher(*udp_state, 0);
     if (!pub_bind) return unexpected(pub_bind.error());
@@ -210,8 +219,11 @@ class VarIngressEngine {
   static Result<std::shared_ptr<VarIngressEngine>> create(
       ShmPub shm_pub, const UdpConfig& udp_cfg, SchemaDescriptor schema,
       BothBackpressurePolicy bp_policy) {
+    UdpConfig eff = udp_cfg;
+    eff.num_consumers = 1;
+    const Mode wire_mode = (eff.num_producers > 1) ? Mode::FifoMpsc : Mode::FifoSpsc;
     auto udp_state =
-        detail::udp::open_var_udp_channel(kWireMode, udp_cfg, schema, /*is_connect=*/false);
+        detail::udp::open_var_udp_channel(wire_mode, eff, schema, /*is_connect=*/false);
     if (!udp_state) return unexpected(udp_state.error());
     auto sub_bind = detail::udp::open_var_udp_subscriber(*udp_state, 0);
     if (!sub_bind) return unexpected(sub_bind.error());
@@ -359,7 +371,7 @@ class FixedEgressEngine {
   static constexpr std::size_t kSlots = ShmFixedChannel::capacity_slots();
   using ShmSub = typename ShmFixedChannel::Subscriber;
   using UdpFixedChan =
-      FixedChannel<FixedTopology::Spsc, Schema, kSlots, 1, 1, Transport::Udp>;
+      FixedChannel<FixedTopology::Spmc, Schema, kSlots, 1, 64, Transport::Udp>;
   using UdpPub = typename UdpFixedChan::Publisher;
 
   static Result<std::shared_ptr<FixedEgressEngine>> create(
@@ -367,7 +379,10 @@ class FixedEgressEngine {
     UdpConfig eff = udp_cfg;
     eff.num_producers = 1;
     eff.producer_id = 0;
-    if (eff.fanout == UdpFanout::Unicast) eff.num_consumers = 1;
+    if (eff.fanout != UdpFanout::Unicast && eff.num_consumers < 2) {
+      eff.num_consumers = static_cast<std::uint16_t>(
+          std::max<std::size_t>(64u, eff.unicast_peers.size()));
+    }
 
     auto udp_ch = UdpFixedChan::connect(eff);
     if (!udp_ch) return unexpected(udp_ch.error());
@@ -579,11 +594,18 @@ class UdpEgressBridge {
       if (!eng) return unexpected(eng.error());
       return finish(std::move(*shm_ch), std::move(*eng), drive_mode, wait_policy, cpu_index);
     } else {
-      using UdpChan = Channel<Mode::FifoSpsc, Schema, Transport::Udp>;
+      using UdpChan = Channel<Mode::FifoSpmc, Schema, Transport::Udp>;
       UdpConfig eff = udp_cfg;
       eff.num_producers = 1;
       eff.producer_id = 0;
-      if (eff.fanout == UdpFanout::Unicast) eff.num_consumers = 1;
+      const bool multi_remote = (eff.fanout != UdpFanout::Unicast) ||
+                                !eff.unicast_peers.empty() || (eff.num_consumers > 1);
+      if (multi_remote && eff.num_consumers < 2) {
+        eff.num_consumers = static_cast<std::uint16_t>(
+            std::max<std::size_t>(64u, eff.unicast_peers.size()));
+      } else if (!multi_remote) {
+        eff.num_consumers = 1;
+      }
       auto udp_ch = UdpChan::connect(eff);
       if (!udp_ch) return unexpected(udp_ch.error());
       auto udp_pub = udp_ch->publisher();
@@ -619,8 +641,8 @@ class UdpEgressBridge {
  private:
   struct TypedEngine {
     using ShmSub = Subscriber<M, Schema, Transport::Ipc>;
-    using UdpChan = Channel<Mode::FifoSpsc, Schema, Transport::Udp>;
-    using UdpPub = Publisher<Mode::FifoSpsc, Schema, Transport::Udp>;
+    using UdpChan = Channel<Mode::FifoSpmc, Schema, Transport::Udp>;
+    using UdpPub = Publisher<Mode::FifoSpmc, Schema, Transport::Udp>;
 
     ShmSub shm_sub;
     UdpChan udp_ch;
@@ -735,7 +757,9 @@ class UdpIngressBridge {
       return finish(std::move(*shm_ch), std::move(*eng), drive_mode, wait_policy, cpu_index);
     } else {
       using UdpChan = Channel<Mode::FifoSpsc, Schema, Transport::Udp>;
-      auto udp_ch = UdpChan::create(udp_cfg);
+      UdpConfig eff = udp_cfg;
+      eff.num_consumers = 1;
+      auto udp_ch = UdpChan::create(eff);
       if (!udp_ch) return unexpected(udp_ch.error());
       auto udp_sub = udp_ch->subscriber();
       if (!udp_sub) return unexpected(udp_sub.error());

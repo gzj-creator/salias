@@ -13,6 +13,7 @@
 #include "common/platform/mapping.hpp"
 #include "common/ring/magic_ring.hpp"
 #include "udp/udp_socket.hpp"
+#include "udp/udp_spmc_engine.hpp"
 #include "udp/udp_spsc_engine.hpp"
 
 namespace salias::detail::udp {
@@ -60,7 +61,28 @@ Result<void> validate_common_udp_config(const UdpConfig& cfg, bool is_single_pro
     auto peer_ep = salias::udp::parse_ipv4_endpoint(cfg.peer, /*allow_zero_port=*/true);
     if (!peer_ep) return salias::unexpected(peer_ep.error());
   }
+  for (const auto& up : cfg.unicast_peers) {
+    auto parsed = salias::udp::parse_ipv4_endpoint(up, /*allow_zero_port=*/false);
+    if (!parsed) return salias::unexpected(parsed.error());
+  }
+  if (cfg.fanout == UdpFanout::Multicast) {
+    auto group_ep = salias::udp::parse_ipv4_endpoint(cfg.peer, /*allow_zero_port=*/false);
+    if (!group_ep || !salias::udp::is_multicast_ipv4(*group_ep)) {
+      return salias::unexpected(Error::BadConfig);
+    }
+  }
   return {};
+}
+
+Result<std::vector<salias::udp::Ipv4Endpoint>> parse_unicast_peers(const UdpConfig& cfg) {
+  std::vector<salias::udp::Ipv4Endpoint> out;
+  out.reserve(cfg.unicast_peers.size());
+  for (const auto& ep : cfg.unicast_peers) {
+    auto parsed = salias::udp::parse_ipv4_endpoint(ep, /*allow_zero_port=*/false);
+    if (!parsed) return salias::unexpected(parsed.error());
+    out.push_back(*parsed);
+  }
+  return out;
 }
 
 struct DoubleMappedBuffer {
@@ -120,13 +142,34 @@ Result<std::pair<salias::udp::UdpSocket, salias::udp::Ipv4Endpoint>> open_endpoi
 
 }  // namespace
 
+struct TxCoreHolder {
+  std::unique_ptr<salias::udp::UdpSingleStreamTxCore> spsc;
+  std::unique_ptr<salias::udp::UdpSpmcTxCore> spmc;
+
+  explicit TxCoreHolder(std::unique_ptr<salias::udp::UdpSingleStreamTxCore> p) noexcept
+      : spsc(std::move(p)) {}
+  explicit TxCoreHolder(std::unique_ptr<salias::udp::UdpSpmcTxCore> p) noexcept
+      : spmc(std::move(p)) {}
+
+  template <class Fn>
+  decltype(auto) dispatch(Fn&& fn) noexcept {
+    if (spsc) return fn(*spsc);
+    return fn(*spmc);
+  }
+  template <class Fn>
+  decltype(auto) dispatch(Fn&& fn) const noexcept {
+    if (spsc) return fn(*spsc);
+    return fn(*spmc);
+  }
+};
+
 struct UdpVarTxImpl {
   UdpVarTxRing ring;
-  salias::udp::UdpSingleStreamTxCore engine;
+  TxCoreHolder engine;
 
-  UdpVarTxImpl(UdpVarTxRing r, salias::udp::UdpSingleStreamTxCore e) noexcept
+  UdpVarTxImpl(UdpVarTxRing r, TxCoreHolder e) noexcept
       : ring(std::move(r)), engine(std::move(e)) {
-    engine.bind_var_ring(&ring);
+    engine.dispatch([this](auto& core) noexcept { core.bind_var_ring(&ring); });
   }
 };
 
@@ -151,13 +194,14 @@ struct UdpVarChannelImpl {
   std::mutex mu;
   salias::udp::UdpSocket prebound_sock;
   EndpointAddress cached_local{};
+  std::atomic<std::uint32_t> active_remote_consumers{0};
   std::vector<bool> pub_claimed;
   std::vector<bool> sub_claimed;
 };
 
 struct UdpFixedTxImpl {
-  salias::udp::UdpSingleStreamTxCore engine;
-  explicit UdpFixedTxImpl(salias::udp::UdpSingleStreamTxCore e) noexcept : engine(std::move(e)) {}
+  TxCoreHolder engine;
+  explicit UdpFixedTxImpl(TxCoreHolder e) noexcept : engine(std::move(e)) {}
 };
 
 struct UdpFixedRxImpl {
@@ -177,6 +221,7 @@ struct UdpFixedChannelImpl {
   std::mutex mu;
   salias::udp::UdpSocket prebound_sock;
   EndpointAddress cached_local{};
+  std::atomic<std::uint32_t> active_remote_consumers{0};
   std::vector<bool> pub_claimed;
   std::vector<bool> sub_claimed;
 };
@@ -244,7 +289,7 @@ std::size_t var_udp_publication_window(const UdpVarChannelImpl* ch) noexcept {
   return ch ? ch->ring_bytes : 0u;
 }
 std::uint32_t var_udp_connected_consumers(const UdpVarChannelImpl* ch) noexcept {
-  return ch ? 1u : 0u;
+  return ch ? ch->active_remote_consumers.load(std::memory_order_relaxed) : 0u;
 }
 
 Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelImpl>& ch,
@@ -252,8 +297,25 @@ Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelI
   if (!ch) return salias::unexpected(Error::BadConfig);
   try {
     std::lock_guard<std::mutex> lock(ch->mu);
-    const std::size_t idx =
-        (producer_index == 0 && ch->config.producer_id > 0) ? ch->config.producer_id : producer_index;
+    std::size_t idx = producer_index;
+    if (idx == ~std::size_t{0}) {
+      if (ch->config.producer_id < ch->pub_claimed.size() &&
+          !ch->pub_claimed[ch->config.producer_id]) {
+        idx = ch->config.producer_id;
+      } else {
+        idx = ch->pub_claimed.size();
+        for (std::size_t i = 0; i < ch->pub_claimed.size(); ++i) {
+          if (!ch->pub_claimed[i]) {
+            idx = i;
+            break;
+          }
+        }
+        if (idx >= ch->pub_claimed.size()) return salias::unexpected(Error::NoPublisherSlots);
+      }
+    } else if (idx == 0 && ch->config.producer_id > 0 && ch->config.producer_id < ch->pub_claimed.size() &&
+               !ch->pub_claimed[ch->config.producer_id]) {
+      idx = ch->config.producer_id;
+    }
     if (idx >= ch->pub_claimed.size()) return salias::unexpected(Error::BadConfig);
     if (ch->pub_claimed[idx]) return salias::unexpected(Error::NoPublisherSlots);
 
@@ -288,20 +350,35 @@ Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelI
     if (!dm) return salias::unexpected(dm.error());
 
     UdpVarTxRing tx_ring(dm->first, dm->second, ch->ring_bytes, static_cast<std::uint16_t>(idx));
-    salias::udp::UdpSingleStreamTxCore core(
-        ch->config, ch->schema,
-        salias::udp::encode_wire_family_mode(false, static_cast<std::uint8_t>(ch->mode)),
-        /*is_fixed=*/false, /*unit_bytes=*/1u, ch->ring_bytes, std::move(sock), peer_ep,
-        static_cast<std::uint16_t>(idx));
+    const bool use_spmc = (ch->config.fanout != UdpFanout::Unicast) ||
+                          !ch->config.unicast_peers.empty() || (ch->config.num_consumers > 1);
+    const std::uint32_t wire_mode =
+        salias::udp::encode_wire_family_mode(false, static_cast<std::uint8_t>(ch->mode));
 
-    auto tx_impl = std::make_shared<UdpVarTxImpl>(std::move(tx_ring), std::move(core));
-    tx_impl->engine.send_initial_hello();
+    std::shared_ptr<UdpVarTxImpl> tx_impl;
+    if (!use_spmc) {
+      auto core = std::make_unique<salias::udp::UdpSingleStreamTxCore>(
+          ch->config, ch->schema, wire_mode, /*is_fixed=*/false, /*unit_bytes=*/1u, ch->ring_bytes,
+          std::move(sock), peer_ep, static_cast<std::uint16_t>(idx), &ch->active_remote_consumers);
+      tx_impl = std::make_shared<UdpVarTxImpl>(std::move(tx_ring), TxCoreHolder(std::move(core)));
+    } else {
+      auto peers = parse_unicast_peers(ch->config);
+      if (!peers) return salias::unexpected(peers.error());
+      auto core = std::make_unique<salias::udp::UdpSpmcTxCore>(
+          ch->config, ch->schema, wire_mode, /*is_fixed=*/false, /*unit_bytes=*/1u, ch->ring_bytes,
+          std::move(sock), peer_ep, *peers, static_cast<std::uint16_t>(idx),
+          &ch->active_remote_consumers);
+      tx_impl = std::make_shared<UdpVarTxImpl>(std::move(tx_ring), TxCoreHolder(std::move(core)));
+    }
+
+    tx_impl->engine.dispatch([](auto& core) noexcept { core.send_initial_hello(); });
     ch->pub_claimed[idx] = true;
 
     VarTxBinding out{};
     out.handle = tx_impl;
     out.ring = &tx_impl->ring;
-    out.max_payload_bytes = tx_impl->engine.max_payload_bytes();
+    out.max_payload_bytes =
+        tx_impl->engine.dispatch([](const auto& core) noexcept { return core.max_payload_bytes(); });
     out.profile = ch->config.profile;
     return out;
   } catch (const std::bad_alloc&) {
@@ -311,20 +388,23 @@ Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelI
 
 Result<void> step_var_udp_tx(UdpVarTxImpl* tx, bool flush_now) noexcept {
   if (!tx) return salias::unexpected(Error::BadConfig);
-  return tx->engine.step(flush_now);
+  return tx->engine.dispatch([flush_now](auto& core) noexcept { return core.step(flush_now); });
 }
 Error var_udp_tx_sticky_error(const UdpVarTxImpl* tx) noexcept {
-  return tx ? tx->engine.sticky_error() : Error::BadConfig;
+  if (!tx) return Error::BadConfig;
+  return tx->engine.dispatch([](const auto& core) noexcept { return core.sticky_error(); });
 }
 int var_udp_tx_native_handle(const UdpVarTxImpl* tx) noexcept {
-  return tx ? tx->engine.native_handle() : -1;
+  if (!tx) return -1;
+  return tx->engine.dispatch([](const auto& core) noexcept { return core.native_handle(); });
 }
 std::chrono::nanoseconds var_udp_tx_next_timeout(const UdpVarTxImpl* tx) noexcept {
-  return tx ? tx->engine.next_timeout() : std::chrono::nanoseconds::zero();
+  if (!tx) return std::chrono::nanoseconds::zero();
+  return tx->engine.dispatch([](const auto& core) noexcept { return core.next_timeout(); });
 }
 Result<void> var_udp_tx_wait_ready(UdpVarTxImpl* tx, std::chrono::milliseconds timeout) noexcept {
   if (!tx) return salias::unexpected(Error::BadConfig);
-  return tx->engine.wait_ready(timeout);
+  return tx->engine.dispatch([timeout](auto& core) noexcept { return core.wait_ready(timeout); });
 }
 
 Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannelImpl>& ch,
@@ -332,8 +412,19 @@ Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannel
   if (!ch) return salias::unexpected(Error::BadConfig);
   try {
     std::lock_guard<std::mutex> lock(ch->mu);
-    if (consumer_index >= ch->sub_claimed.size()) return salias::unexpected(Error::BadConfig);
-    if (ch->sub_claimed[consumer_index]) return salias::unexpected(Error::NoSubscriberSlots);
+    std::size_t idx = consumer_index;
+    if (idx == ~std::size_t{0}) {
+      idx = ch->sub_claimed.size();
+      for (std::size_t i = 0; i < ch->sub_claimed.size(); ++i) {
+        if (!ch->sub_claimed[i]) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx >= ch->sub_claimed.size()) return salias::unexpected(Error::NoSubscriberSlots);
+    }
+    if (idx >= ch->sub_claimed.size()) return salias::unexpected(Error::BadConfig);
+    if (ch->sub_claimed[idx]) return salias::unexpected(Error::NoSubscriberSlots);
 
     salias::udp::UdpSocket sock;
     salias::udp::Ipv4Endpoint peer_ep{};
@@ -351,11 +442,15 @@ Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannel
         }
       }
     } else {
-      auto opened = open_endpoint_socket(ch->config, /*is_tx=*/false, single_stream);
+      UdpConfig sub_cfg = ch->config;
+      if (idx > 0 && sub_cfg.fanout != UdpFanout::Multicast && sub_cfg.local.port != 0) {
+        sub_cfg.local.port = 0;
+      }
+      auto opened = open_endpoint_socket(sub_cfg, /*is_tx=*/false, single_stream);
       if (!opened) return salias::unexpected(opened.error());
       sock = std::move(opened->first);
       peer_ep = opened->second;
-      ch->cached_local = sock.local_endpoint();
+      if (ch->cached_local.port == 0) ch->cached_local = sock.local_endpoint();
     }
 
     const std::size_t num_lanes = ch->config.num_producers;
@@ -374,7 +469,7 @@ Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannel
         ch->config.fanout == UdpFanout::Multicast);
 
     auto rx_impl = std::make_shared<UdpVarRxImpl>(std::move(lanes), std::move(core));
-    ch->sub_claimed[consumer_index] = true;
+    ch->sub_claimed[idx] = true;
 
     VarRxBinding out{};
     out.handle = rx_impl;
@@ -465,7 +560,7 @@ EndpointAddress fixed_udp_local_endpoint(const UdpFixedChannelImpl* ch) noexcept
   return ch ? ch->cached_local : EndpointAddress{};
 }
 std::uint32_t fixed_udp_connected_consumers(const UdpFixedChannelImpl* ch) noexcept {
-  return ch ? 1u : 0u;
+  return ch ? ch->active_remote_consumers.load(std::memory_order_relaxed) : 0u;
 }
 
 Result<std::shared_ptr<UdpFixedTxImpl>> open_fixed_udp_publisher(
@@ -501,14 +596,30 @@ Result<std::shared_ptr<UdpFixedTxImpl>> open_fixed_udp_publisher(
       if (ch->cached_local.port == 0) ch->cached_local = sock.local_endpoint();
     }
 
-    salias::udp::UdpSingleStreamTxCore core(
-        ch->config, ch->schema, salias::udp::encode_wire_family_mode(true, ch->topology),
-        /*is_fixed=*/true, ring_ops.payload_size, ch->capacity_slots, std::move(sock), peer_ep,
-        static_cast<std::uint16_t>(producer_index));
-    core.bind_fixed_ring(ring_ops);
+    const bool use_spmc =
+        (ch->config.fanout != UdpFanout::Unicast) || !ch->config.unicast_peers.empty();
+    const std::uint32_t wire_mode = salias::udp::encode_wire_family_mode(true, ch->topology);
 
-    auto tx = std::make_shared<UdpFixedTxImpl>(std::move(core));
-    tx->engine.send_initial_hello();
+    std::shared_ptr<UdpFixedTxImpl> tx;
+    if (!use_spmc) {
+      auto core = std::make_unique<salias::udp::UdpSingleStreamTxCore>(
+          ch->config, ch->schema, wire_mode, /*is_fixed=*/true, ring_ops.payload_size,
+          ch->capacity_slots, std::move(sock), peer_ep,
+          static_cast<std::uint16_t>(producer_index), &ch->active_remote_consumers);
+      core->bind_fixed_ring(ring_ops);
+      tx = std::make_shared<UdpFixedTxImpl>(TxCoreHolder(std::move(core)));
+    } else {
+      auto peers = parse_unicast_peers(ch->config);
+      if (!peers) return salias::unexpected(peers.error());
+      auto core = std::make_unique<salias::udp::UdpSpmcTxCore>(
+          ch->config, ch->schema, wire_mode, /*is_fixed=*/true, ring_ops.payload_size,
+          ch->capacity_slots, std::move(sock), peer_ep, *peers,
+          static_cast<std::uint16_t>(producer_index), &ch->active_remote_consumers);
+      core->bind_fixed_ring(ring_ops);
+      tx = std::make_shared<UdpFixedTxImpl>(TxCoreHolder(std::move(core)));
+    }
+
+    tx->engine.dispatch([](auto& core) noexcept { core.send_initial_hello(); });
     ch->pub_claimed[producer_index] = true;
     return tx;
   } catch (const std::bad_alloc&) {
@@ -517,24 +628,29 @@ Result<std::shared_ptr<UdpFixedTxImpl>> open_fixed_udp_publisher(
 }
 
 void rebind_fixed_udp_tx_ring(UdpFixedTxImpl* tx, void* ring_ctx) noexcept {
-  if (tx) tx->engine.rebind_fixed_ctx(ring_ctx);
+  if (tx) {
+    tx->engine.dispatch([ring_ctx](auto& core) noexcept { core.rebind_fixed_ctx(ring_ctx); });
+  }
 }
 Result<void> step_fixed_udp_tx(UdpFixedTxImpl* tx, bool flush_now) noexcept {
   if (!tx) return salias::unexpected(Error::BadConfig);
-  return tx->engine.step(flush_now);
+  return tx->engine.dispatch([flush_now](auto& core) noexcept { return core.step(flush_now); });
 }
 Error fixed_udp_tx_sticky_error(const UdpFixedTxImpl* tx) noexcept {
-  return tx ? tx->engine.sticky_error() : Error::BadConfig;
+  if (!tx) return Error::BadConfig;
+  return tx->engine.dispatch([](const auto& core) noexcept { return core.sticky_error(); });
 }
 int fixed_udp_tx_native_handle(const UdpFixedTxImpl* tx) noexcept {
-  return tx ? tx->engine.native_handle() : -1;
+  if (!tx) return -1;
+  return tx->engine.dispatch([](const auto& core) noexcept { return core.native_handle(); });
 }
 std::chrono::nanoseconds fixed_udp_tx_next_timeout(const UdpFixedTxImpl* tx) noexcept {
-  return tx ? tx->engine.next_timeout() : std::chrono::nanoseconds::zero();
+  if (!tx) return std::chrono::nanoseconds::zero();
+  return tx->engine.dispatch([](const auto& core) noexcept { return core.next_timeout(); });
 }
 Result<void> fixed_udp_tx_wait_ready(UdpFixedTxImpl* tx, std::chrono::milliseconds timeout) noexcept {
   if (!tx) return salias::unexpected(Error::BadConfig);
-  return tx->engine.wait_ready(timeout);
+  return tx->engine.dispatch([timeout](auto& core) noexcept { return core.wait_ready(timeout); });
 }
 
 Result<std::shared_ptr<UdpFixedRxImpl>> open_fixed_udp_subscriber(
@@ -563,11 +679,15 @@ Result<std::shared_ptr<UdpFixedRxImpl>> open_fixed_udp_subscriber(
         }
       }
     } else {
-      auto opened = open_endpoint_socket(ch->config, /*is_tx=*/false, single_stream);
+      UdpConfig sub_cfg = ch->config;
+      if (consumer_index > 0 && sub_cfg.fanout != UdpFanout::Multicast && sub_cfg.local.port != 0) {
+        sub_cfg.local.port = 0;
+      }
+      auto opened = open_endpoint_socket(sub_cfg, /*is_tx=*/false, single_stream);
       if (!opened) return salias::unexpected(opened.error());
       sock = std::move(opened->first);
       peer_ep = opened->second;
-      ch->cached_local = sock.local_endpoint();
+      if (ch->cached_local.port == 0) ch->cached_local = sock.local_endpoint();
     }
 
     salias::udp::UdpStreamRxCore core(

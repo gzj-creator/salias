@@ -61,14 +61,14 @@ class Channel<M, RawPayloadSchema, Transport::Udp> {
   Channel& operator=(const Channel&) = default;
 
   [[nodiscard]] Result<Publisher<M, RawPayloadSchema, Transport::Udp>> publisher(
-      std::size_t index = 0) noexcept {
+      std::size_t index = ~std::size_t{0}) noexcept {
     auto binding = detail::udp::open_var_udp_publisher(state_, index);
     if (!binding) return unexpected(binding.error());
     return Publisher<M, RawPayloadSchema, Transport::Udp>(std::move(*binding));
   }
 
   [[nodiscard]] Result<Subscriber<M, RawPayloadSchema, Transport::Udp>> subscriber(
-      std::size_t index = 0) noexcept {
+      std::size_t index = ~std::size_t{0}) noexcept {
     auto binding = detail::udp::open_var_udp_subscriber(state_, index);
     if (!binding) return unexpected(binding.error());
     return Subscriber<M, RawPayloadSchema, Transport::Udp>(std::move(*binding));
@@ -132,14 +132,14 @@ class Channel<M, Schema, Transport::Udp> {
   Channel& operator=(const Channel&) = default;
 
   [[nodiscard]] Result<Publisher<M, Schema, Transport::Udp>> publisher(
-      std::size_t index = 0) noexcept {
+      std::size_t index = ~std::size_t{0}) noexcept {
     auto raw = channel_.publisher(index);
     if (!raw) return unexpected(raw.error());
     return Publisher<M, Schema, Transport::Udp>(std::move(*raw));
   }
 
   [[nodiscard]] Result<Subscriber<M, Schema, Transport::Udp>> subscriber(
-      std::size_t index = 0) noexcept {
+      std::size_t index = ~std::size_t{0}) noexcept {
     auto raw = channel_.subscriber(index);
     if (!raw) return unexpected(raw.error());
     return Subscriber<M, Schema, Transport::Udp>(std::move(*raw));

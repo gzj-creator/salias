@@ -1,0 +1,701 @@
+#include "salias/salias.hpp"
+
+#include <gtest/gtest.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <fcntl.h>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using namespace std::chrono_literals;
+
+struct Tick24 {
+  std::uint64_t seq = 0;
+  std::uint64_t px = 0;
+  std::uint32_t qty = 0;
+  std::uint32_t venue = 0;
+};
+static_assert(sizeof(Tick24) == 24);
+
+using Tick24Schema = salias::Schema<Tick24, 0x53504D433234ULL, 1>;
+
+// 统计 + 可选丢包代理：用于精确测量 MultiUnicast 单点定向重传（验证健康节点收到 0 个 RETRANSMIT 包）
+class CountingUdpProxy {
+ public:
+  CountingUdpProxy(salias::EndpointAddress real_rx, std::uint32_t drop_every_nth_data)
+      : drop_every_(drop_every_nth_data) {
+    fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+    const int flags = ::fcntl(fd_, F_GETFL, 0);
+    (void)::fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
+
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    (void)::inet_pton(AF_INET, "127.0.0.1", &bind_addr.sin_addr);
+    bind_addr.sin_port = 0;
+    (void)::bind(fd_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr));
+
+    sockaddr_in actual{};
+    socklen_t len = sizeof(actual);
+    (void)::getsockname(fd_, reinterpret_cast<sockaddr*>(&actual), &len);
+    proxy_ep_ = salias::EndpointAddress{"127.0.0.1", ntohs(actual.sin_port)};
+
+    rx_addr_.sin_family = AF_INET;
+    (void)::inet_pton(AF_INET, real_rx.address.c_str(), &rx_addr_.sin_addr);
+    rx_addr_.sin_port = htons(real_rx.port);
+
+    worker_ = std::jthread([this](std::stop_token st) { run(st); });
+  }
+
+  ~CountingUdpProxy() {
+    worker_.request_stop();
+    if (worker_.joinable()) worker_.join();
+    if (fd_ >= 0) ::close(fd_);
+  }
+
+  [[nodiscard]] salias::EndpointAddress endpoint() const noexcept { return proxy_ep_; }
+  [[nodiscard]] std::uint32_t dropped_packets() const noexcept {
+    return dropped_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint32_t retransmit_packets() const noexcept {
+    return retransmits_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void run(std::stop_token st) {
+    std::array<std::uint8_t, 9216> buf{};
+    std::uint32_t data_seen = 0;
+
+    while (!st.stop_requested()) {
+      sockaddr_in sender{};
+      socklen_t slen = sizeof(sender);
+      const ssize_t n = ::recvfrom(fd_, buf.data(), buf.size(), 0,
+                                   reinterpret_cast<sockaddr*>(&sender), &slen);
+      if (n < 0) {
+        std::this_thread::sleep_for(50us);
+        continue;
+      }
+
+      if (sender.sin_port == rx_addr_.sin_port) {
+        if (tx_known_) {
+          (void)::sendto(fd_, buf.data(), static_cast<std::size_t>(n), 0,
+                         reinterpret_cast<const sockaddr*>(&tx_addr_), sizeof(tx_addr_));
+        }
+        continue;
+      }
+
+      tx_addr_ = sender;
+      tx_known_ = true;
+
+      if (n >= 24) {
+        const std::uint8_t kind = buf[2] & 0x0Fu;
+        const std::uint8_t flags = buf[3];
+        const std::uint16_t payload_len =
+            static_cast<std::uint16_t>(buf[6]) | (static_cast<std::uint16_t>(buf[7]) << 8u);
+        if (kind == 3 && payload_len > 0) {
+          if ((flags & (1u << 3u)) != 0) {
+            retransmits_.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            ++data_seen;
+            if (drop_every_ > 0 && (data_seen % drop_every_) == 0) {
+              dropped_.fetch_add(1, std::memory_order_relaxed);
+              continue;
+            }
+          }
+        }
+      }
+
+      (void)::sendto(fd_, buf.data(), static_cast<std::size_t>(n), 0,
+                     reinterpret_cast<const sockaddr*>(&rx_addr_), sizeof(rx_addr_));
+    }
+  }
+
+  int fd_ = -1;
+  std::uint32_t drop_every_ = 0;
+  salias::EndpointAddress proxy_ep_{};
+  sockaddr_in rx_addr_{};
+  sockaddr_in tx_addr_{};
+  bool tx_known_ = false;
+  std::atomic<std::uint32_t> dropped_{0};
+  std::atomic<std::uint32_t> retransmits_{0};
+  std::jthread worker_;
+};
+
+std::uint16_t pick_unused_port() {
+  const int fd = ::socket(AF_INET, SOCK_DGRAM, 0);
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  (void)::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  addr.sin_port = 0;
+  (void)::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+  sockaddr_in actual{};
+  socklen_t len = sizeof(actual);
+  (void)::getsockname(fd, reinterpret_cast<sockaddr*>(&actual), &len);
+  const std::uint16_t port = ntohs(actual.sin_port);
+  ::close(fd);
+  return port;
+}
+
+std::string unique_shm_name(const char* tag) {
+  static std::atomic<std::uint32_t> seq{1};
+  return std::string("salias-p3-") + tag + "-" + std::to_string(::getpid()) + "-" +
+         std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+}
+
+TEST(UdpSpmcTest, MulticastVarAndFixedFanoutWithJumboMtu) {
+  // 1. 变长 Channel<FifoSpmc, Udp>：1 写 -> 3 组播订阅者 + 8972B Jumbo Frame + CRC32C
+  const std::uint16_t mcast_port = pick_unused_port();
+  const salias::EndpointAddress mcast_group{"239.255.10.21", mcast_port};
+
+  salias::UdpConfig rx_cfg{};
+  rx_cfg.channel_id = 3001;
+  rx_cfg.num_consumers = 3;
+  rx_cfg.fanout = salias::UdpFanout::Multicast;
+  rx_cfg.local = salias::EndpointAddress{"0.0.0.0", mcast_port};
+  rx_cfg.peer = mcast_group;
+  rx_cfg.multicast_interface = "127.0.0.1";
+  rx_cfg.ring_bytes = 256u << 10;
+  rx_cfg.mtu_bytes = 8972;
+  rx_cfg.enable_crc32c = true;
+
+  auto rx_ch =
+      salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema, salias::Transport::Udp>::
+          create(rx_cfg);
+  ASSERT_TRUE(rx_ch.has_value());
+
+  std::vector<salias::Subscriber<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                                 salias::Transport::Udp>>
+      subs;
+  for (std::size_t i = 0; i < 3; ++i) {
+    auto s = rx_ch->subscriber();
+    ASSERT_TRUE(s.has_value());
+    subs.push_back(std::move(*s));
+  }
+
+  salias::UdpConfig tx_cfg = rx_cfg;
+  tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  tx_cfg.multicast_loop = true;
+  auto tx_ch =
+      salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema, salias::Transport::Udp>::
+          connect(tx_cfg);
+  ASSERT_TRUE(tx_ch.has_value());
+  auto pub = tx_ch->publisher();
+  ASSERT_TRUE(pub.has_value());
+
+  // 握手：确保 3 个组播订阅者均就绪并被 RemoteConsumerTable 追踪
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (tx_ch->connected_consumer_count() < 3u && std::chrono::steady_clock::now() < deadline) {
+    (void)pub->progress();
+    for (auto& s : subs) {
+      (void)s.try_recv();
+    }
+    std::this_thread::sleep_for(200us);
+  }
+  ASSERT_EQ(tx_ch->connected_consumer_count(), 3u);
+
+  constexpr std::size_t kCount = 240;
+  std::array<std::size_t, 3> got_counts{0, 0, 0};
+  std::size_t sent = 0;
+  deadline = std::chrono::steady_clock::now() + 5s;
+
+  while ((got_counts[0] < kCount || got_counts[1] < kCount || got_counts[2] < kCount) &&
+         std::chrono::steady_clock::now() < deadline) {
+    while (sent < kCount) {
+      // 交替发送 64B 小帧与 6000B Jumbo 大帧
+      const std::size_t sz = ((sent % 10u) == 0u) ? 6000u : 64u;
+      std::vector<std::byte> payload(sz, static_cast<std::byte>(sent & 0xFFu));
+      std::uint64_t tag = sent;
+      std::memcpy(payload.data(), &tag, sizeof(tag));
+      if (!pub->send(payload)) break;
+      ++sent;
+    }
+    (void)pub->progress();
+
+    for (std::size_t c = 0; c < 3; ++c) {
+      while (auto msg = subs[c].try_recv()) {
+        std::uint64_t tag = 0;
+        ASSERT_GE(msg->payload.size(), sizeof(tag));
+        std::memcpy(&tag, msg->payload.data(), sizeof(tag));
+        ASSERT_EQ(tag, got_counts[c]);
+        const std::size_t expected_sz = ((got_counts[c] % 10u) == 0u) ? 6000u : 64u;
+        ASSERT_EQ(msg->payload.size(), expected_sz);
+        subs[c].release(*msg);
+        ++got_counts[c];
+      }
+    }
+  }
+
+  EXPECT_EQ(sent, kCount);
+  EXPECT_EQ(got_counts[0], kCount);
+  EXPECT_EQ(got_counts[1], kCount);
+  EXPECT_EQ(got_counts[2], kCount);
+
+  // 2. 定长 FixedChannel<Spmc, Udp>：1 写 -> 3 组播订阅者
+  const std::uint16_t fport = pick_unused_port();
+  salias::UdpConfig frx_cfg{};
+  frx_cfg.channel_id = 3002;
+  frx_cfg.fanout = salias::UdpFanout::Multicast;
+  frx_cfg.local = salias::EndpointAddress{"0.0.0.0", fport};
+  frx_cfg.peer = salias::EndpointAddress{"239.255.10.22", fport};
+  frx_cfg.multicast_interface = "127.0.0.1";
+  frx_cfg.enable_crc32c = true;
+
+  using FixedSpmc =
+      salias::FixedChannel<salias::FixedTopology::Spmc, Tick24Schema, 256, 1, 3,
+                           salias::Transport::Udp>;
+  auto frx_ch = FixedSpmc::create(frx_cfg);
+  ASSERT_TRUE(frx_ch.has_value());
+  auto fsub0 = frx_ch->subscriber(0);
+  auto fsub1 = frx_ch->subscriber(1);
+  auto fsub2 = frx_ch->subscriber(2);
+  ASSERT_TRUE(fsub0 && fsub1 && fsub2);
+
+  salias::UdpConfig ftx_cfg = frx_cfg;
+  ftx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  auto ftx_ch = FixedSpmc::connect(ftx_cfg);
+  ASSERT_TRUE(ftx_ch.has_value());
+  auto fpub = ftx_ch->publisher();
+  ASSERT_TRUE(fpub.has_value());
+
+  deadline = std::chrono::steady_clock::now() + 3s;
+  while (ftx_ch->connected_consumer_count() < 3u && std::chrono::steady_clock::now() < deadline) {
+    (void)fpub->progress();
+    (void)fsub0->poll([](const Tick24&) noexcept {});
+    (void)fsub1->poll([](const Tick24&) noexcept {});
+    (void)fsub2->poll([](const Tick24&) noexcept {});
+    std::this_thread::sleep_for(200us);
+  }
+  ASSERT_EQ(ftx_ch->connected_consumer_count(), 3u);
+
+  constexpr std::uint64_t kFixedN = 400;
+  std::uint64_t fsent = 0;
+  std::array<std::uint64_t, 3> fgot{0, 0, 0};
+  bool fixed_match = true;
+  deadline = std::chrono::steady_clock::now() + 5s;
+  while ((fgot[0] < kFixedN || fgot[1] < kFixedN || fgot[2] < kFixedN) &&
+         std::chrono::steady_clock::now() < deadline) {
+    while (fsent < kFixedN) {
+      Tick24 t{.seq = fsent, .px = 10000 + fsent, .qty = 10, .venue = 7};
+      if (!fpub->send(t)) break;
+      ++fsent;
+    }
+    (void)fpub->progress();
+    auto drain = [&](auto& sub, std::uint64_t& cnt) {
+      (void)sub.poll([&](const Tick24& t) noexcept {
+        if (t.seq != cnt || t.px != 10000 + cnt) fixed_match = false;
+        ++cnt;
+      });
+    };
+    drain(*fsub0, fgot[0]);
+    drain(*fsub1, fgot[1]);
+    drain(*fsub2, fgot[2]);
+  }
+  EXPECT_TRUE(fixed_match);
+  EXPECT_EQ(fgot[0], kFixedN);
+  EXPECT_EQ(fgot[1], kFixedN);
+  EXPECT_EQ(fgot[2], kFixedN);
+}
+
+TEST(UdpSpmcTest, MultiUnicastSharedIovecAndTargetedSinglePeerRepair) {
+  using SpmcChan =
+      salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema, salias::Transport::Udp>;
+
+  std::vector<SpmcChan> rx_chs;
+  std::vector<salias::Subscriber<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                                 salias::Transport::Udp>>
+      subs;
+  for (int i = 0; i < 3; ++i) {
+    salias::UdpConfig cfg{};
+    cfg.channel_id = 3010;
+    cfg.num_consumers = 1;
+    cfg.fanout = salias::UdpFanout::MultiUnicast;
+    cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    cfg.ring_bytes = 64u << 10;
+    cfg.nak_delay = 50us;
+    auto ch = SpmcChan::create(cfg);
+    ASSERT_TRUE(ch.has_value());
+    auto sub = ch->subscriber();
+    ASSERT_TRUE(sub.has_value());
+    rx_chs.push_back(std::move(*ch));
+    subs.push_back(std::move(*sub));
+  }
+
+  // 仅对订阅者 #1 注入 1/5 丢包，订阅者 #0 与 #2 保持无丢包计数代理
+  CountingUdpProxy proxy0(rx_chs[0].local_endpoint(), 0);
+  CountingUdpProxy proxy1(rx_chs[1].local_endpoint(), 5);
+  CountingUdpProxy proxy2(rx_chs[2].local_endpoint(), 0);
+
+  salias::UdpConfig tx_cfg{};
+  tx_cfg.channel_id = 3010;
+  tx_cfg.num_consumers = 3;
+  tx_cfg.fanout = salias::UdpFanout::MultiUnicast;
+  tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  tx_cfg.unicast_peers = {proxy0.endpoint(), proxy1.endpoint(), proxy2.endpoint()};
+  tx_cfg.ring_bytes = 64u << 10;
+  tx_cfg.mtu_bytes = 512;  // 故意减小 MTU 产生足够多数据包触发丢包与定向补包
+
+  auto tx_ch = SpmcChan::connect(tx_cfg);
+  ASSERT_TRUE(tx_ch.has_value());
+  auto pub = tx_ch->publisher();
+  ASSERT_TRUE(pub.has_value());
+  pub->set_auto_flush(false);
+
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    (void)pub->progress();
+    for (auto& s : subs) (void)s.try_recv();
+    if (tx_ch->connected_consumer_count() == 3u) {
+      // 等待所有 3 个预注册对端完成 READY
+      if (pub->wait_ready(10ms).has_value()) break;
+    }
+  }
+  ASSERT_EQ(tx_ch->connected_consumer_count(), 3u);
+
+  constexpr std::size_t kCount = 240;
+  std::size_t sent = 0;
+  std::array<std::size_t, 3> got{0, 0, 0};
+  deadline = std::chrono::steady_clock::now() + 8s;
+
+  while ((got[0] < kCount || got[1] < kCount || got[2] < kCount) &&
+         std::chrono::steady_clock::now() < deadline) {
+    if (sent < kCount) {
+      std::array<std::byte, 128> buf{};
+      std::uint64_t seq = sent;
+      std::memcpy(buf.data(), &seq, sizeof(seq));
+      if (pub->send(buf)) ++sent;
+    }
+    (void)pub->progress();
+
+    for (std::size_t c = 0; c < 3; ++c) {
+      while (auto msg = subs[c].try_recv()) {
+        std::uint64_t seq = 0;
+        std::memcpy(&seq, msg->payload.data(), sizeof(seq));
+        ASSERT_EQ(seq, got[c]);
+        subs[c].release(*msg);
+        ++got[c];
+      }
+    }
+  }
+
+  EXPECT_EQ(got[0], kCount);
+  EXPECT_EQ(got[1], kCount);
+  EXPECT_EQ(got[2], kCount);
+  // 核心断言：仅订阅者 #1 丢包并收到定向单播补包，健康节点 #0 与 #2 收到 0 个重传包！
+  EXPECT_GE(proxy1.dropped_packets(), 3u);
+  EXPECT_GE(proxy1.retransmit_packets(), 3u);
+  EXPECT_EQ(proxy0.retransmit_packets(), 0u);
+  EXPECT_EQ(proxy2.retransmit_packets(), 0u);
+}
+
+TEST(UdpSpmcTest, SlowConsumerTimeoutCircuitBreakerEviction) {
+  using SpmcChan =
+      salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema, salias::Transport::Udp>;
+
+  std::vector<SpmcChan> rx_chs;
+  std::vector<salias::Subscriber<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                                 salias::Transport::Udp>>
+      subs;
+  for (int i = 0; i < 3; ++i) {
+    salias::UdpConfig cfg{};
+    cfg.channel_id = 3020;
+    cfg.num_consumers = 1;
+    cfg.fanout = salias::UdpFanout::MultiUnicast;
+    cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    cfg.ring_bytes = 16u << 10;
+    auto ch = SpmcChan::create(cfg);
+    ASSERT_TRUE(ch.has_value());
+    auto sub = ch->subscriber();
+    ASSERT_TRUE(sub.has_value());
+    rx_chs.push_back(std::move(*ch));
+    subs.push_back(std::move(*sub));
+  }
+
+  salias::UdpConfig tx_cfg{};
+  tx_cfg.channel_id = 3020;
+  tx_cfg.num_consumers = 3;
+  tx_cfg.fanout = salias::UdpFanout::MultiUnicast;
+  tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  tx_cfg.unicast_peers = {rx_chs[0].local_endpoint(), rx_chs[1].local_endpoint(),
+                          rx_chs[2].local_endpoint()};
+  tx_cfg.ring_bytes = 16u << 10;
+  tx_cfg.slow_consumer_timeout = 80ms;
+
+  auto tx_ch = SpmcChan::connect(tx_cfg);
+  ASSERT_TRUE(tx_ch.has_value());
+  auto pub = tx_ch->publisher();
+  ASSERT_TRUE(pub.has_value());
+
+  // 完成全部 3 个订阅者握手并正常交付前 16 条消息
+  constexpr std::size_t kWarmup = 16;
+  std::size_t sent = 0;
+  std::array<std::size_t, 3> got{0, 0, 0};
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  while ((got[0] < kWarmup || got[1] < kWarmup || got[2] < kWarmup) &&
+         std::chrono::steady_clock::now() < deadline) {
+    while (sent < kWarmup) {
+      std::array<std::byte, 256> buf{};
+      std::uint64_t seq = sent;
+      std::memcpy(buf.data(), &seq, sizeof(seq));
+      if (!pub->send(buf)) break;
+      ++sent;
+    }
+    (void)pub->progress();
+    for (std::size_t c = 0; c < 3; ++c) {
+      while (auto m = subs[c].try_recv()) {
+        subs[c].release(*m);
+        ++got[c];
+      }
+    }
+  }
+  ASSERT_EQ(got[0], kWarmup);
+  ASSERT_EQ(got[1], kWarmup);
+  ASSERT_EQ(got[2], kWarmup);
+  ASSERT_EQ(tx_ch->connected_consumer_count(), 3u);
+
+  // 暂停订阅者 #2（模拟远端卡死），持续灌入远超 16KiB 环容量的 300 条 256B 消息（~76 KiB）
+  constexpr std::size_t kTotal = 320;
+  deadline = std::chrono::steady_clock::now() + 5s;
+  while ((got[0] < kTotal || got[1] < kTotal) && std::chrono::steady_clock::now() < deadline) {
+    while (sent < kTotal) {
+      std::array<std::byte, 256> buf{};
+      std::uint64_t seq = sent;
+      std::memcpy(buf.data(), &seq, sizeof(seq));
+      if (!pub->send(buf)) break;
+      ++sent;
+    }
+    (void)pub->progress();
+    for (std::size_t c = 0; c < 2; ++c) {
+      while (auto m = subs[c].try_recv()) {
+        std::uint64_t seq = 0;
+        std::memcpy(&seq, m->payload.data(), sizeof(seq));
+        ASSERT_EQ(seq, got[c]);
+        subs[c].release(*m);
+        ++got[c];
+      }
+    }
+    std::this_thread::sleep_for(200us);
+  }
+
+  EXPECT_EQ(sent, kTotal);
+  EXPECT_EQ(got[0], kTotal);
+  EXPECT_EQ(got[1], kTotal);
+  EXPECT_EQ(tx_ch->connected_consumer_count(), 2u);
+
+  // 被驱逐的订阅者 #2 恢复轮询时应精确观测到 Error::SessionLost
+  bool saw_session_lost = false;
+  deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto p = subs[2].progress();
+    if (!p && p.error() == salias::Error::SessionLost) {
+      saw_session_lost = true;
+      break;
+    }
+    if (auto m = subs[2].try_recv()) {
+      subs[2].release(*m);
+    }
+    (void)pub->progress();
+    std::this_thread::sleep_for(500us);
+  }
+  EXPECT_TRUE(saw_session_lost);
+}
+
+TEST(UdpSpmcTest, MulticastTargetedTokenEvictionPreservesHealthyPeers) {
+  const std::uint16_t mcast_port = pick_unused_port();
+  salias::UdpConfig rx_cfg{};
+  rx_cfg.channel_id = 3025;
+  rx_cfg.num_consumers = 3;
+  rx_cfg.fanout = salias::UdpFanout::Multicast;
+  rx_cfg.local = salias::EndpointAddress{"0.0.0.0", mcast_port};
+  rx_cfg.peer = salias::EndpointAddress{"239.255.10.25", mcast_port};
+  rx_cfg.multicast_interface = "127.0.0.1";
+  rx_cfg.ring_bytes = 16u << 10;
+
+  using SpmcChan =
+      salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema, salias::Transport::Udp>;
+  auto rx_ch = SpmcChan::create(rx_cfg);
+  ASSERT_TRUE(rx_ch.has_value());
+  auto s0 = rx_ch->subscriber();
+  auto s1 = rx_ch->subscriber();
+  auto s2 = rx_ch->subscriber();
+  ASSERT_TRUE(s0 && s1 && s2);
+
+  salias::UdpConfig tx_cfg = rx_cfg;
+  tx_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+  tx_cfg.slow_consumer_timeout = 80ms;
+  auto tx_ch = SpmcChan::connect(tx_cfg);
+  ASSERT_TRUE(tx_ch.has_value());
+  auto pub = tx_ch->publisher();
+  ASSERT_TRUE(pub.has_value());
+
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  while (tx_ch->connected_consumer_count() < 3u && std::chrono::steady_clock::now() < deadline) {
+    (void)pub->progress();
+    (void)s0->try_recv();
+    (void)s1->try_recv();
+    (void)s2->try_recv();
+    std::this_thread::sleep_for(200us);
+  }
+  ASSERT_EQ(tx_ch->connected_consumer_count(), 3u);
+
+  // s2 停滞不消费，s0 与 s1 正常消费跨多圈；验证组播定向 RESET 仅命中 s2，绝不误伤同机 SO_REUSEPORT 的 s0/s1！
+  constexpr std::size_t kTotal = 260;
+  std::size_t sent = 0;
+  std::size_t g0 = 0;
+  std::size_t g1 = 0;
+  deadline = std::chrono::steady_clock::now() + 5s;
+  while ((g0 < kTotal || g1 < kTotal) && std::chrono::steady_clock::now() < deadline) {
+    while (sent < kTotal) {
+      std::array<std::byte, 256> buf{};
+      std::uint64_t seq = sent;
+      std::memcpy(buf.data(), &seq, sizeof(seq));
+      if (!pub->send(buf)) break;
+      ++sent;
+    }
+    (void)pub->progress();
+    while (auto m = s0->try_recv()) {
+      std::uint64_t seq = 0;
+      std::memcpy(&seq, m->payload.data(), sizeof(seq));
+      ASSERT_EQ(seq, g0);
+      s0->release(*m);
+      ++g0;
+    }
+    while (auto m = s1->try_recv()) {
+      std::uint64_t seq = 0;
+      std::memcpy(&seq, m->payload.data(), sizeof(seq));
+      ASSERT_EQ(seq, g1);
+      s1->release(*m);
+      ++g1;
+    }
+    std::this_thread::sleep_for(200us);
+  }
+
+  EXPECT_EQ(g0, kTotal);
+  EXPECT_EQ(g1, kTotal);
+  EXPECT_EQ(tx_ch->connected_consumer_count(), 2u);
+
+  bool s2_evicted = false;
+  deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto p = s2->progress();
+    if (!p && p.error() == salias::Error::SessionLost) {
+      s2_evicted = true;
+      break;
+    }
+    if (auto m = s2->try_recv()) s2->release(*m);
+    (void)pub->progress();
+    std::this_thread::sleep_for(500us);
+  }
+  EXPECT_TRUE(s2_evicted);
+}
+
+TEST(UdpSpmcTest, BothModeCursorFoldingLocalShmPlusThreeRemoteSubscribers) {
+  // 验证 Both 模式游标折叠：1 个 SHM Egress 游标同时服务 3 个远端 MultiUnicast 订阅者 + 1 个本机纯 Ipc 订阅者
+  using UdpFixedRx =
+      salias::FixedChannel<salias::FixedTopology::Spsc, Tick24Schema, 256, 1, 1,
+                           salias::Transport::Udp>;
+  std::vector<UdpFixedRx> remote_chs;
+  std::vector<typename UdpFixedRx::Subscriber> remote_subs;
+  std::vector<salias::EndpointAddress> peers;
+
+  for (int i = 0; i < 3; ++i) {
+    salias::UdpConfig rcfg{};
+    rcfg.channel_id = 3030;
+    rcfg.fanout = salias::UdpFanout::MultiUnicast;
+    rcfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    auto ch = UdpFixedRx::create(rcfg);
+    ASSERT_TRUE(ch.has_value());
+    auto sub = ch->subscriber();
+    ASSERT_TRUE(sub.has_value());
+    peers.push_back(ch->local_endpoint());
+    remote_chs.push_back(std::move(*ch));
+    remote_subs.push_back(std::move(*sub));
+  }
+
+  const std::string shm_name = unique_shm_name("fold");
+  // ConsumerCount = 2：槽 0 留给本机纯 Ipc::connect，槽 1 折叠全部 3 个远端 UDP 订阅者！
+  using BothFixed =
+      salias::FixedChannel<salias::FixedTopology::Spmc, Tick24Schema, 256, 1, 2,
+                           salias::Transport::Both>;
+  salias::BothConfig bcfg{};
+  bcfg.shm.name = shm_name;
+  bcfg.udp.channel_id = 3030;
+  bcfg.udp.fanout = salias::UdpFanout::MultiUnicast;
+  bcfg.udp.num_consumers = 3;
+  bcfg.udp.local = salias::EndpointAddress{"127.0.0.1", 0};
+  bcfg.udp.unicast_peers = peers;
+  bcfg.drive_mode = salias::BothDriveMode::DedicatedThread;
+
+  auto both_ch = BothFixed::create(bcfg);
+  ASSERT_TRUE(both_ch.has_value());
+  auto pub = both_ch->publisher();
+  ASSERT_TRUE(pub.has_value());
+
+  // 本机纯 Transport::Ipc::connect 零感知挂载同一具名 SHM
+  using PureIpc =
+      salias::FixedChannel<salias::FixedTopology::Spmc, Tick24Schema, 256, 1, 2,
+                           salias::Transport::Ipc>;
+  auto local_ipc = PureIpc::connect(shm_name);
+  ASSERT_TRUE(local_ipc.has_value());
+  auto local_sub = local_ipc->subscriber(0);
+  ASSERT_TRUE(local_sub.has_value());
+
+  // 等待 3 个远端订阅者完成握手
+  auto deadline = std::chrono::steady_clock::now() + 3s;
+  std::array<bool, 3> r_ready{false, false, false};
+  while ((!r_ready[0] || !r_ready[1] || !r_ready[2]) &&
+         std::chrono::steady_clock::now() < deadline) {
+    for (std::size_t i = 0; i < 3; ++i) {
+      if (!r_ready[i] && remote_subs[i].wait_ready(5ms).has_value()) r_ready[i] = true;
+    }
+  }
+  ASSERT_TRUE(r_ready[0] && r_ready[1] && r_ready[2]);
+
+  constexpr std::uint64_t kCount = 250;
+  std::uint64_t sent = 0;
+  std::uint64_t local_got = 0;
+  std::array<std::uint64_t, 3> remote_got{0, 0, 0};
+
+  bool fold_match = true;
+  deadline = std::chrono::steady_clock::now() + 5s;
+  while ((local_got < kCount || remote_got[0] < kCount || remote_got[1] < kCount ||
+          remote_got[2] < kCount) &&
+         std::chrono::steady_clock::now() < deadline) {
+    while (sent < kCount) {
+      Tick24 t{.seq = sent, .px = 50000 + sent, .qty = 3, .venue = 9};
+      if (!pub->send(t)) break;
+      ++sent;
+    }
+    (void)local_sub->poll([&](const Tick24& t) noexcept {
+      if (t.seq != local_got) fold_match = false;
+      ++local_got;
+    });
+    for (std::size_t i = 0; i < 3; ++i) {
+      (void)remote_subs[i].poll([&](const Tick24& t) noexcept {
+        if (t.seq != remote_got[i]) fold_match = false;
+        ++remote_got[i];
+      });
+    }
+  }
+
+  EXPECT_TRUE(fold_match);
+
+  EXPECT_EQ(local_got, kCount);
+  EXPECT_EQ(remote_got[0], kCount);
+  EXPECT_EQ(remote_got[1], kCount);
+  EXPECT_EQ(remote_got[2], kCount);
+  EXPECT_EQ(both_ch->forwarded_messages(), kCount);
+}
+
+}  // namespace

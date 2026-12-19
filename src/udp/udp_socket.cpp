@@ -239,6 +239,13 @@ Result<UdpSocket> UdpSocket::open_multicast_rx(const EndpointAddress& local_bind
       return salias::unexpected(Error::PlatformFail);
     }
   }
+  // 同步设置组播发送接口与环回，确保订阅者发出的组播 NAK 抑制包可触达同机/同网段兄弟订阅者
+  const unsigned char loop_opt = 1u;
+  (void)::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop_opt, sizeof(loop_opt));
+  if (mreq.imr_interface.s_addr != htonl(INADDR_ANY)) {
+    (void)::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_IF, &mreq.imr_interface,
+                       sizeof(mreq.imr_interface));
+  }
   return UdpSocket(*fd);
 }
 

@@ -126,7 +126,7 @@ static_assert(sizeof(GapBody) == 16);
 
 struct alignas(8) ResetBody {
   std::uint32_t error_code = static_cast<std::uint32_t>(Error::SessionLost);
-  std::uint32_t reserved = 0;
+  std::uint32_t target_subscriber_token = 0;  ///< 0 表示广播级重置；非 0 表示仅针对指定慢订阅者驱逐
 };
 static_assert(sizeof(ResetBody) == 8);
 

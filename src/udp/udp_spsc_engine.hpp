@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -37,7 +38,9 @@ inline std::uint64_t now_monotonic_ns() noexcept {
 }
 
 inline std::uint32_t make_session_epoch(std::uint64_t salt) noexcept {
-  std::uint64_t x = now_monotonic_ns() ^ (salt * 0x9E37'79B9'7F4A'7C15ull);
+  static std::atomic<std::uint64_t> s_seq{1};
+  const std::uint64_t seq = s_seq.fetch_add(1, std::memory_order_relaxed);
+  std::uint64_t x = now_monotonic_ns() ^ ((salt ^ seq) * 0x9E37'79B9'7F4A'7C15ull);
   x ^= x >> 30u;
   x *= 0xBF58'476D'1CE4'E5B9ull;
   x ^= x >> 27u;
@@ -131,7 +134,8 @@ class UdpSingleStreamTxCore {
   UdpSingleStreamTxCore(const UdpConfig& cfg, detail::SchemaDescriptor schema,
                         std::uint32_t wire_family_mode, bool is_fixed, std::size_t unit_bytes,
                         std::uint64_t ring_capacity_units, UdpSocket sock, Ipv4Endpoint peer_ep,
-                        std::uint16_t producer_id)
+                        std::uint16_t producer_id,
+                        std::atomic<std::uint32_t>* active_consumer_counter = nullptr)
       : cfg_(cfg),
         schema_(schema),
         wire_family_mode_(wire_family_mode),
@@ -142,7 +146,8 @@ class UdpSingleStreamTxCore {
         session_epoch_(make_session_epoch(
             (static_cast<std::uint64_t>(cfg.channel_id) << 16u) ^ producer_id)),
         sock_(std::move(sock)),
-        rx_arena_(cfg.mtu_bytes + 64u) {
+        rx_arena_(cfg.mtu_bytes + 64u),
+        active_consumer_counter_(active_consumer_counter) {
     const std::size_t overhead = kSludHeaderBytes + (cfg.enable_crc32c ? kSludCrcBytes : 0u);
     std::size_t net = (cfg.mtu_bytes > overhead + 16u) ? (cfg.mtu_bytes - overhead) : 1400u;
     if (!is_fixed_) {
@@ -226,6 +231,7 @@ class UdpSingleStreamTxCore {
 
   [[nodiscard]] Error sticky_error() const noexcept { return sticky_error_; }
   [[nodiscard]] bool is_peer_ready() const noexcept { return peer_ready_; }
+  [[nodiscard]] std::uint32_t active_consumer_count() const noexcept { return peer_ready_ ? 1u : 0u; }
   [[nodiscard]] int native_handle() const noexcept { return sock_.native_handle(); }
   [[nodiscard]] std::size_t max_payload_bytes() const noexcept { return max_payload_bytes_; }
 
@@ -489,6 +495,9 @@ class UdpSingleStreamTxCore {
         ReadyBody rb{};
         std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
         peer_ready_ = true;
+        if (active_consumer_counter_ != nullptr) {
+          active_consumer_counter_->store(1u, std::memory_order_relaxed);
+        }
         if (rb.window_capacity > 0) {
           set_remote_window(static_cast<std::size_t>(rb.window_capacity));
         }
@@ -501,6 +510,9 @@ class UdpSingleStreamTxCore {
         SmBody sm{};
         std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
         peer_ready_ = true;
+        if (active_consumer_counter_ != nullptr) {
+          active_consumer_counter_->store(1u, std::memory_order_relaxed);
+        }
         if (sm.window_capacity > 0) {
           set_remote_window(static_cast<std::size_t>(sm.window_capacity));
         }
@@ -530,6 +542,7 @@ class UdpSingleStreamTxCore {
   DatagramSink sink_{};
   RecvBatchArena rx_arena_;
   RttEstimator rtt_{};
+  std::atomic<std::uint32_t>* active_consumer_counter_ = nullptr;
 
   detail::udp::UdpVarTxRing* var_ring_ = nullptr;
   detail::udp::FixedTxRingOps fixed_ops_{};
@@ -725,6 +738,10 @@ class UdpStreamRxCore {
     if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
       ResetBody rb{};
       std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
+      const std::uint32_t my_token = subscriber_token_ & ~kNakFlagNeedHello;
+      if (rb.target_subscriber_token != 0 && rb.target_subscriber_token != my_token) {
+        return;  // 组播下针对其他慢订阅者的定向驱逐 RESET，本健康节点直接忽略
+      }
       sticky_error_ = static_cast<Error>(rb.error_code);
       if (sticky_error_ == Error::Ok) sticky_error_ = Error::SessionLost;
       return;

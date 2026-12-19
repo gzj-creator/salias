@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -141,7 +142,7 @@ Result<std::shared_ptr<BothVarChannelState<M, Schema>>> create_both_var_channel(
 template <Mode M, WireSchema Schema>
 class TypedVarEgressEngine {
   using T = typename Schema::message_type;
-  static constexpr Mode kWireMode = Mode::FifoSpsc;
+  static constexpr Mode kWireMode = Mode::FifoSpmc;
 
  public:
   using ShmSub = Subscriber<M, Schema, Transport::Ipc>;
@@ -151,7 +152,14 @@ class TypedVarEgressEngine {
     UdpConfig eff = udp_cfg;
     eff.num_producers = 1;
     eff.producer_id = 0;
-    if (eff.fanout == UdpFanout::Unicast) eff.num_consumers = 1;
+    const bool multi_remote = (eff.fanout != UdpFanout::Unicast) ||
+                              !eff.unicast_peers.empty() || (eff.num_consumers > 1);
+    if (multi_remote && eff.num_consumers < 2) {
+      eff.num_consumers = static_cast<std::uint16_t>(
+          std::max<std::size_t>(64u, eff.unicast_peers.size()));
+    } else if (!multi_remote) {
+      eff.num_consumers = 1;
+    }
 
     auto udp_ch = Channel<kWireMode, Schema, Transport::Udp>::connect(eff);
     if (!udp_ch) return unexpected(udp_ch.error());
@@ -243,7 +251,9 @@ class TypedVarIngressEngine {
 
   static Result<std::shared_ptr<TypedVarIngressEngine>> create(
       ShmPub shm_pub, const UdpConfig& udp_cfg, BothBackpressurePolicy bp_policy) {
-    auto udp_ch = Channel<kWireMode, Schema, Transport::Udp>::create(udp_cfg);
+    UdpConfig eff = udp_cfg;
+    eff.num_consumers = 1;
+    auto udp_ch = Channel<kWireMode, Schema, Transport::Udp>::create(eff);
     if (!udp_ch) return unexpected(udp_ch.error());
     auto udp_sub = udp_ch->subscriber();
     if (!udp_sub) return unexpected(udp_sub.error());
