@@ -31,6 +31,8 @@ namespace {
 
 inline constexpr std::uint64_t kFixedMagic = 0x53414C4649584544ull;  // "SALFIXED"
 inline constexpr std::uint32_t kFixedVersion = 1;
+// 旧版连接者不识别保留槽，必须拒绝挂载内置桥。纯 IPC 仍发布 v1。
+inline constexpr std::uint32_t kBridgeVersion = 2;
 #if defined(__APPLE__)
 // Darwin 限制 shm 名称为 31 字节，fstat 返回按页取整的大小。
 inline constexpr auto kFixedPrefix = "/salias-f-";
@@ -166,7 +168,8 @@ FixedSharedSegment& FixedSharedSegment::operator=(FixedSharedSegment&&) noexcept
 FixedSharedSegment::~FixedSharedSegment() = default;
 
 Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, HugePage huge,
-                                                      SchemaDescriptor schema, FixedLayout layout) {
+                                                      SchemaDescriptor schema, FixedLayout layout,
+                                                      FixedBridgeSlot slot) {
   if (!shm_detail::valid_name(name) || !valid_layout(layout) || !valid_schema(schema, layout)) {
     return salias::detail::unexpected(Error::BadConfig);
   }
@@ -209,7 +212,8 @@ Result<FixedSharedSegment> FixedSharedSegment::create(std::string_view name, Hug
 
   auto* shared = ::new (control) Control;
   shared->magic = kFixedMagic;
-  shared->version = kFixedVersion;
+  shared->version = slot == FixedBridgeSlot::None ? kFixedVersion : kBridgeVersion;
+  shared->reserved = static_cast<std::uint32_t>(slot);
   shared->flags = shm_detail::encode_huge_flags(huge);
   shared->schema_id = schema.schema_id;
   shared->schema_version = schema.version;
@@ -291,7 +295,11 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
 
   auto* shared = reinterpret_cast<Control*>(control);
   state->control = control;
-  if (shared->magic != kFixedMagic || shared->version != kFixedVersion) {
+  const auto slot = static_cast<FixedBridgeSlot>(shared->reserved);
+  const bool valid_version = (shared->version == kFixedVersion && slot == FixedBridgeSlot::None) ||
+      (shared->version == kBridgeVersion &&
+       (slot == FixedBridgeSlot::Egress || slot == FixedBridgeSlot::Ingress));
+  if (shared->magic != kFixedMagic || !valid_version) {
     return salias::detail::unexpected(Error::VersionMismatch);
   }
   if (shared->schema_id != schema.schema_id || shared->schema_version != schema.version ||
@@ -340,6 +348,10 @@ Result<FixedSharedSegment> FixedSharedSegment::connect(std::string_view name,
     return salias::detail::unexpected(Error::NotFound);
   }
   return FixedSharedSegment(std::move(state));
+}
+
+FixedBridgeSlot FixedSharedSegment::bridge_slot() const noexcept {
+  return static_cast<FixedBridgeSlot>(reinterpret_cast<const Control*>(state_->control)->reserved);
 }
 
 std::span<std::byte> FixedSharedSegment::ring_storage() const noexcept {

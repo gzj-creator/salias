@@ -3,7 +3,7 @@
 应用包含 `<salias/salias.hpp>` 或在 C++23 翻译单元使用 `import salias;`。
 [可运行入门程序](../README.md)和[迁移表](migration/channel-api-convergence.md)分别覆盖首次接入和升级。
 
-## 创建、连接和端点
+## 默认 IPC 后端的创建、连接和端点
 
 | 类型 | 创建 | 连接时核对 |
 |---|---|---|
@@ -17,7 +17,8 @@
 未找到或未就绪返回 `NotFound`。应用应在接收端完成注册后再发送需交付的第一条消息。
 
 `create`、`connect`、`publisher()` 和 `subscriber()` 都返回 `salias::Result<T>`，
-即 `std::expected<T, salias::Error>`。直接检查结果即可。常见错误包括
+底层使用 `salias::detail::Expected<T, salias::Error>`。`if (result)` 检查成功状态，
+`*result` 读取成功值。常见错误包括
 `BadConfig`、`VersionMismatch`、`SchemaMismatch`、`PlatformFail`、`OutOfMemory`、
 `NoPublisherSlots` 和 `NoSubscriberSlots`。通用通道可用
 `connected_consumer_count()` 查询当前进程身份仍有效的注册数量。
@@ -32,6 +33,96 @@
   单一参与者省略索引，多参与者用从 0 开始的索引，例如 `publisher(1)`。
   应用负责索引唯一性和进程协调。不能在运行中重新打开同一索引接替已有读写者。
 - `fork` 后子进程应重新 `connect` 和取得自己的端点。仅销毁继承的对象不会释放父进程的注册或名称。
+
+## UDP 和 Both 的窗口与驱动
+
+`Channel` 和 `FixedChannel` 的最后一个模板参数可选 `Transport::Udp` 或 `Transport::Both`。
+UDP 接收端用 `create(UdpConfig)`，发送端用 `connect(UdpConfig)`，两端的 `channel_id`
+相同且非零。发布端持有发送引擎需要的通道状态，可在创建它的 UDP 通道句柄销毁后继续使用。
+同一发布端及其副本须串行驱动。`wait_ready(timeout)` 采用调用方传入的超时。
+纯 UDP 的 `OrderedMpsc` 和 `OrderedMpmc` 配置多个写者时返回 `BadConfig`。
+需要本机多个写者共享全局顺序时，可在具名 SHM 中排序，再通过一个 Both 出站桥转发。
+
+UDP 的变长和定长发布者在 `Profile::Throughput` 下默认合包。`send()` 和 `commit()`
+成功表示消息已进入发送环。积累到一个数据包的净荷量会自动刷新，**每批末尾和空闲前须调用
+`progress()` 发出不足一包的尾批**，随后继续处理回执和重传。`send_batch()` 自带批末刷新。
+`Profile::LowLatency` 默认逐条刷新，可用 `set_auto_flush(bool)` 覆盖两种默认值。
+多生产者的 `connected_consumer_count()` 返回各发送流活跃计数的最大值，静态预注册目标
+也计入其中。它不能表示所有生产者均已完成握手，需分别确认发布端就绪。
+
+纯 UDP 和 `LocalPriority` 的变长发送环在握手前最多允许 4 KiB 在途数据，包含帧头、TTL 和对齐。
+纯 UDP 超过该预算时返回 `BackPressured`，收到 READY 后可重试。单帧超过本地环或已确认的
+远端窗口时返回 `MessageTooLarge`。静态多单播收到所有目标的 READY 后按最小窗口发布。
+`LocalPriority` 会跳过当前无法入环的消息并计入 `dropped_remote_messages()`。
+多生产者接收端按 `producer_id` 隔离协议错误。配置不兼容的发布者收到 RESET，其他生产者可继续交付。
+
+`UdpConfig::mtu_bytes` 默认 `0`。创建 UDP 发布端或订阅端时检测一次，后续发送、
+合包和重传使用同一预算。系统 MTU 调整后重建端点或桥接器。IPv4 出口 MTU 为
+1,500 B 时，UDP 载荷预算为 1,472 B，其中含 24 B SLUD 头及可选的 4 B CRC。
+指定 `96..9216` 可进一步限制包长。定长对象须能整条放入一个数据包，否则返回 `BadConfig`。
+UDP 端点、Both 通道及独立桥提供 `effective_mtu_bytes()`，单位为 UDP 载荷字节。
+
+多单播取各配置目标的最小预算。组播优先按 `multicast_interface` 选取接口，未指定时
+按绑定地址探测，发送端绑定通配地址时再探测路由。
+组播发送端默认绑定 `local`，显式设置 `control_local` 时使用该地址。`local_endpoint()` 返回
+主套接字实际绑定的地址和端口。组播发送端在空闲时也需要驱动 `progress()`，以便定期发送 HELLO。
+新订阅者从 HELLO 指定的整帧边界加入，已有订阅者保留各自的读取位置。
+通配监听且无法确定入接口时，自动接收预算为 9,216 B。自动发送需要可确定的出口，
+查询失败返回 `PlatformFail`，缺少目标且绑定通配地址时返回 `BadConfig`。
+系统查询只能反映本机已知的路由信息，跨隧道或混合 MTU 网络可显式填写共同上限。
+
+`Both` 用 `create(BothConfig)` 创建具名共享内存。`ingress = false` 表示从 SHM 转到 UDP，
+`true` 表示从 UDP 写入 SHM。`Inline` 由一个执行线程调用 `progress()`。
+`DedicatedThread` 由后台线程推进，此时通道及独立桥的 `progress()` 返回 `false`，
+`next_timeout()` 返回 `0ns`。`ExternalBridge` 的业务进程只创建 SHM，桥接进程调用
+`UdpEgressBridge::attach` 或 `UdpIngressBridge::attach`。使用专用线程时，业务端须持有
+Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停止。
+
+`bridge_status()` 返回 `Result<bool>`。先检查结果是否有错误，再读取布尔值。
+`false` 表示等待握手，`true` 表示已就绪。`Inline` 需要持续调用 `progress()` 推进握手。
+`ExternalBridge` 的业务侧没有网络引擎，查询状态返回 `BadConfig`，包长返回 0，
+请在独立桥上查询。入站桥收到首个兼容的 HELLO 后就绪。
+
+通用 `Both` 出站保留最后一个订阅槽，槽总数至少为 2。`FifoSpsc`、`FifoMpsc` 和
+`OrderedMpsc` 仍按原模式连接，可同时使用一个本机订阅者和一个出站桥。独立出站桥挂载到
+普通 IPC 时仍使用普通订阅槽。出站桥直接从 SHM 借用消息，复制到独立的 UDP 重传环后按批归还。
+`Inline` 入站的 `recv()` 和 `recv_copy()` 会驱动桥并等待网络输入，桥失败时前者返回
+空消息，后者返回错误。同一桥的显式和隐式步进均由一个线程负责。
+
+固定槽 `Both` 出站占用最后一个消费者，入站占用生产者 0。通过 `Both` 或 `Ipc::connect`
+打开这些索引会返回 `NoSubscriberSlots` 或 `NoPublisherSlots`。要同时本机和远端消费，
+请使用至少两个消费者的 SPMC 或 MPMC。固定槽 `ExternalBridge` 返回 `BadConfig`。
+后台等待策略 `IoWaitPolicy::Sleep` 在短暂自旋后休眠 200 µs，旧名称 `Futex` 仍可用。
+
+严格出站在收到兼容的 READY 后才开始读 SHM。静态多单播要求所有配置目标就绪，
+开放组播要求至少一个兼容成员就绪。单播和必需成员的窗口或包长不兼容时报 `BadConfig`。
+只有不兼容成员响应的开放组播在握手期限结束时报告拒绝。无响应时严格出站报告
+`TimedOut`，期限由 `udp.handshake_timeout` 指定，默认 1 秒。发送端必须在期限内处理完所需的
+READY，超时后收到的 READY 无法恢复会话。终止错误会保留至重建。
+业务要求远端就绪时，请在开始写入前检查状态。此前提交的消息可能已经进入本地 SHM。
+
+在 `RawPayloadSchema` 的 `StrictReliable` 模式下，源端允许的整帧必须能放入本机目标窗口。
+UDP 环取按系统页大小归一化后的 `ring_bytes`。
+
+| 方向 | 创建或挂载时的检查 |
+|---|---|
+| 内置出站桥 | 默认 SHM 字节窗口取 IPC 默认值和 UDP 环的较小值。显式窗口超过 UDP 环返回 `BadConfig` |
+| 独立出站桥 | 现有 SHM 字节窗口超过 UDP 环，`attach` 返回 `BadConfig` |
+| 内置或独立入站桥 | UDP 环超过 SHM 有效字节窗口，`create` 或 `attach` 返回 `BadConfig` |
+
+出站桥的 `publication_window()` 也约束直接挂载该 SHM 的 IPC 写者，`capacity()` 表示物理环容量。
+单帧超限返回 `MessageTooLarge`，暂时满窗按 `BackPressured` 处理。批量发布可能只接受前缀。
+`LocalPriority` 允许跳过目标无法接收的帧并增加 `dropped_remote_messages()`。
+`forwarded_messages()` 统计写入下一环的消息，确认最终交付应核对接收端数据。
+创建本地桥时只能检查本机配置。严格出站时，应将 `shm.publication_window` 设为所有接收端
+都能容纳的整帧字节数。例如本机 UDP 环为 64 KiB，最小远端环为 16 KiB，可设为 `16384`。
+普通正文上限为 16,376 B，带 TTL 为 16,368 B。严格变长桥在 HELLO 中声明最大整帧字节数。
+握手后同一已接纳成员修改窗口会导致 `BadConfig`。临时满窗仍按序重试。
+本地优先出站在远端拒绝后继续释放本地消息并累计丢弃数，`bridge_status()` 保留错误。
+
+原始字节桥转发剩余 TTL，UDP 接收端在完整帧连续可读时换算本地截止时间。
+等待期间已经过期的帧会被跳过。类型化桥跨桥后只保留值。
+以下共享内存发布与排序规则适用于 IPC 和 Both 的本机侧。
 
 ## 排序、窗口与发布协议
 

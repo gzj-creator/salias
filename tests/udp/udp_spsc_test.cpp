@@ -1,12 +1,20 @@
 #include "salias/salias.hpp"
+#include "udp/slud_wire.hpp"
+#include "udp/udp_socket.hpp"
 
 #include <gtest/gtest.h>
 
 #include <arpa/inet.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
+#if defined(__APPLE__)
+#include <sys/sockio.h>
+#endif
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,7 +22,9 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -31,6 +41,73 @@ static_assert(sizeof(Order24) == 24);
 
 using Order24Schema = salias::Schema<Order24, 0x5544503234ULL, 1>;
 using WrongOrderSchema = salias::Schema<Order24, 0x5544503234ULL, 2>;
+
+TEST(UdpSpscChannelTest, StartupMtuUsesLoopbackAndHonorsExplicitLimit) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 64, 1, 1,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1012};
+  auto receiver = Raw::create(cfg).value();
+  auto sub = receiver.subscriber().value();
+  ifreq request{};
+#if defined(__APPLE__)
+  std::strcpy(request.ifr_name, "lo0");
+#else
+  std::strcpy(request.ifr_name, "lo");
+#endif
+  ASSERT_EQ(::ioctl(sub.native_handle(), SIOCGIFMTU, &request), 0);
+  const auto budget = std::min(request.ifr_mtu - 28, 9216);
+  EXPECT_EQ(sub.effective_mtu_bytes(), budget);
+  cfg.peer = receiver.local_endpoint();
+  auto pub = Raw::connect(cfg).value().publisher().value();
+  EXPECT_EQ(pub.effective_mtu_bytes(), budget);
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  cfg.mtu_bytes = 512;
+  EXPECT_EQ(pub.effective_mtu_bytes(), budget);
+  cfg.peer = {};
+  auto fixed_rx = Fixed::create(cfg).value();
+  auto fixed_sub = fixed_rx.subscriber().value();
+  cfg.peer = fixed_rx.local_endpoint();
+  auto fixed_pub = Fixed::connect(cfg).value().publisher().value();
+  EXPECT_EQ(fixed_sub.effective_mtu_bytes(), 512u);
+  EXPECT_EQ(fixed_pub.effective_mtu_bytes(), 512u);
+  ASSERT_TRUE(fixed_sub.wait_ready(1s));
+  ASSERT_TRUE(fixed_pub.wait_ready(1s));
+  cfg.mtu_bytes = 95;
+  auto too_small = Raw::create(cfg);
+  ASSERT_FALSE(too_small);
+  EXPECT_EQ(too_small.error(), salias::Error::BadConfig);
+  cfg.mtu_bytes = 9217;
+  auto too_large = Fixed::connect(cfg);
+  ASSERT_FALSE(too_large);
+  EXPECT_EQ(too_large.error(), salias::Error::BadConfig);
+}
+
+TEST(UdpSpscChannelTest, DatagramCapacityAccountsForAlignmentCrcAndWholeSlots) {
+  using salias::udp::data_bytes;
+  EXPECT_EQ(data_bytes(1252, false, 8), 1224u);
+  EXPECT_EQ(data_bytes(1472, false, 8), 1448u);
+  EXPECT_EQ(data_bytes(1472, true, 8), 1440u);
+  EXPECT_EQ(data_bytes(8972, false, 8), 8944u);
+  EXPECT_EQ(data_bytes(8972, true, 24), 372u * 24);
+  using Schema = salias::Schema<std::array<std::byte, 100>, 1013, 1>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Schema, 64, 1, 1,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1013, .mtu_bytes = 128, .enable_crc32c = true};
+  auto rx = Fixed::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  auto pub = Fixed::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  ASSERT_TRUE(pub.send(Schema::message_type{}));
+  cfg.mtu_bytes = 127;
+  auto invalid = Fixed::connect(cfg);
+  ASSERT_FALSE(invalid);
+  EXPECT_EQ(invalid.error(), salias::Error::BadConfig);
+}
 
 // 用户态可编程丢包/乱序/篡改/重放 UDP 代理，用于确定性验证 SLUD v2 Selective Repeat 与 PTO 尾包恢复
 class LossyUdpProxy {
@@ -169,6 +246,127 @@ class LossyUdpProxy {
   std::jthread worker_;
 };
 
+TEST(UdpRingsUnitTest, MissingRangeCrossesBitmapWordsAndRingEnd) {
+  salias::detail::udp::SlotSackBitmap<256> bits;
+  for (std::uint64_t start = 0; start < 256; ++start) {
+    for (std::uint32_t gap = 1; gap < 256; ++gap) {
+      bits.reset();
+      bits.mark_and_advance(start, start + gap, 1);
+      ASSERT_EQ(bits.first_missing_count(start), gap);
+    }
+  }
+  salias::detail::udp::SlotSackBitmap<8> small;
+  small.mark_and_advance(6, 9, 1);
+  EXPECT_EQ(small.first_missing_count(6), 3u);
+}
+
+TEST(UdpRingsUnitTest, Crc32cMatchesKnownVectorAndSoftware) {
+  const char data[] = "123456789";
+  const auto bytes = std::as_bytes(std::span(data, 9));
+  auto crc = salias::udp::crc32c_update(~0u, bytes.first(5));
+  crc = salias::udp::crc32c_update(crc, bytes.subspan(5));
+  EXPECT_EQ(~crc, 0xe3069283u);
+  EXPECT_EQ(crc, salias::udp::crc_detail::update_sw(
+                     ~0u, reinterpret_cast<const std::uint8_t*>(data), 9));
+}
+
+TEST(UdpSpscChannelTest, TruncatedDatagramCannotHideNextPacket) {
+  using namespace salias::udp;
+  auto rx = UdpSocket::open_unicast({}).value();
+  auto tx = UdpSocket::open_unicast({}).value();
+  const auto peer = parse_ipv4_endpoint(rx.local_endpoint()).value();
+  std::array<std::byte, 32> bytes{};
+  OutgoingDatagram out{};
+  out.peer = &peer;
+  out.iov_count = 1;
+  out.iov[0] = {bytes.data(), bytes.size()};
+  ASSERT_TRUE(tx.send_one(out).value());
+  out.iov[0].iov_len = 4;
+  ASSERT_TRUE(tx.send_one(out).value());
+  std::array<IncomingDatagram, 2> packets{};
+  std::array<std::byte, 16> storage{};
+  packets[0].buffer = storage.data();
+  packets[1].buffer = storage.data() + 8;
+  packets[0].capacity = packets[1].capacity = 8;
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    const auto count = rx.recv_batch(packets).value();
+    if (!count) continue;
+    ASSERT_EQ(count, 1u);
+    EXPECT_EQ(packets[0].size, 4u);
+    return;
+  }
+  FAIL() << "valid datagram missing";
+}
+
+TEST(UdpSpscChannelTest, ProfileSetsInitialFlushPolicy) {
+  using Var = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 64, 1, 1,
+                                     salias::Transport::Udp>;
+  for (auto profile : {salias::Profile::Throughput, salias::Profile::LowLatency}) {
+    salias::UdpConfig cfg{.channel_id = 1033, .profile = profile};
+    auto rx = Var::create(cfg).value();
+    cfg.peer = rx.local_endpoint();
+    auto var = Var::connect(cfg).value().publisher().value();
+    auto fixed = Fixed::connect(cfg).value().publisher().value();
+    EXPECT_EQ(var.auto_flush(), profile == salias::Profile::LowLatency);
+    EXPECT_EQ(fixed.auto_flush(), var.auto_flush());
+    var.set_auto_flush(!var.auto_flush());
+    EXPECT_NE(fixed.auto_flush(), var.auto_flush());
+  }
+}
+
+TEST(UdpSpscChannelTest, ExpiredWindowReturnsCreditWithoutTailProbe) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  for (int method = 0; method < 3; ++method) {
+    salias::UdpConfig cfg{.channel_id = 1034, .ring_bytes = 16384, .mtu_bytes = 1472};
+    auto rx = Raw::create(cfg).value();
+    auto sub = rx.subscriber().value();
+    cfg.peer = rx.local_endpoint();
+    auto tx = Raw::connect(cfg).value();
+    auto pub = tx.publisher().value();
+    ASSERT_TRUE(sub.wait_ready(1s));
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!tx.connected_consumer_count() && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress());
+    }
+    ASSERT_EQ(tx.connected_consumer_count(), 1u);
+    ASSERT_TRUE(pub.send_for(std::vector<std::byte>(rx.capacity() - 16), 0ns));
+    // 只驱动接收端，跳过最后一帧后应主动发 SM。
+    while (!sub.expired_messages() && std::chrono::steady_clock::now() < deadline) {
+      if (method == 0) EXPECT_FALSE(sub.try_recv());
+      if (method == 1) EXPECT_FALSE(sub.try_recv_copy<int>().value());
+      if (method == 2) EXPECT_EQ(sub.poll([](const salias::Message&) noexcept {}), 0u);
+    }
+    ASSERT_EQ(sub.expired_messages(), 1u);
+    // 发布端满窗重试会收控制报文，期间不再驱动接收端，PTO 无法帮忙。
+    bool accepted = false;
+    while (!accepted && std::chrono::steady_clock::now() < deadline) {
+      auto next = pub.send(42);
+      if (!next) { ASSERT_EQ(next.error(), salias::Error::BackPressured); }
+      accepted = next.has_value();
+    }
+    EXPECT_TRUE(accepted);
+  }
+}
+
+TEST(UdpRingsUnitTest, GapMakesAlreadyBufferedFrameReadableWithoutMoreData) {
+  using namespace salias::detail::udp;
+  std::array<std::byte, 128> tx_storage{}, rx_storage{};
+  UdpVarTxRing tx({}, tx_storage.data(), 64);
+  UdpVarRxRing rx({}, rx_storage.data(), 64);
+  const std::array payload{std::byte{43}};
+  ASSERT_TRUE(tx.try_push(payload, 100));
+  ASSERT_TRUE(rx.ingest_bytes(16, tx.slice(0, tx.unsent_bytes()), 1000));
+  EXPECT_FALSE(rx.try_read(1000));
+  rx.skip_to_gap(16, 1010);
+  auto msg = rx.try_read(1011);
+  ASSERT_TRUE(msg);
+  EXPECT_EQ(msg->expires_at_monotonic_ns, 1110u);
+  EXPECT_TRUE(std::ranges::equal(msg->payload, payload));
+}
+
 TEST(UdpRingsUnitTest, SackBitmapAndByteIntervalsCoalesceOutOfOrderSlices) {
   salias::detail::udp::SlotSackBitmap<128> bitmap;
   EXPECT_EQ(bitmap.mark_and_advance(0, 2, 3), 0u);  // [2, 5) 乱序先到
@@ -183,6 +381,120 @@ TEST(UdpRingsUnitTest, SackBitmapAndByteIntervalsCoalesceOutOfOrderSlices) {
   EXPECT_EQ(intervals.first_missing_bytes(0), 1440u);
   EXPECT_EQ(intervals.mark_and_advance(0, 0, 1440), 1632u);
   EXPECT_FALSE(intervals.has_out_of_order());
+}
+
+// 先销毁所有发送端 Channel 句柄，再让存活的发布端处理 READY 和后续数据。
+template <class Channel>
+void check_publisher_lifetime(salias::UdpFanout fanout) {
+  salias::UdpConfig cfg{.channel_id = 1010, .fanout = fanout};
+  auto rx = Channel::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  auto pub = [&] {
+    auto tx = Channel::connect(cfg).value();
+    auto first = tx.publisher().value();
+    if constexpr (std::is_copy_constructible_v<decltype(first)>) {
+      return decltype(first)(first);
+    } else {
+      return first;
+    }
+  }();
+
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.progress());
+  ASSERT_TRUE(pub.wait_ready(1s));
+  ASSERT_TRUE(pub.send(Order24{42, 1001, 3, 1}));
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    ASSERT_TRUE(pub.progress());
+    auto got = sub.try_recv_copy();
+    ASSERT_TRUE(got);
+    if (!*got) continue;
+    EXPECT_EQ((*got)->seq, 42u);
+    EXPECT_EQ((*got)->price, 1001u);
+    return;
+  }
+  FAIL() << "publisher did not deliver after channel destruction";
+}
+
+TEST(UdpSpscChannelTest, PublisherOutlivesChannel) {
+  using Var = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 64, 1, 1,
+                                     salias::Transport::Udp>;
+  for (auto fanout : {salias::UdpFanout::Unicast, salias::UdpFanout::MultiUnicast}) {
+    SCOPED_TRACE(static_cast<int>(fanout));
+    check_publisher_lifetime<Var>(fanout);
+    check_publisher_lifetime<Fixed>(fanout);
+  }
+}
+
+TEST(UdpSpscChannelTest, UnknownWindowDefersLargeFramesAndKeepsSmallFramesFlowing) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  const auto window = std::max<std::size_t>(16384, ::getpagesize());
+  salias::UdpConfig cfg{.channel_id = 1014, .ring_bytes = window};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  cfg.ring_bytes = 4 * window;
+  auto pub = Raw::connect(cfg).value().publisher().value();
+  const std::vector<std::byte> large(std::max<std::size_t>(20000, window + 1));
+  auto sent = pub.send(large);
+  ASSERT_FALSE(sent);
+  EXPECT_EQ(sent.error(), salias::Error::BackPressured);
+  const std::array<std::span<const std::byte>, 1> batch{large};
+  auto batched = pub.send_batch(batch);
+  ASSERT_FALSE(batched);
+  EXPECT_EQ(batched.error(), salias::Error::BackPressured);
+  ASSERT_TRUE(pub.send(43));
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  auto receive = [&] {
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    do {
+      (void)pub.progress();
+      if (auto msg = sub.try_recv_copy<int>().value()) return *msg;
+    } while (std::chrono::steady_clock::now() < deadline);
+    return -1;
+  };
+  EXPECT_EQ(receive(), 43);
+  auto rejected = pub.send(large);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), salias::Error::MessageTooLarge);
+  auto ttl = pub.try_claim_for(window - 8, 1s);
+  ASSERT_FALSE(ttl);
+  EXPECT_EQ(ttl.error(), salias::Error::MessageTooLarge);
+  ASSERT_TRUE(pub.send(44));
+  EXPECT_EQ(receive(), 44);
+}
+
+TEST(UdpSpscChannelTest, BufferedFrameExpiresWithoutAnotherDatagram) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                             salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1011};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  auto tx = Raw::connect(cfg).value();
+  auto pub = tx.publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+
+  // 三帧合包，读到首帧即可确认带 TTL 的帧也已进入接收环。
+  pub.set_auto_flush(false);
+  ASSERT_TRUE(pub.send(1));
+  ASSERT_TRUE(pub.send_for(2, 5ms));
+  ASSERT_TRUE(pub.send(3));
+  ASSERT_TRUE(pub.progress());
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  std::optional<int> first;
+  while (!first && std::chrono::steady_clock::now() < deadline) {
+    first = sub.try_recv_copy<int>().value();
+  }
+  ASSERT_EQ(first, 1);
+  std::this_thread::sleep_for(15ms);
+  EXPECT_EQ(sub.try_recv_copy<int>().value(), 3);
+  EXPECT_EQ(sub.expired_messages(), 1u);
 }
 
 TEST(UdpSpscChannelTest, VariableLengthCoalescingLargeFragmentsWrapAndSparseSm) {

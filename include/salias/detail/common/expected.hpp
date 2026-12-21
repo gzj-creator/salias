@@ -109,6 +109,14 @@ struct IsUnexpected<std::unexpected<E>> : std::true_type {};
 #endif
 
 template <class T, class E>
+class Expected;
+
+template <class T>
+struct IsExpected : std::false_type {};
+template <class T, class E>
+struct IsExpected<Expected<T, E>> : std::true_type {};
+
+template <class T, class E>
 class Expected {
   static_assert(!std::is_reference_v<T>, "Expected<T&, E> is not supported");
   static_assert(!std::is_same_v<E, void>, "Expected<T, void> is ill-formed");
@@ -125,6 +133,37 @@ class Expected {
   static constexpr bool kTrivialMoveAssign =
       kTrivialDtor && kTrivialMoveCtor &&
       std::is_trivially_move_assignable_v<T> && std::is_trivially_move_assignable_v<E>;
+
+  // 跨状态赋值时，至少有一侧必须能无异常地转移所有权。
+  static constexpr bool kCanRestore =
+      std::is_nothrow_move_constructible_v<T> || std::is_nothrow_move_constructible_v<E>;
+
+  template <class New, class Old, class Arg>
+  static constexpr void replace_member(New* target, Old* active, Arg&& arg) {
+    if constexpr (std::is_nothrow_constructible_v<New, Arg>) {
+      std::destroy_at(active);
+      std::construct_at(target, std::forward<Arg>(arg));
+    } else if constexpr (std::is_nothrow_move_constructible_v<New>) {
+      New temporary(std::forward<Arg>(arg));
+      std::destroy_at(active);
+      std::construct_at(target, std::move(temporary));
+    } else {
+      static_assert(std::is_nothrow_move_constructible_v<Old>);
+      struct Rollback {
+        Old* slot;
+        Old saved;
+        constexpr ~Rollback() {
+          if (slot) std::construct_at(slot, std::move(saved));
+        }
+      } guard{active, std::move(*active)};
+      std::destroy_at(active);
+      std::construct_at(target, std::forward<Arg>(arg));
+      guard.slot = nullptr;
+    }
+  }
+
+  // Result<bool> 必须转换成功值并传播错误。operator bool() 只表示源结果是否成功。
+  static constexpr bool kBoolean = std::is_same_v<std::remove_cv_t<T>, bool>;
 
   template <class U, class G>
   static constexpr bool kConvertsFromExpected =
@@ -202,7 +241,7 @@ class Expected {
 
   template <class U, class G>
     requires (!(std::is_same_v<T, U> && std::is_same_v<E, G>) &&
-              !kConvertsFromExpected<U, G> &&
+              (kBoolean || !kConvertsFromExpected<U, G>) &&
               std::is_constructible_v<T, const U&> &&
               std::is_constructible_v<E, const G&>)
   constexpr explicit(!std::is_convertible_v<const U&, T> || !std::is_convertible_v<const G&, E>)
@@ -219,7 +258,7 @@ class Expected {
 
   template <class U, class G>
     requires (!(std::is_same_v<T, U> && std::is_same_v<E, G>) &&
-              !kConvertsFromExpected<U, G> &&
+              (kBoolean || !kConvertsFromExpected<U, G>) &&
               std::is_constructible_v<T, U> &&
               std::is_constructible_v<E, G>)
   constexpr explicit(!std::is_convertible_v<U, T> || !std::is_convertible_v<G, E>)
@@ -236,6 +275,7 @@ class Expected {
 
   template <class U = T>
     requires (!std::is_same_v<std::remove_cvref_t<U>, Expected> &&
+              !(kBoolean && IsExpected<std::remove_cvref_t<U>>::value) &&
               !std::is_same_v<std::remove_cvref_t<U>, std::in_place_t> &&
               !IsUnexpected<std::remove_cvref_t<U>>::value &&
               std::is_constructible_v<T, U>)
@@ -282,7 +322,7 @@ class Expected {
   constexpr Expected& operator=(const Expected& other)
       noexcept(std::is_nothrow_copy_constructible_v<T> && std::is_nothrow_copy_assignable_v<T> &&
                std::is_nothrow_copy_constructible_v<E> && std::is_nothrow_copy_assignable_v<E>)
-    requires (!kTrivialCopyAssign && std::is_copy_constructible_v<T> && std::is_copy_assignable_v<T> &&
+    requires (kCanRestore && !kTrivialCopyAssign && std::is_copy_constructible_v<T> && std::is_copy_assignable_v<T> &&
               std::is_copy_constructible_v<E> && std::is_copy_assignable_v<E>)
   {
     if (this == &other) return *this;
@@ -291,12 +331,12 @@ class Expected {
     } else if (!has_val_ && !other.has_val_) {
       storage_.err_ = other.storage_.err_;
     } else if (other.has_val_) {
-      destroy();
-      std::construct_at(std::addressof(storage_.val_), other.storage_.val_);
+      replace_member(std::addressof(storage_.val_), std::addressof(storage_.err_),
+                     other.storage_.val_);
       has_val_ = true;
     } else {
-      destroy();
-      std::construct_at(std::addressof(storage_.err_), other.storage_.err_);
+      replace_member(std::addressof(storage_.err_), std::addressof(storage_.val_),
+                     other.storage_.err_);
       has_val_ = false;
     }
     return *this;
@@ -310,7 +350,7 @@ class Expected {
   constexpr Expected& operator=(Expected&& other)
       noexcept(std::is_nothrow_move_constructible_v<T> && std::is_nothrow_move_assignable_v<T> &&
                std::is_nothrow_move_constructible_v<E> && std::is_nothrow_move_assignable_v<E>)
-    requires (!kTrivialMoveAssign && std::is_move_constructible_v<T> && std::is_move_assignable_v<T> &&
+    requires (kCanRestore && !kTrivialMoveAssign && std::is_move_constructible_v<T> && std::is_move_assignable_v<T> &&
               std::is_move_constructible_v<E> && std::is_move_assignable_v<E>)
   {
     if (this == &other) return *this;
@@ -319,12 +359,12 @@ class Expected {
     } else if (!has_val_ && !other.has_val_) {
       storage_.err_ = std::move(other.storage_.err_);
     } else if (other.has_val_) {
-      destroy();
-      std::construct_at(std::addressof(storage_.val_), std::move(other.storage_.val_));
+      replace_member(std::addressof(storage_.val_), std::addressof(storage_.err_),
+                     std::move(other.storage_.val_));
       has_val_ = true;
     } else {
-      destroy();
-      std::construct_at(std::addressof(storage_.err_), std::move(other.storage_.err_));
+      replace_member(std::addressof(storage_.err_), std::addressof(storage_.val_),
+                     std::move(other.storage_.err_));
       has_val_ = false;
     }
     return *this;
@@ -337,21 +377,23 @@ class Expected {
   template <class U = T>
     requires (!std::is_same_v<std::remove_cvref_t<U>, Expected> &&
               !IsUnexpected<std::remove_cvref_t<U>>::value &&
-              std::is_constructible_v<T, U> && std::is_assignable_v<T&, U>)
+              std::is_constructible_v<T, U> && std::is_assignable_v<T&, U> &&
+              (kCanRestore || std::is_nothrow_constructible_v<T, U>))
   constexpr Expected& operator=(U&& v)
       noexcept(std::is_nothrow_constructible_v<T, U> && std::is_nothrow_assignable_v<T&, U>) {
     if (has_val_) {
       storage_.val_ = std::forward<U>(v);
     } else {
-      destroy();
-      std::construct_at(std::addressof(storage_.val_), std::forward<U>(v));
+      replace_member(std::addressof(storage_.val_), std::addressof(storage_.err_),
+                     std::forward<U>(v));
       has_val_ = true;
     }
     return *this;
   }
 
   template <class G>
-    requires (std::is_constructible_v<E, const G&> && std::is_assignable_v<E&, const G&>)
+    requires (std::is_constructible_v<E, const G&> && std::is_assignable_v<E&, const G&> &&
+              (kCanRestore || std::is_nothrow_constructible_v<E, const G&>))
   constexpr Expected& operator=(const Unexpected<G>& u)
       noexcept(std::is_nothrow_constructible_v<E, const G&> && std::is_nothrow_assignable_v<E&, const G&>) {
     assign_err(u.error());
@@ -359,7 +401,8 @@ class Expected {
   }
 
   template <class G>
-    requires (std::is_constructible_v<E, G> && std::is_assignable_v<E&, G>)
+    requires (std::is_constructible_v<E, G> && std::is_assignable_v<E&, G> &&
+              (kCanRestore || std::is_nothrow_constructible_v<E, G>))
   constexpr Expected& operator=(Unexpected<G>&& u)
       noexcept(std::is_nothrow_constructible_v<E, G> && std::is_nothrow_assignable_v<E&, G>) {
     assign_err(std::move(u).error());
@@ -368,7 +411,8 @@ class Expected {
 
 #if defined(__cpp_lib_expected)
   template <class G>
-    requires (std::is_constructible_v<E, const G&> && std::is_assignable_v<E&, const G&>)
+    requires (std::is_constructible_v<E, const G&> && std::is_assignable_v<E&, const G&> &&
+              (kCanRestore || std::is_nothrow_constructible_v<E, const G&>))
   constexpr Expected& operator=(const std::unexpected<G>& u)
       noexcept(std::is_nothrow_constructible_v<E, const G&> && std::is_nothrow_assignable_v<E&, const G&>) {
     assign_err(u.error());
@@ -376,7 +420,8 @@ class Expected {
   }
 
   template <class G>
-    requires (std::is_constructible_v<E, G> && std::is_assignable_v<E&, G>)
+    requires (std::is_constructible_v<E, G> && std::is_assignable_v<E&, G> &&
+              (kCanRestore || std::is_nothrow_constructible_v<E, G>))
   constexpr Expected& operator=(std::unexpected<G>&& u)
       noexcept(std::is_nothrow_constructible_v<E, G> && std::is_nothrow_assignable_v<E&, G>) {
     assign_err(std::move(u).error());
@@ -469,8 +514,8 @@ class Expected {
     if (!has_val_) {
       storage_.err_ = std::forward<Err>(e);
     } else {
-      destroy();
-      std::construct_at(std::addressof(storage_.err_), std::forward<Err>(e));
+      replace_member(std::addressof(storage_.err_), std::addressof(storage_.val_),
+                     std::forward<Err>(e));
       has_val_ = false;
     }
   }

@@ -28,9 +28,11 @@ namespace salias::detail::udp {
 
 inline constexpr std::size_t kVarHeaderBytes = 8;
 inline constexpr std::size_t kVarFrameAlign = 8;
+// 对端可能运行在 4 KiB 页的主机上。握手前只使用所有接收环都能保证的窗口。
+inline constexpr std::size_t kMinVarRingBytes = 4096;
 inline constexpr std::uint32_t kVarFlagBegin = 1u << 0;
 inline constexpr std::uint32_t kVarFlagEnd = 1u << 1;
-inline constexpr std::uint32_t kVarFlagPadding = 1u << 2;
+inline constexpr std::uint32_t kVarFlagPadding = 1u << 2;  // 兼容 v2 接收，双映射发送环无需填充帧。
 inline constexpr std::uint32_t kVarFlagCommitted = 1u << 3;
 inline constexpr std::uint32_t kVarFlagHasExpiry = 1u << 4;
 inline constexpr std::uint32_t kVarStandardFlags =
@@ -60,7 +62,6 @@ class UdpVarTxRing {
         base_(double_mapped_base),
         capacity_(capacity_bytes),
         mask_(capacity_bytes - 1u),
-        remote_window_bytes_(capacity_bytes),
         producer_id_(producer_id) {}
 
   [[nodiscard]] channel::ClaimResult try_claim(
@@ -74,8 +75,8 @@ class UdpVarTxRing {
     if (total > capacity_) {
       return unexpected(channel::PublishError::MessageTooLarge);
     }
-    const std::size_t window = std::min(capacity_, remote_window_bytes_);
-    if (total > window) {
+    const std::size_t window = effective_window();
+    if (remote_window_bytes_ != 0 && total > window) {
       return unexpected(channel::PublishError::MessageTooLarge);
     }
     if ((committed_tail_ - acked_head_) + total > window) {
@@ -172,9 +173,7 @@ class UdpVarTxRing {
   }
 
   void set_remote_window_bytes(std::size_t window_bytes) noexcept {
-    if (window_bytes > 0) {
-      remote_window_bytes_ = std::min(window_bytes, capacity_);
-    }
+    remote_window_bytes_ = std::min(window_bytes, capacity_);
   }
 
   [[nodiscard]] std::uint64_t acked_head() const noexcept { return acked_head_; }
@@ -185,7 +184,7 @@ class UdpVarTxRing {
   }
   [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
   [[nodiscard]] std::size_t effective_window() const noexcept {
-    return std::min(capacity_, remote_window_bytes_);
+    return remote_window_bytes_ ? remote_window_bytes_ : std::min(capacity_, kMinVarRingBytes);
   }
   [[nodiscard]] bool has_outstanding_claim() const noexcept { return claimed_; }
 
@@ -260,12 +259,14 @@ class UdpVarRxRing {
     return true;
   }
 
-  void skip_to_gap(std::uint64_t new_pos) noexcept {
+  void skip_to_gap(std::uint64_t new_pos, std::uint64_t now_ns = 0) noexcept {
     if (new_pos > contiguous_tail_) {
       contiguous_tail_ = sack_.skip_to(new_pos);
       scanned_tail_ = new_pos;
       if (read_cursor_ < new_pos) read_cursor_ = new_pos;
       if (consumed_head_ < new_pos) consumed_head_ = new_pos;
+      // GAP 可能直接接上已缓存的乱序片段，此后未必还有新包触发扫描。
+      scan_newly_contiguous_frames(now_ns);
     }
   }
 

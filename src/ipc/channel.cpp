@@ -62,11 +62,11 @@ inline constexpr std::uint32_t kNamedVersion = 16;  // schema 元数据协议版
 inline constexpr std::size_t kControlSize = 16u * 1024u;  // 控制段固定 16 KiB。
 inline constexpr std::size_t kCacheLineGuard = 128;  // 双 cache line 填充宽度，规避伪共享。
 inline constexpr std::size_t kMaxProducers = 16;  // 单 channel 最大 producer 数。
+inline constexpr std::uint32_t kEgressReader = 0x45475253;  // EGRS，最后一个槽由出站桥独占。
 inline constexpr std::size_t kMaxConsumers = 8;   // 单 channel 最大 consumer 数。
 // 非法端点哨兵值，用于标记未分配或无效的 producer/consumer id。
 inline constexpr std::uint32_t kInvalidEndpoint = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint64_t kDeadProcessStartToken = std::numeric_limits<std::uint64_t>::max();
-inline constexpr std::size_t kLowLatencyWindow = 256 * 1024;
 inline constexpr std::uint32_t kReady = 1;
 inline constexpr std::uint32_t kRetired = 2;
 
@@ -260,14 +260,6 @@ inline constexpr bool kFanout =
 // 协议由创建者选定，连接者校验有效窗口后复用它。低延迟环始终保留一个空帧头。
 bool valid_profile(Profile profile) noexcept {
   return profile == Profile::Throughput || profile == Profile::LowLatency;
-}
-
-std::uint64_t effective_window(std::uint64_t window, std::uint64_t capacity,
-                               Profile profile) noexcept {
-  if (window != 0) return window;
-  if (profile == Profile::Throughput) return capacity;
-  if (capacity <= frame::kHeaderSize) return 0;
-  return std::min<std::uint64_t>(capacity - frame::kHeaderSize, kLowLatencyWindow);
 }
 
 bool is_valid_publication_window(std::uint64_t window, std::uint64_t capacity,
@@ -898,7 +890,7 @@ class NamedChannelState {
         .fetch_and(~(1u << id), std::memory_order_release);
   }
 
-  Result<ConsumerRegistration> acquire_consumer() noexcept {
+  Result<ConsumerRegistration> acquire_consumer(bool egress) noexcept {
     NamedControl* control = control_.control();
     if (control == nullptr) {
       return salias::detail::unexpected(Error::BadConfig);
@@ -915,7 +907,10 @@ class NamedChannelState {
 
     const auto pid = static_cast<std::uint32_t>(::getpid());
     const auto start = process_start_token(pid);
-    for (std::uint32_t consumer_id = 0; consumer_id < control->num_consumers; ++consumer_id) {
+    const bool reserved = control->reserved == kEgressReader;
+    const auto limit = control->num_consumers - (reserved && !egress ? 1u : 0u);
+    const auto first = reserved && egress ? limit - 1u : 0u;
+    for (std::uint32_t consumer_id = first; consumer_id < limit; ++consumer_id) {
       auto& slot = control->consumers[consumer_id];
       auto state = std::atomic_ref<std::uint64_t>(slot.state);
       std::uint64_t observed = state.load(std::memory_order_acquire);
@@ -1178,9 +1173,9 @@ class NamedChannelState {
 /// @note 任意 ring 创建失败时回滚已建段；最后以 release 内存序写 ready=1 唤醒连接端。
 template <Mode M>
 Result<NamedChannelState<M>> create_named_state(const Config& config,
-                                                detail::SchemaDescriptor schema) {
+                                                detail::SchemaDescriptor schema, bool egress) {
   const auto capacity = config.capacity;
-  const auto window = effective_window(config.publication_window, capacity, config.profile);
+  const auto window = detail::ipc_publication_window(config);
   // Ordered 共用全局序号，其他环可同时领先。FIFO 仅需对比本环的序号。
   const std::uint32_t sequence_domains =
       kOrdering<M> == channel::Order::Ordered ? config.num_producers : 1;
@@ -1247,7 +1242,8 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
     control->schema_version = schema.version;
     control->schema_flags = schema.typed ? 1u : 0u;
     control->num_producers = config.num_producers;
-    control->num_consumers = config.num_consumers;
+    control->reserved = egress ? kEgressReader : 0;
+    control->num_consumers = egress ? std::max(2u, config.num_consumers) : config.num_consumers;
     control->profile = config.profile;
     control->publication_window = window;
     if (config.profile == Profile::LowLatency) {
@@ -1309,8 +1305,10 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
   if (control->mode != static_cast<std::uint32_t>(M) ||
       !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
       control->num_producers > kMaxProducers || control->num_consumers == 0 ||
-      control->num_consumers > kMaxConsumers || (!kFanout<M> && control->num_consumers != 1) ||
-      (kSingleProducer<M> && control->num_producers != 1) || control->reserved != 0 ||
+      control->num_consumers > kMaxConsumers ||
+      (!kFanout<M> && control->num_consumers != (control->reserved == kEgressReader ? 2u : 1u)) ||
+      (kSingleProducer<M> && control->num_producers != 1) ||
+      (control->reserved != 0 && (control->reserved != kEgressReader || control->num_consumers < 2)) ||
       !valid_frame_budget(control->capacity, control->publication_window,
                           control->profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
@@ -1354,8 +1352,8 @@ template <Mode M>
 struct ChannelTraits {
   using State = NamedChannelState<M>;  ///< 该模式对应的具名状态类型。
   /// @brief 创建具名 channel。
-  static Result<State> create(const Config& config, detail::SchemaDescriptor schema) {
-    return create_named_state<M>(config, schema);
+  static Result<State> create(const Config& config, detail::SchemaDescriptor schema, bool egress) {
+    return create_named_state<M>(config, schema, egress);
   }
   /// @brief 连接已存在的具名 channel。
   static Result<State> connect(std::string_view name, detail::SchemaDescriptor schema) {
@@ -1425,6 +1423,14 @@ struct SubscriberEndpoint {
   Rx rx;                                                               ///< 接收句柄。
 };
 
+std::size_t detail::ipc_publication_window(const Config& config) noexcept {
+  constexpr std::size_t kLowLatencyWindow = 256 * 1024;
+  if (config.publication_window != 0) return config.publication_window;
+  if (config.profile == Profile::Throughput) return config.capacity;
+  if (config.capacity <= frame::kHeaderSize) return 0;
+  return std::min(config.capacity - frame::kHeaderSize, kLowLatencyWindow);
+}
+
 /// @brief 构造 channel，接管共享状态。
 template <Mode M>
 Channel<M, RawPayloadSchema>::Channel(std::shared_ptr<ChannelState<M>> state) noexcept
@@ -1442,10 +1448,10 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config) {
 
 template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
-    const Config& config, detail::SchemaDescriptor schema) {
+    const Config& config, detail::SchemaDescriptor schema, bool egress) {
   try {
     if (!is_valid_huge_capacity(config.capacity, config.huge)) return salias::detail::unexpected(Error::BadConfig);
-    auto named = ChannelTraits<M>::create(config, schema);
+    auto named = ChannelTraits<M>::create(config, schema, egress);
     if (!named) {
       return salias::detail::unexpected(named.error());
     }
@@ -1515,11 +1521,16 @@ std::size_t Channel<M, RawPayloadSchema>::publication_window() const noexcept {
 
 template <Mode M>
 Result<Subscriber<M>> Channel<M, RawPayloadSchema>::subscriber() noexcept {
+  return open_subscriber(false);
+}
+
+template <Mode M>
+Result<Subscriber<M>> Channel<M, RawPayloadSchema>::open_subscriber(bool egress) noexcept {
   if (state_ == nullptr) {
     return salias::detail::unexpected(Error::BadConfig);
   }
   try {
-    auto registration = state_->channel.acquire_consumer();
+    auto registration = state_->channel.acquire_consumer(egress);
     if (!registration) {
       return salias::detail::unexpected(registration.error());
     }
@@ -1791,7 +1802,12 @@ std::size_t Subscriber<M, RawPayloadSchema>::fetch_batch(Message* out, std::uint
   return endpoint_->rx.try_recv_run(out, cap);
 }
 
-/// @brief 提交 fetch_batch 累积的消费进度，使已读消息对生产者可见（释放槽位）。
+/// @brief 仅推进借用消息的本地游标，由桥接批末统一归还。
+template <Mode M>
+void Subscriber<M, RawPayloadSchema>::consume(const Message& message) noexcept {
+  endpoint_->rx.consume(message);
+}
+
 template <Mode M>
 void Subscriber<M, RawPayloadSchema>::flush_batch() noexcept {
   if (endpoint_ != nullptr) {

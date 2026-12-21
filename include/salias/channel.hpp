@@ -26,6 +26,13 @@
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
 
+namespace detail {
+namespace both {
+struct EgressAccess;
+}
+std::size_t ipc_publication_window(const Config& config) noexcept;
+}
+
 // 前向声明：通道的共享状态实现细节，定义于 L5 channel 实现层，公共头仅暴露指针。
 template <Mode M>
 struct ChannelState;
@@ -100,7 +107,10 @@ class Channel<M, RawPayloadSchema> {
   [[nodiscard]] std::size_t publication_window() const noexcept;
 
  private:
-  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema);
+  friend struct detail::both::EgressAccess;
+  Result<Subscriber<M>> open_subscriber(bool egress) noexcept;
+  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema,
+                                             bool egress = false);
   static Result<Channel> connect_with_schema(std::string_view name,
                                              detail::SchemaDescriptor schema);
 
@@ -164,6 +174,7 @@ class Channel<M, Schema> {
   }
 
  private:
+  friend struct detail::both::EgressAccess;
   explicit Channel(Channel<M, RawPayloadSchema> channel) noexcept : channel_(std::move(channel)) {}
 
   Channel<M, RawPayloadSchema> channel_;

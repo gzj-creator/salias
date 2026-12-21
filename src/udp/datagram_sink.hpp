@@ -106,7 +106,7 @@ class DatagramSink {
     if (fanout_ != UdpFanout::MultiUnicast) {
       if (!socket_connected_ && !primary_target_.valid_port()) return std::size_t{0};
       const std::size_t count = std::min(packets.size(), kMaxBatchPackets);
-      std::array<OutgoingDatagram, kMaxBatchPackets> batch{};
+      auto& batch = batch_;
       for (std::size_t i = 0; i < count; ++i) {
         batch[i].peer = socket_connected_ ? nullptr : &primary_target_;
         fill_outgoing_iov(batch[i], packets[i]);
@@ -117,7 +117,7 @@ class DatagramSink {
     // MultiUnicast：共享物理内存 iovec，单次 sendmmsg 向所有对端扇出
     if (peers_.empty()) return std::size_t{0};
     const std::size_t num_peers = peers_.size();
-    std::array<OutgoingDatagram, kMaxBatchPackets> fanout_batch{};
+    auto& fanout_batch = batch_;
     std::size_t logical_sent = 0;
 
     if (num_peers <= kMaxBatchPackets) {
@@ -140,15 +140,7 @@ class DatagramSink {
           return salias::unexpected(sent_dgrams.error());
         }
         const std::size_t completed_pkts = *sent_dgrams / num_peers;
-        // 若发生内核缓冲区半截截断，补齐当前逻辑包剩余对端以保持各对端序号一致
-        const std::size_t rem = *sent_dgrams % num_peers;
-        if (rem != 0) {
-          for (std::size_t r = rem; r < num_peers; ++r) {
-            (void)sock.send_one(fanout_batch[completed_pkts * num_peers + r]);
-          }
-          logical_sent += completed_pkts + 1;
-          break;
-        }
+        // 只确认全部目标都已发出的前缀。下一轮重发部分完成的包，接收环按流位置去重。
         logical_sent += completed_pkts;
         if (completed_pkts < group) break;
       }
@@ -166,7 +158,8 @@ class DatagramSink {
           fanout_batch[i].peer = &peers_[base + i];
         }
         auto r = sock.send_batch(std::span<OutgoingDatagram>(fanout_batch.data(), chunk));
-        if (!r || *r == 0) return logical_sent;
+        if (!r && logical_sent == 0) return salias::unexpected(r.error());
+        if (!r || *r != chunk) return logical_sent;
       }
       ++logical_sent;
     }
@@ -191,6 +184,7 @@ class DatagramSink {
   [[nodiscard]] std::span<const Ipv4Endpoint> peers() const noexcept { return peers_; }
 
  private:
+  std::array<OutgoingDatagram, kMaxBatchPackets> batch_{};
   UdpFanout fanout_ = UdpFanout::Unicast;
   Ipv4Endpoint primary_target_{};
   std::vector<Ipv4Endpoint> peers_{};

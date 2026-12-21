@@ -1,5 +1,29 @@
 # 通道接口迁移
 
+## 采用 UDP 和 Both 的开发分支
+
+使用同一版本的头文件、模块和静态库重编调用方。`Channel`、`FixedChannel` 和 `LatestChannel`
+增加了默认值为 `Transport::Ipc` 的模板参数。`LatestChannel` 当前仅实现 IPC。
+使用头文件的 C++20 调用方可与本分支的 C++23 库混链。`salias::Result<T>` 采用库内
+`Expected`。需要构造错误时可用 `salias::unexpected`，启用异常时捕获
+`salias::BadExpectedAccess<salias::Error>` 来处理对错误结果调用 `value()` 的情况。
+
+升级 UDP 发布者时检查批末的 `progress()`。`Throughput` 默认合包，要求逐条发送的应用可用
+`LowLatency` 或 `set_auto_flush(true)`。使用 `Both` 的具名 SHM 进程请一起升级并重建通道。
+出站通用通道在 v16 保留字中标记独立读槽，带桥固定通道使用 v2 控制段记录桥接方向。
+旧版连接者会拒绝这些控制段。纯 IPC 的控制段不变。
+
+使用原始字节 `Both` 桥前，按照[窗口与驱动规则](../11-L7-api.md#udp-和-both-的窗口与驱动)
+核对两个方向的窗口。显式窗口冲突时可增大目标环或缩小源端窗口。检查大消息的发布返回值，
+遇到 `MessageTooLarge` 应调整消息或窗口。使用后台桥时由其专用线程推进网络。
+
+`UdpConfig::mtu_bytes` 默认值由 `1472` 改为 `0`，端点启动时自动选择。
+原先按 1,472 B 规划的网络可显式设置该上限。严格变长出站在 SLUD v2 HELLO 末尾增加
+8 B 整帧上限，要求 READY 回显容量标志。滚动升级时先更新接收端，旧接收端窗口足够但缺少
+回显时，严格单播出站报告 `VersionMismatch`。新接收端仍接受符合包长限制的基础 HELLO。
+创建成功表示本地资源已就绪。远端握手结果通过 `bridge_status()` 获取，`Inline` 调用方
+应在等待期间驱动 `progress()`。修正错误后重建会话，按业务确认序号处理需要重放的消息。
+
 ## 从 v7.0.0 迁移到独立 Latest 环
 
 所有使用方统一重编。停止旧 Latest 发布者，处理完要保留的数据，退出各端后重新创建通道。

@@ -146,8 +146,8 @@ class SharedHybridMpscChannel {
     std::uint32_t* producer_pid = nullptr;  ///< producer 进程 ID，用于回收死亡 claim。
     std::uint64_t* producer_process_start = nullptr;  ///< producer 进程启动标识。
     std::uint64_t* reservation_message_sequence = nullptr;  ///< producer 已预留消息数。
-    std::conditional_t<SingleConsumer, std::array<ConsumerSharedState, 1>,
-                       std::vector<ConsumerSharedState>> consumers;
+    std::conditional_t<SingleConsumer, std::array<ConsumerSharedState, 2>,
+                       std::vector<ConsumerSharedState>> consumers{};
   };
 
   using SendResult = salias::detail::Expected<void, channel::PublishError>;
@@ -512,7 +512,10 @@ class SharedHybridMpscChannel {
       return alive ? head : inactive;
     };
     if constexpr (SingleConsumer) {
-      const auto head = progress_of(producer.shared.consumers.front());
+      auto head = progress_of(producer.shared.consumers.front());
+      // SPSC 只有 Both 出站通道使用第二个读游标。
+      const auto& bridge = producer.shared.consumers[1];
+      if (bridge.registration_state) head = std::min(head, progress_of(bridge));
       return head == inactive ? 0 : head;
     } else {
       auto minimum = inactive;

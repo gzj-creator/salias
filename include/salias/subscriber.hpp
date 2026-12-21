@@ -24,6 +24,10 @@
 
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
+namespace detail::both {
+struct EgressAccess;
+template <Mode, class> class VarEgressEngine;
+}
 
 // 前向声明：避免循环包含，实现细节定义于 L5 channel / L3 flow 实现层。
 template <Mode M, class Schema, Transport Backend>
@@ -161,6 +165,8 @@ class Subscriber<M, RawPayloadSchema> {
   }
 
  private:
+  template <Mode, class> friend class detail::both::VarEgressEngine;
+  void consume(const Message& message) noexcept;
   Result<std::optional<Message>> receive_checked() noexcept;
   bool valid() const noexcept;
 
@@ -273,6 +279,8 @@ class Subscriber<M, Schema> {
   std::uint64_t expired_messages() const noexcept { return subscriber_.expired_messages(); }
 
  private:
+  friend struct detail::both::EgressAccess;
+  template <Mode, class> friend class detail::both::VarEgressEngine;
   explicit Subscriber(Subscriber<M, RawPayloadSchema> subscriber) noexcept
       : subscriber_(std::move(subscriber)) {}
 

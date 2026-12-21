@@ -1,6 +1,9 @@
 #include "both/bridge_runner.hpp"
 
 #include <chrono>
+#include <poll.h>
+#include <cstdint>
+#include <memory>
 #include <thread>
 
 #include "common/platform/cpu_affinity.hpp"
@@ -9,8 +12,8 @@
 
 namespace salias::both {
 
-BridgeRunner::BridgeRunner(StepFn step_fn, IoWaitPolicy wait_policy, int cpu_index)
-    : step_fn_(std::move(step_fn)),
+BridgeRunner::BridgeRunner(Engine engine, IoWaitPolicy wait_policy, int cpu_index)
+    : engine_(std::move(engine)),
       wait_policy_(wait_policy),
       cpu_index_(cpu_index),
       thread_([this](std::stop_token st) { run(st); }) {}
@@ -29,8 +32,9 @@ void BridgeRunner::run(std::stop_token st) noexcept {
 
   std::uint32_t idle_spins = 0;
   while (!st.stop_requested()) {
-    const bool did_work = step_fn_ ? step_fn_() : false;
-    if (did_work) {
+    const bool work = engine_->step();
+    if (!engine_->bridge_status() && !engine_->drain_local_on_error()) return;
+    if (work) {
       idle_spins = 0;
       continue;
     }
@@ -50,7 +54,7 @@ void BridgeRunner::run(std::stop_token st) noexcept {
           std::this_thread::sleep_for(std::chrono::microseconds{50});
         }
         break;
-      case IoWaitPolicy::Futex:
+      case IoWaitPolicy::Sleep:
         if (idle_spins < 16u) {
           wait::cpu_relax();
           ++idle_spins;
@@ -62,9 +66,9 @@ void BridgeRunner::run(std::stop_token st) noexcept {
   }
 
   // 优雅退出前做最后一次尽力排空，确保析构前刚提交至 SHM 的尾帧发出
-  if (step_fn_) {
+  if (engine_) {
     for (int i = 0; i < 4; ++i) {
-      if (!step_fn_()) break;
+      if (!engine_->step()) break;
     }
   }
 }
@@ -73,8 +77,18 @@ void BridgeRunner::run(std::stop_token st) noexcept {
 
 namespace salias::detail::both {
 
+void BridgeState::wait_input() const noexcept {
+  pollfd fd{native_handle(), POLLIN, 0};
+  const auto timeout = next_timeout();
+  if (timeout <= std::chrono::nanoseconds::zero()) return;
+  // poll 的最小非零等待为 1ms，限制分片和本地 SHM 的重查周期。
+  (void)::poll(&fd, 1, 1);
+}
+
 struct BridgePump::Impl {
-  std::unique_ptr<salias::both::BridgeRunner> runner;
+  Impl(std::shared_ptr<BridgeState> engine, IoWaitPolicy wait, int cpu)
+      : runner(std::move(engine), wait, cpu) {}
+  salias::both::BridgeRunner runner;
 };
 
 BridgePump::BridgePump() noexcept = default;
@@ -82,13 +96,11 @@ BridgePump::~BridgePump() noexcept { stop(); }
 BridgePump::BridgePump(BridgePump&&) noexcept = default;
 BridgePump& BridgePump::operator=(BridgePump&&) noexcept = default;
 
-Result<BridgePump> BridgePump::start(std::function<bool()> step_fn, IoWaitPolicy wait_policy,
-                                     int cpu_index) noexcept {
+Result<BridgePump> BridgePump::start(std::shared_ptr<BridgeState> engine,
+                                     IoWaitPolicy wait_policy, int cpu_index) noexcept {
   try {
     BridgePump pump;
-    pump.impl_ = std::make_unique<Impl>();
-    pump.impl_->runner =
-        std::make_unique<salias::both::BridgeRunner>(std::move(step_fn), wait_policy, cpu_index);
+    pump.impl_ = std::make_unique<Impl>(std::move(engine), wait_policy, cpu_index);
     return pump;
   } catch (const std::bad_alloc&) {
     return unexpected(Error::OutOfMemory);
@@ -98,11 +110,9 @@ Result<BridgePump> BridgePump::start(std::function<bool()> step_fn, IoWaitPolicy
 }
 
 void BridgePump::stop() noexcept {
-  if (impl_ && impl_->runner) {
-    impl_->runner->stop();
-  }
+  impl_.reset();
 }
 
-bool BridgePump::running() const noexcept { return impl_ && impl_->runner != nullptr; }
+bool BridgePump::running() const noexcept { return impl_ != nullptr; }
 
 }  // namespace salias::detail::both

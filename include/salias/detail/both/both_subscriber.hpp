@@ -17,6 +17,19 @@
 #include "salias/message.hpp"
 #include "salias/subscriber.hpp"
 
+namespace salias::detail::both {
+template <class T, class Receive>
+Result<T> wait_copy(BridgeState& bridge, Receive receive) noexcept {
+  for (;;) {
+    auto result = receive();
+    if (!result) return unexpected(result.error());
+    if (*result) return Result<T>(std::in_place, **result);
+    if (auto status = bridge.bridge_status(); !status) return unexpected(status.error());
+    bridge.wait_input();
+  }
+}
+}  // namespace salias::detail::both
+
 namespace salias {
 
 template <Mode M>
@@ -25,13 +38,13 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
   Subscriber() noexcept = default;
 
   [[nodiscard]] std::optional<Message> try_recv() noexcept {
-    if (inline_ingress_ && hooks_ && hooks_->step_fn) (void)hooks_->step_fn();
+    if (inline_ingress_ && hooks_) (void)hooks_->step();
     return shm_sub_.try_recv();
   }
 
   template <detail::WireMessage T>
   Result<std::optional<T>> try_recv_copy() noexcept {
-    if (inline_ingress_ && hooks_ && hooks_->step_fn) (void)hooks_->step_fn();
+    if (inline_ingress_ && hooks_) (void)hooks_->step();
     return shm_sub_.template try_recv_copy<T>();
   }
 
@@ -39,11 +52,19 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
     return shm_sub_.expired_messages();
   }
 
-  Message recv() noexcept { return shm_sub_.recv(); }
+  Message recv() noexcept {
+    if (!inline_ingress_ || !hooks_) return shm_sub_.recv();
+    for (;;) {
+      if (auto msg = try_recv()) return *msg;
+      if (!hooks_->bridge_status()) return {};
+      hooks_->wait_input();
+    }
+  }
 
   template <detail::WireMessage T>
   Result<T> recv_copy() noexcept {
-    return shm_sub_.template recv_copy<T>();
+    if (!inline_ingress_ || !hooks_) return shm_sub_.template recv_copy<T>();
+    return detail::both::wait_copy<T>(*hooks_, [&] { return try_recv_copy<T>(); });
   }
 
   void release(const Message& message) noexcept { shm_sub_.release(message); }
@@ -52,30 +73,30 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
     requires(sizeof...(Limits) <= 2 && ((Limits > 0) && ...) &&
              requires(Handler& handle, const Message& msg) { { handle(msg) } noexcept; })
   std::size_t poll(Handler&& handler) noexcept {
-    if (inline_ingress_ && hooks_ && hooks_->step_fn) (void)hooks_->step_fn();
+    if (inline_ingress_ && hooks_) (void)hooks_->step();
     return shm_sub_.template poll<Limits...>(std::forward<Handler>(handler));
   }
 
   bool progress() noexcept {
-    return (hooks_ && hooks_->step_fn) ? hooks_->step_fn() : false;
+    return hooks_ ? hooks_->step() : false;
   }
   [[nodiscard]] int native_handle() const noexcept {
-    return (hooks_ && hooks_->fd_fn) ? hooks_->fd_fn() : -1;
+    return hooks_ ? hooks_->native_handle() : -1;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return (hooks_ && hooks_->timeout_fn) ? hooks_->timeout_fn() : std::chrono::nanoseconds::zero();
+    return hooks_ ? hooks_->next_timeout() : std::chrono::nanoseconds::zero();
   }
 
  private:
   Subscriber(Subscriber<M, RawPayloadSchema, Transport::Ipc> shm_sub,
-             std::shared_ptr<detail::both::InlineBridgeHooks> hooks,
+             std::shared_ptr<detail::both::BridgeState> hooks,
              bool inline_ingress) noexcept
       : shm_sub_(std::move(shm_sub)),
         hooks_(std::move(hooks)),
         inline_ingress_(inline_ingress) {}
 
   Subscriber<M, RawPayloadSchema, Transport::Ipc> shm_sub_;
-  std::shared_ptr<detail::both::InlineBridgeHooks> hooks_{};
+  std::shared_ptr<detail::both::BridgeState> hooks_{};
   bool inline_ingress_ = false;
 
   template <Mode, class, Transport>
@@ -93,41 +114,44 @@ class Subscriber<M, Schema, Transport::Both> {
     requires(sizeof...(Limits) <= 2 && ((Limits > 0) && ...) &&
              requires(Handler& handle, const T& value) { { handle(value) } noexcept; })
   std::size_t poll(Handler&& handler) noexcept {
-    if (inline_ingress_ && hooks_ && hooks_->step_fn) (void)hooks_->step_fn();
+    if (inline_ingress_ && hooks_) (void)hooks_->step();
     return shm_sub_.template poll<Limits...>(std::forward<Handler>(handler));
   }
 
   Result<std::optional<T>> try_recv_copy() noexcept {
-    if (inline_ingress_ && hooks_ && hooks_->step_fn) (void)hooks_->step_fn();
+    if (inline_ingress_ && hooks_) (void)hooks_->step();
     return shm_sub_.try_recv_copy();
   }
 
-  Result<T> recv_copy() noexcept { return shm_sub_.recv_copy(); }
+  Result<T> recv_copy() noexcept {
+    if (!inline_ingress_ || !hooks_) return shm_sub_.recv_copy();
+    return detail::both::wait_copy<T>(*hooks_, [&] { return try_recv_copy(); });
+  }
 
   [[nodiscard]] std::uint64_t expired_messages() const noexcept {
     return shm_sub_.expired_messages();
   }
 
   bool progress() noexcept {
-    return (hooks_ && hooks_->step_fn) ? hooks_->step_fn() : false;
+    return hooks_ ? hooks_->step() : false;
   }
   [[nodiscard]] int native_handle() const noexcept {
-    return (hooks_ && hooks_->fd_fn) ? hooks_->fd_fn() : -1;
+    return hooks_ ? hooks_->native_handle() : -1;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return (hooks_ && hooks_->timeout_fn) ? hooks_->timeout_fn() : std::chrono::nanoseconds::zero();
+    return hooks_ ? hooks_->next_timeout() : std::chrono::nanoseconds::zero();
   }
 
  private:
   Subscriber(Subscriber<M, Schema, Transport::Ipc> shm_sub,
-             std::shared_ptr<detail::both::InlineBridgeHooks> hooks,
+             std::shared_ptr<detail::both::BridgeState> hooks,
              bool inline_ingress) noexcept
       : shm_sub_(std::move(shm_sub)),
         hooks_(std::move(hooks)),
         inline_ingress_(inline_ingress) {}
 
   Subscriber<M, Schema, Transport::Ipc> shm_sub_;
-  std::shared_ptr<detail::both::InlineBridgeHooks> hooks_{};
+  std::shared_ptr<detail::both::BridgeState> hooks_{};
   bool inline_ingress_ = false;
 
   template <Mode, class, Transport>

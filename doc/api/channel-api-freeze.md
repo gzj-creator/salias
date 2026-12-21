@@ -1,15 +1,15 @@
-# 独立 Latest 环的公共接口基线
+# UDP 和 Both 开发分支的公共接口基线
 
-2026-12-19。`perf/latest-channel` 基于 `v7.0.0` 的提交 `89cbabb`，分支状态为 `latest_ring_split`。
-[接口清单](channel-api-manifest.json)记录 24 个核心名称、36 个已删除名称，
-兼容别名和 extras 均为 0。[模块](../../src/salias.cppm)导出同一组 24 个核心名称。
+2026-12-21。`feat/udp-transport` 的基准提交为 `d4a8937`。
+[接口清单](channel-api-manifest.json)记录 37 个核心名称、36 个已删除名称，
+兼容别名和 extras 均为 0。[模块](../../src/salias.cppm)导出同一组 37 个核心名称。
 
-[冻结记录](channel-api-freeze.json)涵盖 43 个文件，包括核心和公共头、模块接口、清单及
+[冻结记录](channel-api-freeze.json)涵盖 65 个文件，包括核心和公共头、模块接口、清单及
 mcpp 包配置。聚合 SHA-256 为
-`b5350e67efcdfbf2931c132e646b3f26f4a4a8a7d1f6a3fe1edd0bb32db14ebf`。
+`b55e0f98c41b6726f1541634e12c3f0200c07041f68c87bff6ec5cabb1cca661`。
 `basis_commit` 记录本次接口改动的起点。
 
-可靠通道控制段为 v16，Latest 和固定通道各自使用独立的 v1 控制段。协议版本独立于业务 schema 版本。
+可靠通道控制段为 v16，Latest 和纯 IPC 固定通道各自使用独立的 v1 控制段。带内置桥的固定通道使用 v2 控制段。协议版本独立于业务 schema 版本。
 [迁移表](../migration/channel-api-convergence.md)列出已移除入口、签名变化和重建顺序。
 
 ## 复核

@@ -81,7 +81,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 90,
+        "line": 91,
         "declaration": "struct Config {"
       },
       "replacement": "salias::Config (self)",
@@ -294,7 +294,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/channel.hpp",
-        "line": 42,
+        "line": 49,
         "declaration": "class Channel<M, RawPayloadSchema> {"
       },
       "replacement": "salias::Channel<Mode> or salias::Channel<Mode, Schema> (canonical generic entry)",
@@ -347,7 +347,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/subscriber.hpp",
-        "line": 46,
+        "line": 50,
         "declaration": "class Subscriber<M, RawPayloadSchema> {"
       },
       "replacement": "salias::Subscriber<Mode, Schema> (self)",
@@ -435,7 +435,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 300,
+        "line": 308,
         "declaration": "class FixedChannel;"
       },
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
@@ -452,7 +452,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 132,
+        "line": 139,
         "declaration": "class FixedPublisher {"
       },
       "replacement": "salias::FixedPublisher (self; returned by FixedChannel)",
@@ -469,7 +469,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 217,
+        "line": 224,
         "declaration": "class FixedSubscriber {"
       },
       "replacement": "salias::FixedSubscriber (self; returned by FixedChannel)",
@@ -486,7 +486,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 100,
+        "line": 107,
         "declaration": "class FixedPublishClaim {"
       },
       "replacement": "salias::FixedPublishClaim (self; returned by FixedPublisher)",
@@ -1298,7 +1298,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 76,
+        "line": 77,
         "declaration": "enum class BothBackpressurePolicy : std::uint8_t {"
       },
       "replacement": "salias::BothBackpressurePolicy (self)",
@@ -1316,7 +1316,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 82,
+        "line": 83,
         "declaration": "struct EndpointAddress {"
       },
       "replacement": "salias::EndpointAddress (self)",
@@ -1334,7 +1334,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 105,
+        "line": 106,
         "declaration": "struct UdpConfig {"
       },
       "replacement": "salias::UdpConfig (self)",
@@ -1344,7 +1344,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "Configuration for cross-host Transport::Udp channels."
+      "notes": "UDP endpoints resolve mtu_bytes=0 at startup and expose effective_mtu_bytes()."
     },
     {
       "name": "salias::BothConfig",
@@ -1352,7 +1352,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 132,
+        "line": 133,
         "declaration": "struct BothConfig {"
       },
       "replacement": "salias::BothConfig (self)",
@@ -1362,7 +1362,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "Configuration for hybrid Transport::Both (SHM + UDP) channels."
+      "notes": "Both channels expose bridge_status() and effective_mtu_bytes(). Strict egress waits for compatible receivers."
     },
     {
       "name": "salias::BadExpectedAccess",
@@ -1424,8 +1424,8 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 576,
-        "declaration": "class UdpEgressBridge {"
+        "line": 549,
+        "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpEgressBridge (self)",
       "exports": {
@@ -1442,8 +1442,8 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 738,
-        "declaration": "class UdpIngressBridge {"
+        "line": 586,
+        "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpIngressBridge (self)",
       "exports": {

@@ -24,9 +24,11 @@ inline bool pin_current_thread_to_cpu(int cpu_index) noexcept {
   return ::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set) == 0;
 #elif defined(__APPLE__)
   thread_affinity_policy_data_t policy{cpu_index + 1};
+  const thread_t thread = ::mach_thread_self();
   const kern_return_t rc =
-      ::thread_policy_set(::mach_thread_self(), THREAD_AFFINITY_POLICY,
+      ::thread_policy_set(thread, THREAD_AFFINITY_POLICY,
                           reinterpret_cast<thread_policy_t>(&policy), 1);
+  (void)::mach_port_deallocate(::mach_task_self(), thread);
   return rc == KERN_SUCCESS;
 #else
   (void)cpu_index;

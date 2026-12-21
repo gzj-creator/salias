@@ -94,11 +94,15 @@ class SlotSackBitmap {
   [[nodiscard]] constexpr std::uint32_t first_missing_count(
       std::uint64_t expected_seq) const noexcept {
     if (ooo_slots_ == 0) return 0;
-    for (std::size_t d = 1; d < CapacitySlots; ++d) {
-      const std::size_t idx = static_cast<std::size_t>(expected_seq + d) & kSlotMask;
-      if ((words_[idx >> 6] & (std::uint64_t{1} << (idx & 63u))) != 0) {
-        return static_cast<std::uint32_t>(d);
+    for (std::size_t d = 1; d < CapacitySlots;) {
+      const auto idx = static_cast<std::size_t>(expected_seq + d) & kSlotMask;
+      const auto offset = idx & 63u;
+      const auto bits = words_[idx >> 6] >> offset;
+      const auto width = std::min({64 - offset, CapacitySlots - idx, CapacitySlots - d});
+      if (bits && static_cast<std::size_t>(std::countr_zero(bits)) < width) {
+        return static_cast<std::uint32_t>(d + std::countr_zero(bits));
       }
+      d += width;
     }
     return 0;
   }

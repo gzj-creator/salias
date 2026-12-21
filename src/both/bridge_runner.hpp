@@ -4,27 +4,21 @@
  */
 #pragma once
 
-#include <atomic>
-#include <cstdint>
-#include <functional>
 #include <memory>
 #include <thread>
 
 #include "salias/config.hpp"
+#include "salias/error.hpp"
+
+namespace salias::detail::both { class BridgeState; }
 
 namespace salias::both {
 
-struct BridgeStats {
-  std::atomic<std::uint64_t> forwarded_messages{0};
-  std::atomic<std::uint64_t> dropped_local_priority{0};
-  std::atomic<std::uint64_t> bridge_steps{0};
-};
-
 class BridgeRunner {
  public:
-  using StepFn = std::function<bool()>;
+  using Engine = std::shared_ptr<detail::both::BridgeState>;
 
-  BridgeRunner(StepFn step_fn, IoWaitPolicy wait_policy, int cpu_index);
+  BridgeRunner(Engine engine, IoWaitPolicy wait_policy, int cpu_index);
   ~BridgeRunner() noexcept;
 
   BridgeRunner(const BridgeRunner&) = delete;
@@ -35,7 +29,7 @@ class BridgeRunner {
  private:
   void run(std::stop_token st) noexcept;
 
-  StepFn step_fn_;
+  Engine engine_;
   IoWaitPolicy wait_policy_;
   int cpu_index_;
   std::jthread thread_;

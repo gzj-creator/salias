@@ -148,6 +148,9 @@ class UdpFixedTxRing {
   [[nodiscard]] std::uint64_t acked_head() const noexcept { return acked_head_; }
   [[nodiscard]] std::uint64_t sent_cursor() const noexcept { return sent_cursor_; }
   [[nodiscard]] std::uint64_t committed_tail() const noexcept { return committed_tail_; }
+  [[nodiscard]] bool has_space() const noexcept {
+    return committed_tail_ - acked_head_ < remote_window_slots_;
+  }
   [[nodiscard]] std::size_t unsent_slots() const noexcept {
     return static_cast<std::size_t>(committed_tail_ - sent_cursor_);
   }

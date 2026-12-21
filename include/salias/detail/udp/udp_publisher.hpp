@@ -77,6 +77,7 @@ struct VarTxBinding {
   Profile profile = Profile::Throughput;
 };
 
+Result<std::size_t> normalize_ring_bytes(std::size_t requested) noexcept;
 Result<std::shared_ptr<UdpVarChannelImpl>> open_var_udp_channel(
     Mode mode, const UdpConfig& config, SchemaDescriptor schema, bool is_connect);
 EndpointAddress var_udp_local_endpoint(const UdpVarChannelImpl* ch) noexcept;
@@ -86,8 +87,11 @@ std::size_t var_udp_publication_window(const UdpVarChannelImpl* ch) noexcept;
 std::uint32_t var_udp_connected_consumers(const UdpVarChannelImpl* ch) noexcept;
 
 Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelImpl>& ch,
-                                            std::size_t producer_index) noexcept;
-Result<void> step_var_udp_tx(UdpVarTxImpl* tx, bool flush_now) noexcept;
+                                            std::size_t producer_index,
+                                            std::size_t required_frame_bytes = 0) noexcept;
+Result<void> step_var_udp_tx(UdpVarTxImpl* tx, bool flush_now, bool automatic = false) noexcept;
+bool var_udp_tx_ready(const UdpVarTxImpl* tx) noexcept;
+std::uint16_t var_udp_tx_mtu(const UdpVarTxImpl* tx) noexcept;
 Error var_udp_tx_sticky_error(const UdpVarTxImpl* tx) noexcept;
 int var_udp_tx_native_handle(const UdpVarTxImpl* tx) noexcept;
 std::chrono::nanoseconds var_udp_tx_next_timeout(const UdpVarTxImpl* tx) noexcept;
@@ -151,9 +155,12 @@ std::uint32_t fixed_udp_connected_consumers(const UdpFixedChannelImpl* ch) noexc
 
 Result<std::shared_ptr<UdpFixedTxImpl>> open_fixed_udp_publisher(
     const std::shared_ptr<UdpFixedChannelImpl>& ch, std::size_t producer_index,
-    FixedTxRingOps ring_ops) noexcept;
-void rebind_fixed_udp_tx_ring(UdpFixedTxImpl* tx, void* ring_ctx) noexcept;
-Result<void> step_fixed_udp_tx(UdpFixedTxImpl* tx, bool flush_now) noexcept;
+    FixedTxRingOps ring_ops, bool strict_bridge) noexcept;
+Profile fixed_udp_profile(const UdpFixedChannelImpl* ch) noexcept;
+std::size_t fixed_udp_tx_payload(const UdpFixedTxImpl* tx) noexcept;
+Result<void> step_fixed_udp_tx(UdpFixedTxImpl* tx, bool flush_now, bool automatic = false) noexcept;
+bool fixed_udp_tx_ready(const UdpFixedTxImpl* tx) noexcept;
+std::uint16_t fixed_udp_tx_mtu(const UdpFixedTxImpl* tx) noexcept;
 Error fixed_udp_tx_sticky_error(const UdpFixedTxImpl* tx) noexcept;
 int fixed_udp_tx_native_handle(const UdpFixedTxImpl* tx) noexcept;
 std::chrono::nanoseconds fixed_udp_tx_next_timeout(const UdpFixedTxImpl* tx) noexcept;
@@ -283,11 +290,8 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     }
     claim.mark_committed();
 
-    if (auto_flush_) {
-      return detail::udp::step_var_udp_tx(tx_.get(), true);
-    }
-    if (ring_->unsent_bytes() >= max_payload_bytes_) {
-      return detail::udp::step_var_udp_tx(tx_.get(), true);
+    if (auto_flush_ || ring_->unsent_bytes() >= max_payload_bytes_) {
+      return detail::udp::step_var_udp_tx(tx_.get(), true, true);
     }
     return {};
   }
@@ -340,7 +344,11 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     return detail::udp::step_var_udp_tx(tx_.get(), true);
   }
 
-  /// 允许高吞吐循环临时关闭单条 commit 自动刷网，积累多条后再调 progress() 合包发往网卡。
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return detail::udp::var_udp_tx_mtu(tx_.get());
+  }
+
+  /// Throughput 默认合包，批末须调用 progress()。LowLatency 默认逐条刷新。
   void set_auto_flush(bool enabled) noexcept { auto_flush_ = enabled; }
   [[nodiscard]] bool auto_flush() const noexcept { return auto_flush_; }
 
@@ -361,7 +369,8 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   explicit Publisher(detail::udp::VarTxBinding binding) noexcept
       : tx_(std::move(binding.handle)),
         ring_(binding.ring),
-        max_payload_bytes_(binding.max_payload_bytes) {}
+        max_payload_bytes_(binding.max_payload_bytes),
+        auto_flush_(binding.profile == Profile::LowLatency) {}
 
   Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
                                       std::optional<std::uint64_t> rel_ttl_ns) noexcept {
@@ -402,7 +411,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   std::shared_ptr<detail::udp::UdpVarTxImpl> tx_{};
   detail::udp::UdpVarTxRing* ring_ = nullptr;
   std::size_t max_payload_bytes_ = 1448;
-  bool auto_flush_ = true;
+  bool auto_flush_ = false;
 
   template <Mode, class, Transport>
   friend class Channel;
@@ -474,6 +483,9 @@ class Publisher<M, Schema, Transport::Udp> {
     return publisher_.commit(std::move(claim.claim_));
   }
 
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return publisher_.effective_mtu_bytes();
+  }
   Result<void> progress() noexcept { return publisher_.progress(); }
   void set_auto_flush(bool enabled) noexcept { publisher_.set_auto_flush(enabled); }
   [[nodiscard]] bool auto_flush() const noexcept { return publisher_.auto_flush(); }

@@ -34,6 +34,11 @@
 
 namespace salias {
 
+namespace detail::both {
+template <class ShmFixedChannel>
+class FixedEgressEngine;
+}  // namespace detail::both
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Channel<M, Schema, Transport::Udp>
 // ─────────────────────────────────────────────────────────────────────────────
@@ -239,7 +244,7 @@ class UdpFixedPublisher {
     }
     if (!pushed) return unexpected(map_udp_ring_error(pushed.error()));
     if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= state_->max_payload_bytes) {
-      return step_fixed_udp_tx(state_->tx.get(), true);
+      return step_fixed_udp_tx(state_->tx.get(), true, true);
     }
     return {};
   }
@@ -284,7 +289,7 @@ class UdpFixedPublisher {
     claim.payload_ = {};
 
     if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= state_->max_payload_bytes) {
-      return step_fixed_udp_tx(state_->tx.get(), true);
+      return step_fixed_udp_tx(state_->tx.get(), true, true);
     }
     return {};
   }
@@ -294,6 +299,12 @@ class UdpFixedPublisher {
     return step_fixed_udp_tx(state_->tx.get(), true);
   }
 
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return state_ ? fixed_udp_tx_mtu(state_->tx.get()) : 0;
+  }
+  [[nodiscard]] bool is_ready() const noexcept {
+    return state_ && fixed_udp_tx_ready(state_->tx.get());
+  }
   void set_auto_flush(bool enabled) noexcept { auto_flush_ = enabled; }
   [[nodiscard]] bool auto_flush() const noexcept { return auto_flush_; }
   [[nodiscard]] int native_handle() const noexcept {
@@ -309,16 +320,18 @@ class UdpFixedPublisher {
   }
 
  private:
+  template <class> friend class ::salias::detail::both::FixedEgressEngine;
   struct State {
     TxRingType ring{};
     std::shared_ptr<UdpFixedTxImpl> tx{};
     std::size_t max_payload_bytes = 1448;
   };
 
-  explicit UdpFixedPublisher(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
+  UdpFixedPublisher(std::unique_ptr<State> state, Profile profile) noexcept
+      : state_(std::move(state)), auto_flush_(profile == Profile::LowLatency) {}
 
   std::unique_ptr<State> state_{};
-  bool auto_flush_ = true;
+  bool auto_flush_ = false;
 
   template <FixedTopology, WireSchema, std::size_t, std::size_t, std::size_t, Transport>
   friend class ::salias::FixedChannel;
@@ -437,6 +450,12 @@ class UdpFixedSubscriber {
     return {};
   }
 
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return state_ ? fixed_udp_rx_mtu(state_->rx.get()) : 0;
+  }
+  [[nodiscard]] bool is_ready() const noexcept {
+    return state_ && fixed_udp_rx_ready(state_->rx.get());
+  }
   [[nodiscard]] int native_handle() const noexcept {
     return (state_ && state_->rx) ? fixed_udp_rx_native_handle(state_->rx.get()) : -1;
   }
@@ -511,7 +530,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
         static_cast<std::uint8_t>(Topology), config, detail::schema_descriptor<Schema>(),
         CapacitySlotCount, ProducerCount, ConsumerCount, /*is_connect=*/false);
     if (!state) return unexpected(state.error());
-    return FixedChannel(std::move(*state), config.mtu_bytes);
+    return FixedChannel(std::move(*state));
   }
 
   static Result<FixedChannel> connect(const UdpConfig& config) {
@@ -519,7 +538,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
         static_cast<std::uint8_t>(Topology), config, detail::schema_descriptor<Schema>(),
         CapacitySlotCount, ProducerCount, ConsumerCount, /*is_connect=*/true);
     if (!state) return unexpected(state.error());
-    return FixedChannel(std::move(*state), config.mtu_bytes);
+    return FixedChannel(std::move(*state));
   }
 
   [[nodiscard]] Result<Publisher> publisher() noexcept requires(ProducerCount == 1) {
@@ -549,21 +568,22 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   static constexpr std::size_t consumer_count() noexcept { return ConsumerCount; }
 
  private:
-  FixedChannel(std::shared_ptr<detail::udp::UdpFixedChannelImpl> state,
-               std::uint16_t mtu_bytes) noexcept
-      : state_(std::move(state)), mtu_bytes_(mtu_bytes) {}
+  template <class>
+  friend class detail::both::FixedEgressEngine;
 
-  Result<Publisher> open_publisher(std::size_t index) noexcept {
+  explicit FixedChannel(std::shared_ptr<detail::udp::UdpFixedChannelImpl> state) noexcept
+      : state_(std::move(state)) {}
+
+  Result<Publisher> open_publisher(std::size_t index, bool strict_bridge = false) noexcept {
     if (!state_ || index >= ProducerCount) return unexpected(Error::BadConfig);
     try {
       auto pub_state = std::make_unique<typename Publisher::State>();
-      pub_state->max_payload_bytes =
-          (mtu_bytes_ > 28u) ? static_cast<std::size_t>(mtu_bytes_ - 28u) : 1444u;
       auto tx = detail::udp::open_fixed_udp_publisher(
-          state_, index, detail::udp::make_fixed_tx_ops(&pub_state->ring));
+          state_, index, detail::udp::make_fixed_tx_ops(&pub_state->ring), strict_bridge);
       if (!tx) return unexpected(tx.error());
+      pub_state->max_payload_bytes = detail::udp::fixed_udp_tx_payload(tx->get());
       pub_state->tx = std::move(*tx);
-      return Publisher(std::move(pub_state));
+      return Publisher(std::move(pub_state), detail::udp::fixed_udp_profile(state_.get()));
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
     }
@@ -588,7 +608,6 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   }
 
   std::shared_ptr<detail::udp::UdpFixedChannelImpl> state_{};
-  std::uint16_t mtu_bytes_ = 1472;
 };
 
 }  // namespace salias

@@ -1,15 +1,22 @@
 #include "salias/salias.hpp"
+#include "udp/slud_wire.hpp"
+#include "udp/udp_socket.hpp"
 
 #include <gtest/gtest.h>
 
+#include <poll.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -30,6 +37,667 @@ std::string unique_shm_name(const char* prefix) {
   static std::atomic<std::uint64_t> counter{0};
   return std::string(prefix) + "-" + std::to_string(static_cast<unsigned long>(::getpid())) + "-" +
          std::to_string(counter.fetch_add(1, std::memory_order_relaxed));
+}
+
+using RawBoth =
+    salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Both>;
+using RawUdp =
+    salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Udp>;
+
+// UDP 环会按平台页大小向上取整。
+const auto kWindow = std::max<std::size_t>(16384, ::getpagesize());
+
+template <class Bridge>
+salias::Result<bool> drive_handshake(Bridge& bridge) {
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  do {
+    (void)bridge.progress();
+    auto status = bridge.bridge_status();
+    if (!status || *status) return status;
+    std::this_thread::yield();
+  } while (std::chrono::steady_clock::now() < deadline);
+  return false;
+}
+
+template <salias::Mode M>
+void check_local_reader() {
+  using Both = salias::Channel<M, salias::RawPayloadSchema, salias::Transport::Both>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-local-slot");
+  cfg.shm.publication_window_messages = 1;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.udp.channel_id = 2040;
+  auto rx = RawUdp::create(cfg.udp).value();
+  auto remote = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  auto ch = Both::create(cfg).value();
+  auto ipc = salias::Channel<M>::connect(cfg.shm.name).value();
+  auto pub = ipc.publisher().value();
+  auto local = ch.subscriber().value();
+  auto extra = ipc.subscriber();
+  ASSERT_FALSE(extra);
+  EXPECT_EQ(extra.error(), salias::Error::NoSubscriberSlots);
+  ASSERT_TRUE(remote.wait_ready(1s));
+  ASSERT_TRUE(pub.send(42));
+  ASSERT_TRUE(drive_handshake(ch).value());
+  EXPECT_FALSE(pub.send(43));
+  EXPECT_EQ(local.template try_recv_copy<int>().value(), 42);
+  ASSERT_TRUE(pub.send(43));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  std::optional<int> received;
+  while (!received && std::chrono::steady_clock::now() < deadline) {
+    (void)ch.progress();
+    received = remote.try_recv_copy<int>().value();
+  }
+  EXPECT_EQ(received, 42);
+}
+
+TEST(BothTransportTest, SingleReaderModesKeepTheirLocalSlot) {
+  check_local_reader<salias::Mode::FifoSpsc>();
+  check_local_reader<salias::Mode::FifoMpsc>();
+  check_local_reader<salias::Mode::OrderedMpsc>();
+}
+
+TEST(BothTransportTest, FixedReservedIndicesAreSharedWithIpc) {
+  using Both = salias::FixedChannel<salias::FixedTopology::Mpmc, Order24Schema, 64, 2, 2,
+                                    salias::Transport::Both>;
+  using Ipc = salias::FixedChannel<salias::FixedTopology::Mpmc, Order24Schema, 64, 2, 2>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-index");
+  cfg.udp.channel_id = 2041;
+  cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
+  auto unsupported = Both::create(cfg);
+  ASSERT_FALSE(unsupported);
+  EXPECT_EQ(unsupported.error(), salias::Error::BadConfig);
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  for (bool ingress : {false, true}) {
+    cfg.ingress = ingress;
+    auto ch = Both::create(cfg).value();
+    auto ipc = Ipc::connect(cfg.shm.name).value();
+    if (ingress) {
+      auto ch_slot = ch.publisher(0);
+      ASSERT_FALSE(ch_slot);
+      EXPECT_EQ(ch_slot.error(), salias::Error::NoPublisherSlots);
+      auto ipc_slot = ipc.publisher(0);
+      ASSERT_FALSE(ipc_slot);
+      EXPECT_EQ(ipc_slot.error(), salias::Error::NoPublisherSlots);
+      EXPECT_TRUE(ipc.publisher(1));
+    } else {
+      auto ch_slot = ch.subscriber(1);
+      ASSERT_FALSE(ch_slot);
+      EXPECT_EQ(ch_slot.error(), salias::Error::NoSubscriberSlots);
+      auto ipc_slot = ipc.subscriber(1);
+      ASSERT_FALSE(ipc_slot);
+      EXPECT_EQ(ipc_slot.error(), salias::Error::NoSubscriberSlots);
+      EXPECT_TRUE(ipc.subscriber(0));
+    }
+  }
+}
+
+TEST(BothTransportTest, BlockingInlineIngressDrivesItsOwnBridge) {
+  // 子进程超时由 SIGALRM 终止，防止回归后阻塞整个测试套件。
+  const auto pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (!pid) {
+    ::alarm(3);
+    const auto exercise = [] {
+      salias::BothConfig cfg;
+      cfg.shm.name = unique_shm_name("blocking-inline");
+      cfg.drive_mode = salias::BothDriveMode::Inline;
+      cfg.ingress = true;
+      cfg.udp.channel_id = 2042;
+      auto ch = RawBoth::create(cfg).value();
+      auto sub = ch.subscriber().value();
+      cfg.udp.peer = ch.local_endpoint();
+      auto pub = RawUdp::connect(cfg.udp).value().publisher().value();
+      if (!pub.send(41) || !pub.progress() || sub.recv_copy<int>().value() != 41) return 1;
+      if (!pub.send(42) || !pub.progress()) return 2;
+      auto msg = sub.recv();
+      if (msg.payload.size() != sizeof(int) || salias::detail::copy_from_bytes<int>(msg.payload) != 42)
+        return 3;
+      sub.release(msg);
+      cfg.shm.name = unique_shm_name("blocking-typed");
+      cfg.udp.peer = {};
+      using In = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Both>;
+      using Out = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Udp>;
+      auto typed = In::create(cfg).value();
+      auto reader = typed.subscriber().value();
+      cfg.udp.peer = typed.local_endpoint();
+      auto writer = Out::connect(cfg.udp).value().publisher().value();
+      if (!writer.send(Order24{.seq = 43}) || !writer.progress()) return 4;
+      if (reader.recv_copy().value().seq != 43) return 5;
+      return 0;
+    };
+    _exit(exercise());
+  }
+  int status = 0;
+  ASSERT_EQ(::waitpid(pid, &status, 0), pid);
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
+TEST(BothTransportTest, StrictEgressValidatesPublishedFrameBudgetBeforeReadingShm) {
+  for (bool limit_window : {false, true}) {
+    SCOPED_TRACE(limit_window);
+    salias::BothConfig cfg;
+    cfg.udp.channel_id = 2020;
+    cfg.udp.ring_bytes = kWindow;
+    cfg.udp.enable_crc32c = true;
+    auto rx = RawUdp::create(cfg.udp).value();
+    auto sub = rx.subscriber().value();
+    cfg.shm.name = unique_shm_name("both-peer-window");
+    cfg.shm.capacity = 4 * kWindow;
+    cfg.shm.publication_window = limit_window ? kWindow : 0;
+    cfg.udp.ring_bytes = 4 * kWindow;
+    cfg.udp.peer = rx.local_endpoint();
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto ch = RawBoth::create(cfg).value();
+    auto pub = ch.publisher().value();
+    auto large = pub.send(std::vector<std::byte>(std::max<std::size_t>(20000, kWindow + 1)));
+    ASSERT_TRUE(pub.send(43));
+    EXPECT_FALSE(ch.progress());
+    EXPECT_EQ(ch.forwarded_messages(), 0u);
+    auto handshake = sub.wait_ready(1s);
+    auto status = drive_handshake(ch);
+    if (!limit_window) {
+      ASSERT_TRUE(large);
+      ASSERT_FALSE(handshake);
+      EXPECT_EQ(handshake.error(), salias::Error::BadConfig);
+      ASSERT_FALSE(status);
+      EXPECT_EQ(status.error(), salias::Error::BadConfig);
+      EXPECT_FALSE(ch.progress());
+      EXPECT_FALSE(ch.bridge_status());
+      EXPECT_EQ(ch.forwarded_messages(), 0u);
+    } else {
+      ASSERT_FALSE(large);
+      EXPECT_EQ(large.error(), salias::Error::MessageTooLarge);
+      ASSERT_TRUE(handshake);
+      ASSERT_TRUE(status);
+      EXPECT_TRUE(*status);
+      const auto deadline = std::chrono::steady_clock::now() + 1s;
+      std::optional<int> got;
+      while (!got && std::chrono::steady_clock::now() < deadline) {
+        (void)ch.progress();
+        got = sub.try_recv_copy<int>().value();
+      }
+      EXPECT_EQ(got, 43);
+      EXPECT_EQ(ch.forwarded_messages(), 1u);
+    }
+    EXPECT_EQ(ch.dropped_remote_messages(), 0u);
+  }
+}
+
+TEST(BothTransportTest, DedicatedAndExternalBridgesExposeStartupErrors) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-mtu-mismatch");
+  cfg.udp.channel_id = 2021;
+  cfg.udp.mtu_bytes = 512;
+  auto rx = RawUdp::create(cfg.udp).value();
+  auto sub = rx.subscriber().value();
+  cfg.udp.mtu_bytes = 1024;
+  cfg.udp.peer = rx.local_endpoint();
+  auto ch = RawBoth::create(cfg).value();
+  EXPECT_EQ(ch.effective_mtu_bytes(), 1024u);
+  auto reject = sub.wait_ready(1s);
+  ASSERT_FALSE(reject);
+  EXPECT_EQ(reject.error(), salias::Error::BadConfig);
+  auto status = drive_handshake(ch);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::BadConfig);
+
+  cfg.shm.name = unique_shm_name("both-attach-timeout");
+  cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
+  auto owner = RawBoth::create(cfg).value();
+  EXPECT_FALSE(owner.bridge_status());
+  cfg.udp.handshake_timeout = 5ms;
+  using Bridge = salias::UdpEgressBridge<salias::Mode::FifoSpsc>;
+  auto bridge = Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline).value();
+  EXPECT_FALSE(bridge.bridge_status().value());
+  EXPECT_LE(bridge.next_timeout(), 5ms);
+  std::this_thread::sleep_for(10ms);
+  EXPECT_FALSE(bridge.progress());
+  auto timed_out = bridge.bridge_status();
+  ASSERT_FALSE(timed_out);
+  EXPECT_EQ(timed_out.error(), salias::Error::TimedOut);
+}
+
+TEST(BothTransportTest, StrictMultiUnicastRequiresEveryConfiguredReceiver) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-all-peers");
+  cfg.udp.channel_id = 2022;
+  cfg.udp.ring_bytes = 4 * kWindow;
+  auto compatible = RawUdp::create(cfg.udp).value();
+  auto first = compatible.subscriber().value();
+  auto small = cfg.udp;
+  small.ring_bytes = kWindow;
+  auto incompatible = RawUdp::create(small).value();
+  auto second = incompatible.subscriber().value();
+  cfg.udp.fanout = salias::UdpFanout::MultiUnicast;
+  cfg.udp.unicast_peers = {compatible.local_endpoint(), incompatible.local_endpoint()};
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto ch = RawBoth::create(cfg).value();
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(pub.send(43));
+  ASSERT_TRUE(first.wait_ready(1s));
+  EXPECT_FALSE(ch.progress());
+  EXPECT_FALSE(ch.bridge_status().value());
+  EXPECT_EQ(ch.forwarded_messages(), 0u);
+  auto reject = second.wait_ready(1s);
+  ASSERT_FALSE(reject);
+  EXPECT_EQ(reject.error(), salias::Error::BadConfig);
+  auto status = drive_handshake(ch);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::BadConfig);
+  EXPECT_EQ(ch.forwarded_messages(), 0u);
+}
+
+TEST(BothTransportTest, StrictHandshakeExpiresBeforeProcessingLateReady) {
+  for (auto fanout : {salias::UdpFanout::Unicast, salias::UdpFanout::MultiUnicast}) {
+    SCOPED_TRACE(static_cast<int>(fanout));
+    salias::BothConfig cfg;
+    cfg.shm.name = unique_shm_name("both-late-ready");
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    cfg.udp.channel_id = 2025;
+    cfg.udp.handshake_timeout = 5ms;
+    auto rx = RawUdp::create(cfg.udp).value();
+    auto sub = rx.subscriber().value();
+    cfg.udp.fanout = fanout;
+    cfg.udp.peer = rx.local_endpoint();
+    auto ch = RawBoth::create(cfg).value();
+    ASSERT_TRUE(ch.publisher().value().send(43));
+    std::this_thread::sleep_for(20ms);
+    ASSERT_TRUE(sub.wait_ready(1s));
+    pollfd control{ch.native_handle(), POLLIN, 0};
+    ASSERT_EQ(::poll(&control, 1, 1000), 1);
+    ASSERT_TRUE(control.revents & POLLIN);
+    for (int i = 0; i < 2; ++i) {
+      EXPECT_FALSE(ch.progress());
+      auto status = ch.bridge_status();
+      ASSERT_FALSE(status);
+      EXPECT_EQ(status.error(), salias::Error::TimedOut);
+    }
+    EXPECT_EQ(ch.forwarded_messages(), 0u);
+    EXPECT_FALSE(sub.try_recv());
+  }
+}
+
+TEST(BothTransportTest, LocalPrioritySkipsOversizedFrameBeforeSmallReceiverReplies) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-local-small");
+  cfg.shm.capacity = 4 * kWindow;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.backpressure = salias::BothBackpressurePolicy::LocalPriority;
+  cfg.udp.channel_id = 2026;
+  cfg.udp.ring_bytes = kWindow;
+  auto rx = RawUdp::create(cfg.udp).value();
+  auto sub = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  cfg.udp.ring_bytes = 4 * kWindow;
+  auto ch = RawBoth::create(cfg).value();
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(pub.send(std::vector<std::byte>(std::max<std::size_t>(20000, kWindow + 1))));
+  ASSERT_TRUE(pub.send(43));
+  ASSERT_TRUE(ch.progress());
+  EXPECT_EQ(ch.dropped_remote_messages(), 1u);
+  EXPECT_EQ(ch.forwarded_messages(), 1u);
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(drive_handshake(ch).value());
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  std::optional<int> received;
+  while (!received && std::chrono::steady_clock::now() < deadline) {
+    (void)ch.progress();
+    received = sub.try_recv_copy<int>().value();
+  }
+  EXPECT_EQ(received, 43);
+}
+
+TEST(BothTransportTest, LocalPriorityDrainsShmAfterRemoteMtuRejection) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-local-mtu");
+  cfg.shm.publication_window_messages = 1;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.backpressure = salias::BothBackpressurePolicy::LocalPriority;
+  cfg.udp.channel_id = 2024;
+  cfg.udp.mtu_bytes = 512;
+  auto rx = RawUdp::create(cfg.udp).value();
+  auto sub = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  cfg.udp.mtu_bytes = 1024;
+  auto ch = RawBoth::create(cfg).value();
+  auto pub = ch.publisher().value();
+  auto reject = sub.wait_ready(1s);
+  ASSERT_FALSE(reject);
+  EXPECT_EQ(reject.error(), salias::Error::BadConfig);
+  auto status = drive_handshake(ch);
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::BadConfig);
+  for (int i = 0; i < 4; ++i) {
+    ASSERT_TRUE(pub.send(i));
+    ASSERT_TRUE(ch.progress());
+  }
+  EXPECT_EQ(ch.forwarded_messages(), 0u);
+  EXPECT_EQ(ch.dropped_remote_messages(), 4u);
+}
+
+TEST(BothTransportTest, StrictHandshakeIgnoresEarlySmAndRequiresCapacityEcho) {
+  using namespace salias::udp;
+  for (bool echo : {false, true}) {
+    SCOPED_TRACE(echo);
+    auto peer = UdpSocket::open_unicast({"127.0.0.1", 0}).value();
+    salias::BothConfig cfg;
+    cfg.shm.name = unique_shm_name("both-wire");
+    cfg.shm.publication_window = kWindow;
+    cfg.udp.channel_id = 2023;
+    cfg.udp.peer = peer.local_endpoint();
+    cfg.udp.mtu_bytes = 512;
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto ch = RawBoth::create(cfg).value();
+    auto pub = ch.publisher().value();
+    ASSERT_TRUE(pub.send(43));
+
+    std::array<std::byte, 96> buffer{};
+    IncomingDatagram packet{.buffer = buffer.data(), .capacity = buffer.size()};
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      if (peer.recv_batch(std::span(&packet, 1)).value()) break;
+      (void)ch.progress();
+    }
+    ASSERT_EQ(packet.size, sizeof(SludHeader) + sizeof(CapacityHello));
+    SludHeader header{};
+    CapacityHello hello{};
+    std::memcpy(&header, buffer.data(), sizeof(header));
+    std::memcpy(&hello, buffer.data() + sizeof(header), sizeof(hello));
+    ASSERT_EQ(unpack_kind(header.ver_kind), PacketKind::Hello);
+    EXPECT_TRUE(header.flags & kFlagFrameCapacity);
+    EXPECT_EQ(hello.required_frame_bytes, kWindow);
+    EXPECT_EQ(hello.base.mtu_bytes, ch.effective_mtu_bytes());
+    auto reply = [&](PacketKind kind, auto body) {
+      header.ver_kind = make_ver_kind(kind);
+      header.payload_bytes = sizeof(body);
+      OutgoingDatagram out{};
+      out.peer = &packet.sender;
+      out.iov[0] = {&header, sizeof(header)};
+      out.iov[1] = {&body, sizeof(body)};
+      out.iov_count = 2;
+      ASSERT_TRUE(peer.send_one(out).value());
+    };
+    header.flags = 0;
+    SmBody sm{.window_capacity = kWindow, .subscriber_token = 7};
+    reply(PacketKind::Sm, sm);
+    ReadyBody ready{.window_capacity = kWindow, .subscriber_token = 7};
+    header.session_epoch ^= 1;
+    reply(PacketKind::Ready, ready);
+    header.session_epoch ^= 1;
+    EXPECT_FALSE(ch.progress());
+    EXPECT_FALSE(ch.bridge_status().value());
+    header.flags = echo ? kFlagFrameCapacity : 0;
+    reply(PacketKind::Ready, ready);
+    reply(PacketKind::Ready, ready);
+    auto status = drive_handshake(ch);
+    if (!echo) {
+      ASSERT_FALSE(status);
+      EXPECT_EQ(status.error(), salias::Error::VersionMismatch);
+      EXPECT_EQ(ch.forwarded_messages(), 0u);
+      continue;
+    }
+    ASSERT_TRUE(status.value());
+    EXPECT_EQ(ch.forwarded_messages(), 1u);
+    header.flags = 0;
+    sm.window_capacity = kWindow / 2;
+    reply(PacketKind::Sm, sm);
+    while (ch.bridge_status() && std::chrono::steady_clock::now() < deadline) {
+      (void)ch.progress();
+    }
+    auto failed = ch.bridge_status();
+    ASSERT_FALSE(failed);
+    EXPECT_EQ(failed.error(), salias::Error::BadConfig);
+  }
+}
+
+TEST(BothTransportTest, OversizedFrameDoesNotBlockFollowingMessage) {
+  for (auto policy : {salias::BothBackpressurePolicy::StrictReliable,
+                      salias::BothBackpressurePolicy::LocalPriority}) {
+    SCOPED_TRACE(static_cast<int>(policy));
+    salias::BothConfig cfg;
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    cfg.backpressure = policy;
+    cfg.shm.name = unique_shm_name("both-oversize");
+    cfg.shm.capacity = 4 * kWindow;
+    cfg.udp.channel_id = 2010;
+    auto rx = RawUdp::create(cfg.udp).value();
+    auto sub = rx.subscriber().value();
+    cfg.udp.peer = rx.local_endpoint();
+    cfg.udp.ring_bytes = kWindow;
+    auto ch = RawBoth::create(cfg).value();
+    auto pub = ch.publisher().value();
+    const std::vector<std::byte> large(std::max<std::size_t>(20000, kWindow + 1));
+    const auto sent = pub.send(large);
+    ASSERT_TRUE(pub.send(43));
+
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    std::optional<int> received;
+    while (!received && std::chrono::steady_clock::now() < deadline) {
+      (void)ch.progress();
+      auto got = sub.try_recv_copy<int>();
+      ASSERT_TRUE(got);
+      received = *got;
+    }
+    EXPECT_EQ(received, 43);
+    EXPECT_EQ(ch.forwarded_messages(), 1u);
+    if (policy == salias::BothBackpressurePolicy::StrictReliable) {
+      ASSERT_FALSE(sent);
+      EXPECT_EQ(sent.error(), salias::Error::MessageTooLarge);
+      EXPECT_EQ(ch.dropped_remote_messages(), 0u);
+    } else {
+      EXPECT_TRUE(sent);
+      EXPECT_EQ(ch.dropped_remote_messages(), 1u);
+    }
+  }
+}
+
+TEST(BothTransportTest, StrictWindowCoversIpcWritersClaimsTtlAndBatchPrefix) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-window");
+  cfg.shm.capacity = 4 * kWindow;
+  cfg.udp.channel_id = 2011;
+  cfg.udp.ring_bytes = kWindow;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto rx = RawUdp::create(cfg.udp).value();
+  auto sub = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  auto ch = RawBoth::create(cfg).value();
+  EXPECT_EQ(ch.capacity(), cfg.shm.capacity);
+  EXPECT_EQ(ch.publication_window(), kWindow);
+  auto ipc = salias::Channel<salias::Mode::FifoSpsc>::connect(cfg.shm.name).value();
+  EXPECT_EQ(ipc.publication_window(), ch.publication_window());
+  auto pub = ipc.publisher().value();
+  const std::vector<std::byte> large(kWindow - 7);
+  const auto bytes = std::span<const std::byte>{large};
+  auto claim = pub.try_claim(large.size());
+  if (claim) {
+    (void)pub.commit(std::move(*claim));
+    FAIL() << "oversized claim was accepted";
+  }
+  EXPECT_EQ(claim.error(), salias::Error::MessageTooLarge);
+  auto ttl = pub.send_for(bytes.first(kWindow - 15), 1s);
+  ASSERT_FALSE(ttl);
+  EXPECT_EQ(ttl.error(), salias::Error::MessageTooLarge);
+  const std::array batch{bytes.first(kWindow - 8), bytes};
+  ASSERT_EQ(pub.send_batch(batch).value(), 1u);
+  EXPECT_FALSE(ch.progress());
+  EXPECT_FALSE(ch.bridge_status().value());
+  EXPECT_EQ(ch.forwarded_messages(), 0u);
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(drive_handshake(ch).value());
+  EXPECT_EQ(ch.forwarded_messages(), 1u);
+  EXPECT_TRUE(pub.send_for(bytes.first(kWindow - 16), 1s));
+}
+
+TEST(BothTransportTest, StrictBridgeChecksExplicitAndExternalPublicationWindows) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-explicit");
+  cfg.shm.capacity = 4 * kWindow;
+  cfg.shm.publication_window = 2 * kWindow;
+  cfg.udp.channel_id = 2012;
+  cfg.udp.ring_bytes = kWindow;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto invalid = RawBoth::create(cfg);
+  ASSERT_FALSE(invalid);
+  EXPECT_EQ(invalid.error(), salias::Error::BadConfig);
+
+  cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
+  auto ch = RawBoth::create(cfg).value();
+  EXPECT_EQ(ch.publication_window(), cfg.shm.publication_window);
+  using Bridge = salias::UdpEgressBridge<salias::Mode::FifoSpsc>;
+  auto attach = Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline);
+  ASSERT_FALSE(attach);
+  EXPECT_EQ(attach.error(), salias::Error::BadConfig);
+  cfg.udp.ring_bytes = cfg.shm.publication_window;
+  EXPECT_TRUE(Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline));
+}
+
+TEST(BothTransportTest, StrictFullWindowRetriesInOrderAfterReceiverReleases) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-retry");
+  cfg.shm.profile = salias::Profile::LowLatency;
+  cfg.udp.channel_id = 2013;
+  cfg.udp.ring_bytes = kWindow;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto rx = RawUdp::create(cfg.udp).value();
+  auto sub = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  auto ch = RawBoth::create(cfg).value();
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  const std::vector<std::byte> full(kWindow - 8, std::byte{0x5a});
+  ASSERT_TRUE(pub.send(full));
+  ASSERT_TRUE(drive_handshake(ch).value());
+  ASSERT_TRUE(pub.send(43));
+  EXPECT_FALSE(ch.progress());
+  EXPECT_EQ(ch.forwarded_messages(), 1u);
+
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  std::size_t received = 0;
+  while (received < 2 && std::chrono::steady_clock::now() < deadline) {
+    (void)ch.progress();
+    auto msg = sub.try_recv();
+    if (!msg) continue;
+    if (received == 0) {
+      EXPECT_TRUE(std::ranges::equal(msg->payload, full));
+    } else {
+      int value{};
+      ASSERT_EQ(msg->payload.size(), sizeof(value));
+      std::memcpy(&value, msg->payload.data(), sizeof(value));
+      EXPECT_EQ(value, 43);
+    }
+    sub.release(*msg);
+    ++received;
+  }
+  EXPECT_EQ(received, 2u);
+  EXPECT_EQ(ch.forwarded_messages(), 2u);
+  EXPECT_EQ(ch.dropped_remote_messages(), 0u);
+}
+
+TEST(BothTransportTest, RawIngressChecksDestinationWindowBeforeAcceptingTraffic) {
+  salias::BothConfig cfg;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.ingress = true;
+  cfg.shm.name = unique_shm_name("both-ingress");
+  cfg.shm.publication_window = kWindow;
+  cfg.udp.channel_id = 2016;
+  cfg.udp.ring_bytes = 2 * kWindow;
+  cfg.backpressure = salias::BothBackpressurePolicy::LocalPriority;
+  {
+    auto ch = RawBoth::create(cfg).value();
+    auto sub = ch.subscriber().value();
+    auto tx = cfg.udp;
+    tx.peer = ch.local_endpoint();
+    auto sender = RawUdp::connect(tx).value();
+    auto pub = sender.publisher().value();
+    ASSERT_TRUE(drive_handshake(ch).value());
+    ASSERT_TRUE(pub.wait_ready(1s));
+    ASSERT_TRUE(pub.send(std::vector<std::byte>(kWindow)));
+    ASSERT_TRUE(pub.send(43));
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    std::optional<int> received;
+    while (!received && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress());
+      received = sub.try_recv_copy<int>().value();
+    }
+    EXPECT_EQ(received, 43);
+    EXPECT_EQ(ch.dropped_remote_messages(), 1u);
+  }
+
+  cfg.backpressure = salias::BothBackpressurePolicy::StrictReliable;
+  auto invalid = RawBoth::create(cfg);
+  ASSERT_FALSE(invalid);
+  EXPECT_EQ(invalid.error(), salias::Error::BadConfig);
+  cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
+  auto ch = RawBoth::create(cfg).value();
+  using Bridge = salias::UdpIngressBridge<salias::Mode::FifoSpsc>;
+  auto attach = Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline);
+  ASSERT_FALSE(attach);
+  EXPECT_EQ(attach.error(), salias::Error::BadConfig);
+  cfg.udp.ring_bytes = kWindow;
+  EXPECT_TRUE(Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline));
+}
+
+TEST(BothTransportTest, IngressSkipsExpiredPendingFrameAndResumes) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-expiry");
+  cfg.shm.publication_window_messages = 1;
+  cfg.udp.channel_id = 2014;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.ingress = true;
+  auto ch = RawBoth::create(cfg).value();
+  auto sub = ch.subscriber().value();
+  cfg.udp.peer = ch.local_endpoint();
+  auto tx = RawUdp::connect(cfg.udp).value();
+  auto pub = tx.publisher().value();
+  pub.set_auto_flush(false);
+  ASSERT_TRUE(pub.send(1));
+  ASSERT_TRUE(pub.send_for(2, 5ms));
+  ASSERT_TRUE(pub.send(3));
+  ASSERT_TRUE(pub.progress());
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (!ch.forwarded_messages() && std::chrono::steady_clock::now() < deadline) {
+    (void)ch.progress();
+  }
+  ASSERT_EQ(ch.forwarded_messages(), 1u);
+  std::this_thread::sleep_for(15ms);
+  EXPECT_EQ(sub.try_recv_copy<int>().value(), 1);
+  EXPECT_EQ(sub.try_recv_copy<int>().value(), 3);
+  EXPECT_EQ(ch.forwarded_messages(), 2u);
+  EXPECT_EQ(ch.dropped_remote_messages(), 0u);
+}
+
+TEST(BothTransportTest, DedicatedBridgeSupportsCopyConstructibleImmutableMessages) {
+  struct Immutable {
+    const int value;
+  };
+  using Schema = salias::Schema<Immutable, 2015, 1>;
+  using Both = salias::Channel<salias::Mode::FifoSpsc, Schema, salias::Transport::Both>;
+  using Remote = salias::Channel<salias::Mode::FifoSpsc, Schema, salias::Transport::Udp>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-immutable");
+  cfg.udp.channel_id = 2015;
+  auto rx = Remote::create(cfg.udp).value();
+  auto sub = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  auto ch = Both::create(cfg).value();
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.send(Immutable{42}));
+  EXPECT_FALSE(ch.progress());
+  EXPECT_EQ(ch.next_timeout(), 0ns);
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    auto got = sub.try_recv_copy().value();
+    if (!got) continue;
+    EXPECT_EQ(got->value, 42);
+    return;
+  }
+  FAIL() << "dedicated bridge did not deliver";
 }
 
 TEST(BothTransportTest, CrossProcessLocalIpcAndRemoteUdpReceiveSimultaneouslyForChannel) {
@@ -163,6 +831,8 @@ TEST(BothTransportTest, CrossProcessLocalIpcAndRemoteUdpReceiveSimultaneouslyFor
     ::close(ready_pipe[0]);
     auto local_ch = LocalFixedIpc::connect(shm_name);
     if (!local_ch) _exit(20);
+    auto reserved = local_ch->subscriber(1);
+    if (reserved || reserved.error() != salias::Error::NoSubscriberSlots) _exit(24);
     auto local_sub = local_ch->subscriber(0);  // slot 0 归本机进程，slot 1 由 Egress Bridge 占用
     if (!local_sub) _exit(21);
     const char ok = '1';

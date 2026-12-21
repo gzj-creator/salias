@@ -1,11 +1,11 @@
 /**
  * @file include/salias/detail/both/udp_bridge.hpp
- * @brief Transport::Both 核心零拷贝 SHM <-> UDP 桥接引擎、后台泵运行器外壳与独立 ExternalBridge 接口。
- * @details 严格遵循设计文档 §3（单真相源 SHM + 一个非阻塞状态机 step() + 三种零开销驱动外壳）：
+ * @brief Transport::Both 的 SHM 与 UDP 桥接引擎、后台泵与独立 ExternalBridge 接口。
+ * @details 桥接引擎由以下方式驱动：
  *          - DedicatedThread：内部由 src/both/bridge_runner.cpp 驱动绑核 std::jthread（业务写线程 0 syscall）；
  *          - Inline：无后台线程，由调用方在业务循环或事件循环调用 progress() 内联推进同一 step()；
  *          - ExternalBridge：业务进程纯 Ipc 运行，独立进程通过 UdpEgressBridge / UdpIngressBridge 挂载具名 SHM。
- *          支持 StrictReliable（远端未确认保留 SHM 游标，零丢包）与 LocalPriority（永不阻塞本机 SHM）。
+ *          StrictReliable 对暂时满窗的帧保序重试，LocalPriority 允许跳过并计数。
  */
 #pragma once
 
@@ -17,7 +17,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -26,6 +25,7 @@
 #include <utility>
 
 #include "salias/channel.hpp"
+#include "salias/detail/both/both_publisher.hpp"
 #include "salias/config.hpp"
 #include "salias/detail/common/expected.hpp"
 #include "salias/detail/udp/udp_channel.hpp"
@@ -47,7 +47,7 @@ class BridgePump {
   BridgePump(const BridgePump&) = delete;
   BridgePump& operator=(const BridgePump&) = delete;
 
-  static Result<BridgePump> start(std::function<bool()> step_fn, IoWaitPolicy wait_policy,
+  static Result<BridgePump> start(std::shared_ptr<BridgeState> engine, IoWaitPolicy wait_policy,
                                   int cpu_index) noexcept;
   void stop() noexcept;
   [[nodiscard]] bool running() const noexcept;
@@ -57,30 +57,50 @@ class BridgePump {
   std::unique_ptr<Impl> impl_;
 };
 
+template <class Schema>
+struct BridgeSchema {
+  static constexpr auto descriptor = schema_descriptor<Schema>();
+};
+
+template <>
+struct BridgeSchema<RawPayloadSchema> {
+  static constexpr auto descriptor = kRawPayloadSchema;
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. 变长 Channel 的 SHM -> UDP Egress 引擎与 UDP -> SHM Ingress 引擎
 // ─────────────────────────────────────────────────────────────────────────────
 
+// 具名 IPC 保持原 Mode。保留槽在发布 ready 之前标记，仅桥接入口可领取。
+struct EgressAccess {
+  template <Mode M, class Schema>
+  static Result<Channel<M, Schema>> create(const Config& config) {
+    auto raw = Channel<M>::create_with_schema(config, BridgeSchema<Schema>::descriptor, true);
+    if (!raw) return unexpected(raw.error());
+    return Channel<M, Schema>(std::move(*raw));
+  }
+
+  template <Mode M, class Schema>
+  static Result<Subscriber<M, Schema>> subscribe(Channel<M, Schema>& ch) {
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) {
+      return ch.open_subscriber(true);
+    } else {
+      auto raw = ch.channel_.open_subscriber(true);
+      if (!raw) return unexpected(raw.error());
+      return Subscriber<M, Schema>(std::move(*raw));
+    }
+  }
+};
+
 template <Mode M, class Schema>
-class VarEgressEngine {
-  static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
-  static constexpr Mode kWireMode = Mode::FifoSpsc;  // 单机干线（含多写者汇聚/Ordered 归并）统一为单流高效打包
-
+class VarEgressEngine : public BridgeState {
  public:
-  using ShmChan = Channel<M, RawPayloadSchema, Transport::Ipc>;
-  using ShmSub = Subscriber<M, RawPayloadSchema, Transport::Ipc>;
-  using UdpChan = Channel<kWireMode, Schema, Transport::Udp>;
-  using UdpRawChan = Channel<kWireMode, RawPayloadSchema, Transport::Udp>;
-  using UdpRawPub = Publisher<kWireMode, RawPayloadSchema, Transport::Udp>;
-
-  struct PendingFrame {
-    Message msg{};
-    bool active = false;
-  };
+  using ShmSub = Subscriber<M, Schema, Transport::Ipc>;
 
   static Result<std::shared_ptr<VarEgressEngine>> create(
-      ShmSub shm_sub, const UdpConfig& udp_cfg, SchemaDescriptor schema,
+      ShmSub shm_sub, const UdpConfig& udp_cfg, std::size_t publication_window,
       BothBackpressurePolicy bp_policy) {
+    constexpr auto schema = BridgeSchema<Schema>::descriptor;
     UdpConfig eff = udp_cfg;
     eff.num_producers = 1;
     eff.producer_id = 0;
@@ -97,7 +117,10 @@ class VarEgressEngine {
     auto udp_state =
         detail::udp::open_var_udp_channel(wire_mode, eff, schema, /*is_connect=*/true);
     if (!udp_state) return unexpected(udp_state.error());
-    auto pub_bind = detail::udp::open_var_udp_publisher(*udp_state, 0);
+    const auto maximum_frame = schema.typed ? udp::var_frame_bytes(schema.payload_size, false)
+                                            : publication_window & ~(udp::kVarFrameAlign - 1u);
+    const auto required = bp_policy == BothBackpressurePolicy::StrictReliable ? maximum_frame : 0;
+    auto pub_bind = udp::open_var_udp_publisher(*udp_state, 0, required);
     if (!pub_bind) return unexpected(pub_bind.error());
 
     try {
@@ -111,114 +134,89 @@ class VarEgressEngine {
 
   VarEgressEngine(ShmSub shm_sub, std::shared_ptr<detail::udp::UdpVarChannelImpl> udp_ch,
                   detail::udp::VarTxBinding pub_bind, BothBackpressurePolicy bp_policy) noexcept
-      : shm_sub_(std::move(shm_sub)),
+      : BridgeState(bp_policy, true),
+        shm_sub_(std::move(shm_sub)),
         udp_ch_(std::move(udp_ch)),
         udp_tx_(std::move(pub_bind.handle)),
-        udp_ring_(pub_bind.ring),
-        bp_policy_(bp_policy) {}
+        udp_ring_(pub_bind.ring) {}
 
-  /// 单次非阻塞步进：排空至多 64 条 SHM 帧并合包发往 UDP，返回是否产生有效进展。
-  bool step() noexcept {
+  bool step() noexcept override {
+    if (failed() && !drain_local_on_error()) return false;
+    if (!failed()) {
+      auto control = udp::step_var_udp_tx(udp_tx_.get(), false);
+      if (!can_read_local(control, udp::var_udp_tx_ready(udp_tx_.get()))) return false;
+    }
+
+    auto& reader = raw_reader();
     bool did_work = false;
-    (void)detail::udp::step_var_udp_tx(udp_tx_.get(), /*flush_now=*/false);
-
-    // 1. 若 StrictReliable 下存在因远端满窗滞留的 SHM 消息，优先重试装填后再释放 SHM 游标
-    if (pending_.active) {
-      if (!stage_to_udp_ring(pending_.msg)) {
-        if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-          (void)detail::udp::step_var_udp_tx(udp_tx_.get(), true);
-          return false;
+    for (int i = 0; i < 64; ++i) {
+      if (!pending_) pending_ = reader.try_recv();
+      const auto& message = pending_;
+      if (!message) break;
+      const auto deadline = message->expires_at_monotonic_ns;
+      const auto now = deadline ? udp::udp_monotonic_now_ns() : 0;
+      if (!deadline || now < deadline) {
+        std::optional<std::uint64_t> ttl;
+        if constexpr (std::same_as<Schema, RawPayloadSchema>) {
+          if (deadline) ttl = deadline - now;
+        } else if (message->payload.size() != sizeof(typename Schema::message_type)) {
+          fail(Error::PayloadSizeMismatch);
+          break;
         }
-        // LocalPriority：绝不阻塞本机 SHM，立即释放并累加远端丢弃计数
-        shm_sub_.release(pending_.msg);
-        pending_.active = false;
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-      } else {
-        shm_sub_.release(pending_.msg);
-        pending_.active = false;
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
+        // 严格背压时保持 SHM 读位置，下次先重试同一条消息。
+        if (!stage(message->payload, ttl)) break;
       }
+      reader.consume(*message);
+      pending_.reset();
+      did_work = true;
     }
-
-    // 2. 批量拉取 SHM 帧装填至 UdpVarTxRing，末尾一次 sendmmsg 满 MTU 发出
-    constexpr int kMaxStepBatch = 64;
-    for (int i = 0; i < kMaxStepBatch; ++i) {
-      auto msg = shm_sub_.try_recv();
-      if (!msg) break;
-      if (stage_to_udp_ring(*msg)) {
-        shm_sub_.release(*msg);
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-        pending_.msg = *msg;
-        pending_.active = true;
-        break;
-      } else {
-        shm_sub_.release(*msg);
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      }
-    }
-
-    (void)detail::udp::step_var_udp_tx(udp_tx_.get(), /*flush_now=*/true);
+    if (did_work) reader.flush_batch();
+    if (failed() || !udp_ring_->unsent_bytes()) return did_work;
+    auto flushed = udp::step_var_udp_tx(udp_tx_.get(), true);
+    if (!flushed) return fail(flushed.error());
     return did_work;
   }
 
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept override {
+    return udp::var_udp_tx_mtu(udp_tx_.get());
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept override {
     return detail::udp::var_udp_local_endpoint(udp_ch_.get());
   }
-  [[nodiscard]] int native_handle() const noexcept {
+  [[nodiscard]] int native_handle() const noexcept override {
     return detail::udp::var_udp_tx_native_handle(udp_tx_.get());
   }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
     return detail::udp::var_udp_tx_next_timeout(udp_tx_.get());
-  }
-  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
-    return detail::udp::var_udp_tx_wait_ready(udp_tx_.get(), timeout);
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    return forwarded_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    return dropped_remote_.load(std::memory_order_relaxed);
   }
 
  private:
-  bool stage_to_udp_ring(const Message& msg) noexcept {
-    std::optional<std::uint64_t> rel_ttl = std::nullopt;
-    if (msg.expires_at_monotonic_ns != 0) {
-      const std::uint64_t now_ns = detail::udp::udp_monotonic_now_ns();
-      if (now_ns >= msg.expires_at_monotonic_ns) {
-        // 已在 Egress 侧过期的 TTL 帧直接跳过不占网络带宽！
-        return true;
-      }
-      rel_ttl = msg.expires_at_monotonic_ns - now_ns;
-    }
-    auto pushed = udp_ring_->try_push(msg.payload, rel_ttl);
-    return pushed.has_value();
+  Subscriber<M, RawPayloadSchema>& raw_reader() noexcept {
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) return shm_sub_;
+    else return shm_sub_.subscriber_;
+  }
+
+  bool stage(std::span<const std::byte> payload, std::optional<std::uint64_t> ttl) noexcept {
+    if (failed()) return finish_frame(Error::SessionLost);
+    const auto result = udp_ring_->try_push(payload, ttl);
+    return finish_frame(result ? Error::Ok : udp::map_udp_publish_error(result.error()));
   }
 
   ShmSub shm_sub_;
   std::shared_ptr<detail::udp::UdpVarChannelImpl> udp_ch_;
   std::shared_ptr<detail::udp::UdpVarTxImpl> udp_tx_;
   detail::udp::UdpVarTxRing* udp_ring_ = nullptr;
-  BothBackpressurePolicy bp_policy_;
-  PendingFrame pending_{};
-  std::atomic<std::uint64_t> forwarded_{0};
-  std::atomic<std::uint64_t> dropped_remote_{0};
+  std::optional<Message> pending_{};
 };
 
 template <Mode M, class Schema>
-class VarIngressEngine {
-  static constexpr Mode kWireMode = Mode::FifoSpsc;
-
+class VarIngressEngine : public BridgeState {
  public:
-  using ShmPub = Publisher<M, RawPayloadSchema, Transport::Ipc>;
+  using ShmPub = Publisher<M, Schema, Transport::Ipc>;
 
   static Result<std::shared_ptr<VarIngressEngine>> create(
-      ShmPub shm_pub, const UdpConfig& udp_cfg, SchemaDescriptor schema,
-      BothBackpressurePolicy bp_policy) {
+      ShmPub shm_pub, const UdpConfig& udp_cfg, BothBackpressurePolicy bp_policy) {
+    constexpr auto schema = BridgeSchema<Schema>::descriptor;
     UdpConfig eff = udp_cfg;
     eff.num_consumers = 1;
     const Mode wire_mode = (eff.num_producers > 1) ? Mode::FifoMpsc : Mode::FifoSpsc;
@@ -238,97 +236,74 @@ class VarIngressEngine {
 
   VarIngressEngine(ShmPub shm_pub, std::shared_ptr<detail::udp::UdpVarChannelImpl> udp_ch,
                    detail::udp::VarRxBinding rx_bind, BothBackpressurePolicy bp_policy) noexcept
-      : shm_pub_(std::move(shm_pub)),
+      : BridgeState(bp_policy, false),
+        shm_pub_(std::move(shm_pub)),
         udp_ch_(std::move(udp_ch)),
         udp_rx_(std::move(rx_bind.handle)),
         lanes_(rx_bind.lanes),
         last_sm_pos_(rx_bind.last_sm_pos),
-        sm_threshold_(rx_bind.sm_threshold_bytes),
-        bp_policy_(bp_policy) {}
+        sm_threshold_(rx_bind.sm_threshold_bytes) {}
 
-  bool step() noexcept {
-    auto pumped = detail::udp::pump_var_udp_rx(udp_rx_.get());
-    if (!pumped) return false;
-    const std::uint64_t now_ns = *pumped;
+  bool step() noexcept override {
+    if (failed()) return false;
+    auto pumped = udp::pump_var_udp_rx(udp_rx_.get());
+    if (!pumped) return fail(pumped.error());
+    if (!admitted(udp::var_udp_rx_ready(udp_rx_.get()))) return false;
+    // 已借用但因 SHM 背压挂起的帧不会再计入接收环的可读前缀。
+    const std::uint64_t now_ns = (!*pumped && pending_ && pending_->expires_at_monotonic_ns)
+                                     ? udp::udp_monotonic_now_ns() : *pumped;
     bool did_work = false;
-
-    if (pending_.active) {
-      if (write_to_shm(pending_.msg, now_ns)) {
-        lanes_[pending_.lane].release_message(pending_.msg);
-        maybe_sm(pending_.lane);
-        pending_.active = false;
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-        return false;
-      } else {
-        lanes_[pending_.lane].release_message(pending_.msg);
-        maybe_sm(pending_.lane);
-        pending_.active = false;
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
 
     constexpr int kMaxStepBatch = 64;
     const std::size_t n = lanes_.size();
     for (int i = 0; i < kMaxStepBatch; ++i) {
-      bool got_any = false;
-      for (std::size_t l = 0; l < n; ++l) {
-        const std::size_t idx = (rr_ + l) % n;
-        auto msg = lanes_[idx].try_read(now_ns);
-        if (!msg) continue;
-        got_any = true;
-        rr_ = (idx + 1) % n;
-        if (write_to_shm(*msg, now_ns)) {
-          lanes_[idx].release_message(*msg);
-          maybe_sm(idx);
-          forwarded_.fetch_add(1, std::memory_order_relaxed);
-          did_work = true;
-        } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-          pending_.msg = *msg;
-          pending_.lane = idx;
-          pending_.active = true;
-          return did_work;
-        } else {
-          lanes_[idx].release_message(*msg);
-          maybe_sm(idx);
-          dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-          did_work = true;
-        }
-        break;
+      for (std::size_t l = 0; !pending_ && l < n; ++l) {
+        auto& lane = lanes_[rr_];
+        const auto before = lane.consumed_head();
+        pending_ = lane.try_read(now_ns);
+        if (lane.consumed_head() != before) maybe_sm(rr_);
+        rr_ = (rr_ + 1) % n;
       }
-      if (!got_any) break;
+      if (!pending_) break;
+
+      const auto deadline = pending_->expires_at_monotonic_ns;
+      if (deadline == 0 || now_ns < deadline) {
+        auto sent = publish(*pending_, now_ns);
+        if (!finish_frame(sent ? Error::Ok : sent.error())) break;
+      }
+      const auto idx = pending_->producer_id;
+      lanes_[idx].release_message(*pending_);
+      maybe_sm(idx);
+      pending_.reset();
+      did_work = true;
     }
     return did_work;
   }
 
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept override {
     return detail::udp::var_udp_local_endpoint(udp_ch_.get());
   }
-  [[nodiscard]] int native_handle() const noexcept {
+  [[nodiscard]] int native_handle() const noexcept override {
     return detail::udp::var_udp_rx_native_handle(udp_rx_.get());
   }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
     return detail::udp::var_udp_rx_next_timeout(udp_rx_.get());
   }
-  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
-    return detail::udp::var_udp_rx_wait_ready(udp_rx_.get(), timeout);
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    return forwarded_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    return dropped_remote_.load(std::memory_order_relaxed);
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept override {
+    return udp::var_udp_rx_mtu(udp_rx_.get());
   }
 
  private:
-  bool write_to_shm(const Message& msg, std::uint64_t now_ns) noexcept {
-    if (msg.expires_at_monotonic_ns != 0) {
-      if (now_ns >= msg.expires_at_monotonic_ns) return true;
-      const auto rem = std::chrono::nanoseconds(msg.expires_at_monotonic_ns - now_ns);
-      return shm_pub_.send_for(msg.payload, rem).has_value();
+  Result<void> publish(const Message& msg, std::uint64_t now_ns) noexcept {
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) {
+      if (!msg.expires_at_monotonic_ns) return shm_pub_.send(msg.payload);
+      return shm_pub_.send_for(msg.payload,
+                               std::chrono::nanoseconds(msg.expires_at_monotonic_ns - now_ns));
+    } else {
+      using T = typename Schema::message_type;
+      if (msg.payload.size() != sizeof(T)) return unexpected(Error::PayloadSizeMismatch);
+      return shm_pub_.send(copy_from_bytes<T>(msg.payload));
     }
-    return shm_pub_.send(msg.payload).has_value();
   }
 
   void maybe_sm(std::size_t idx) noexcept {
@@ -340,12 +315,6 @@ class VarIngressEngine {
     }
   }
 
-  struct PendingIngress {
-    Message msg{};
-    std::size_t lane = 0;
-    bool active = false;
-  };
-
   ShmPub shm_pub_;
   std::shared_ptr<detail::udp::UdpVarChannelImpl> udp_ch_;
   std::shared_ptr<detail::udp::UdpVarRxImpl> udp_rx_;
@@ -353,10 +322,7 @@ class VarIngressEngine {
   std::uint64_t* last_sm_pos_ = nullptr;
   std::size_t sm_threshold_ = 0;
   std::size_t rr_ = 0;
-  BothBackpressurePolicy bp_policy_;
-  PendingIngress pending_{};
-  std::atomic<std::uint64_t> forwarded_{0};
-  std::atomic<std::uint64_t> dropped_remote_{0};
+  std::optional<Message> pending_{};
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -364,7 +330,7 @@ class VarIngressEngine {
 // ─────────────────────────────────────────────────────────────────────────────
 
 template <class ShmFixedChannel>
-class FixedEgressEngine {
+class FixedEgressEngine : public BridgeState {
  public:
   using Schema = typename ShmFixedChannel::SchemaType;
   using T = typename Schema::message_type;
@@ -386,9 +352,8 @@ class FixedEgressEngine {
 
     auto udp_ch = UdpFixedChan::connect(eff);
     if (!udp_ch) return unexpected(udp_ch.error());
-    auto udp_pub = udp_ch->publisher();
+    auto udp_pub = udp_ch->open_publisher(0, bp_policy == BothBackpressurePolicy::StrictReliable);
     if (!udp_pub) return unexpected(udp_pub.error());
-    udp_pub->set_auto_flush(false);
 
     try {
       return std::make_shared<FixedEgressEngine>(std::move(shm_sub), std::move(*udp_ch),
@@ -400,77 +365,63 @@ class FixedEgressEngine {
 
   FixedEgressEngine(ShmSub shm_sub, UdpFixedChan udp_ch, UdpPub udp_pub,
                     BothBackpressurePolicy bp_policy) noexcept
-      : shm_sub_(std::move(shm_sub)),
+      : BridgeState(bp_policy, true),
+        shm_sub_(std::move(shm_sub)),
         udp_ch_(std::move(udp_ch)),
-        udp_pub_(std::move(udp_pub)),
-        bp_policy_(bp_policy) {}
+        udp_pub_(std::move(udp_pub)) {}
 
-  bool step() noexcept {
+  bool step() noexcept override {
+    if (failed() && !drain_local_on_error()) return false;
+    if (!failed()) {
+      auto control = udp_pub_.progress();
+      if (!can_read_local(control, udp_pub_.is_ready())) return false;
+    }
+    auto& reader = shm_sub_.consumer_;
+    auto& tx_ring = udp_pub_.state_->ring;
     bool did_work = false;
-    (void)udp_pub_.progress();
-
-    if (pending_.has_value()) {
-      if (udp_pub_.send(*pending_)) {
-        pending_.reset();
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-        return false;
-      } else {
-        pending_.reset();
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-      }
-    }
-
-    constexpr int kMaxStepBatch = 64;
-    for (int i = 0; i < kMaxStepBatch; ++i) {
-      auto val = shm_sub_.try_recv_copy();
-      if (!val || !val->has_value()) break;
-      if (udp_pub_.send(**val)) {
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-        pending_ = **val;
+    for (int i = 0; i < 64; ++i) {
+      // 私有发送环只有本线程写入。先查窗口，避免阻塞时持有未释放的 SHM 借用。
+      if (strict() && !tx_ring.has_space()) break;
+      auto bytes = reader.try_read();
+      if (!bytes) {
+        if (bytes.error() != ring::FastRingError::Empty) fail(map_fixed_ring_error(bytes.error()));
         break;
-      } else {
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
       }
+      Error error = Error::SessionLost;
+      if (!failed()) {
+        const auto result = tx_ring.try_push(*bytes);
+        error = result ? Error::Ok : udp::map_udp_ring_error(result.error());
+      }
+      if (!finish_frame(error)) break;
+      if (!reader.release(false)) return fail(Error::BadConfig);
+      did_work = true;
     }
-
-    (void)udp_pub_.progress();
+    if (did_work && !reader.flush_release()) return fail(Error::BadConfig);
+    if (failed() || !tx_ring.unsent_slots()) return did_work;
+    auto flushed = udp_pub_.progress();
+    if (!flushed) return fail(flushed.error());
     return did_work;
   }
 
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept override {
+    return udp_pub_.effective_mtu_bytes();
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept override {
     return udp_ch_.local_endpoint();
   }
-  [[nodiscard]] int native_handle() const noexcept { return udp_pub_.native_handle(); }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+  [[nodiscard]] int native_handle() const noexcept override { return udp_pub_.native_handle(); }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
     return udp_pub_.next_timeout();
-  }
-  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
-    return udp_pub_.wait_ready(timeout);
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    return forwarded_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    return dropped_remote_.load(std::memory_order_relaxed);
   }
 
  private:
   ShmSub shm_sub_;
   UdpFixedChan udp_ch_;
   UdpPub udp_pub_;
-  BothBackpressurePolicy bp_policy_;
-  std::optional<T> pending_{};
-  std::atomic<std::uint64_t> forwarded_{0};
-  std::atomic<std::uint64_t> dropped_remote_{0};
 };
 
 template <class ShmFixedChannel>
-class FixedIngressEngine {
+class FixedIngressEngine : public BridgeState {
  public:
   using Schema = typename ShmFixedChannel::SchemaType;
   using T = typename Schema::message_type;
@@ -502,69 +453,91 @@ class FixedIngressEngine {
 
   FixedIngressEngine(ShmPub shm_pub, UdpFixedChan udp_ch, UdpSub udp_sub,
                      BothBackpressurePolicy bp_policy) noexcept
-      : shm_pub_(std::move(shm_pub)),
+      : BridgeState(bp_policy, false),
+        shm_pub_(std::move(shm_pub)),
         udp_ch_(std::move(udp_ch)),
-        udp_sub_(std::move(udp_sub)),
-        bp_policy_(bp_policy) {}
+        udp_sub_(std::move(udp_sub)) {}
 
-  bool step() noexcept {
+  bool step() noexcept override {
+    if (failed()) return false;
+    auto control = udp_sub_.progress();
+    if (!control) return fail(control.error());
+    if (!admitted(udp_sub_.is_ready())) return false;
     bool did_work = false;
-    if (pending_.has_value()) {
-      if (shm_pub_.send(*pending_)) {
-        pending_.reset();
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-        return false;
-      } else {
-        pending_.reset();
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
+    for (int i = 0; i < 64; ++i) {
+      if (!pending_) {
+        auto value = udp_sub_.try_recv_copy();
+        if (!value) return fail(value.error());
+        if (!*value) break;
+        pending_.emplace(**value);
       }
-    }
-
-    constexpr int kMaxStepBatch = 64;
-    for (int i = 0; i < kMaxStepBatch; ++i) {
-      auto val = udp_sub_.try_recv_copy();
-      if (!val || !val->has_value()) break;
-      if (shm_pub_.send(**val)) {
-        forwarded_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      } else if (bp_policy_ == BothBackpressurePolicy::StrictReliable) {
-        pending_ = **val;
-        break;
-      } else {
-        dropped_remote_.fetch_add(1, std::memory_order_relaxed);
-        did_work = true;
-      }
+      auto sent = shm_pub_.send(*pending_);
+      if (!finish_frame(sent ? Error::Ok : sent.error())) break;
+      pending_.reset();
+      did_work = true;
     }
     return did_work;
   }
 
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept override {
+    return udp_sub_.effective_mtu_bytes();
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept override {
     return udp_ch_.local_endpoint();
   }
-  [[nodiscard]] int native_handle() const noexcept { return udp_sub_.native_handle(); }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+  [[nodiscard]] int native_handle() const noexcept override { return udp_sub_.native_handle(); }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
     return udp_sub_.next_timeout();
-  }
-  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
-    return udp_sub_.wait_ready(timeout);
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    return forwarded_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    return dropped_remote_.load(std::memory_order_relaxed);
   }
 
  private:
   ShmPub shm_pub_;
   UdpFixedChan udp_ch_;
   UdpSub udp_sub_;
-  BothBackpressurePolicy bp_policy_;
   std::optional<T> pending_{};
-  std::atomic<std::uint64_t> forwarded_{0};
-  std::atomic<std::uint64_t> dropped_remote_{0};
+};
+
+// 引擎持有 IPC 端点，端点已经持有映射。先停泵，再释放引擎。
+class ExternalBridgeBase {
+ public:
+  bool progress() noexcept { return !pump_.running() && engine_ && engine_->step(); }
+  [[nodiscard]] Result<bool> bridge_status() const noexcept {
+    if (!engine_) return unexpected(Error::BadConfig);
+    return engine_->bridge_status();
+  }
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return engine_ ? engine_->effective_mtu_bytes() : 0;
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+    return engine_ ? engine_->local_endpoint() : EndpointAddress{};
+  }
+  [[nodiscard]] int native_handle() const noexcept { return engine_ ? engine_->native_handle() : -1; }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    return !pump_.running() && engine_ ? engine_->next_timeout() : std::chrono::nanoseconds::zero();
+  }
+  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
+    return engine_ ? engine_->forwarded_messages() : 0u;
+  }
+  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
+    return engine_ ? engine_->dropped_remote_messages() : 0u;
+  }
+
+ protected:
+  explicit ExternalBridgeBase(std::shared_ptr<BridgeState> engine) noexcept
+      : engine_(std::move(engine)) {}
+
+  Result<void> start(BothDriveMode mode, IoWaitPolicy wait, int cpu) noexcept {
+    if (mode == BothDriveMode::DedicatedThread) {
+      auto started = BridgePump::start(engine_, wait, cpu);
+      if (!started) return unexpected(started.error());
+      pump_ = std::move(*started);
+    }
+    return {};
+  }
+
+ private:
+  std::shared_ptr<BridgeState> engine_;
+  BridgePump pump_;
 };
 
 }  // namespace salias::detail::both
@@ -573,7 +546,7 @@ namespace salias {
 
 /// 独立进程/旁路线程挂载任意具名 SHM 通用 Channel 并向远端 UDP 转发（ExternalBridge 一等公民）
 template <Mode M, class Schema = RawPayloadSchema>
-class UdpEgressBridge {
+class UdpEgressBridge : public detail::both::ExternalBridgeBase {
   static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
 
  public:
@@ -585,157 +558,32 @@ class UdpEgressBridge {
                                         int cpu_index = -1) {
     auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
     if (!shm_ch) return unexpected(shm_ch.error());
-    auto shm_sub = shm_ch->subscriber();
+    // 外部桥接器只能读取创建者选定的窗口，挂载前检查可接受的最大完整帧。
+    if (kRaw && bp == BothBackpressurePolicy::StrictReliable) {
+      auto ring_bytes = detail::udp::normalize_ring_bytes(udp_cfg.ring_bytes);
+      if (!ring_bytes || shm_ch->publication_window() > *ring_bytes) {
+        return unexpected(Error::BadConfig);
+      }
+    }
+    auto shm_sub = detail::both::EgressAccess::subscribe(*shm_ch);
     if (!shm_sub) return unexpected(shm_sub.error());
 
-    if constexpr (kRaw) {
-      auto eng = detail::both::VarEgressEngine<M, RawPayloadSchema>::create(
-          std::move(*shm_sub), udp_cfg, detail::kRawPayloadSchema, bp);
-      if (!eng) return unexpected(eng.error());
-      return finish(std::move(*shm_ch), std::move(*eng), drive_mode, wait_policy, cpu_index);
-    } else {
-      using UdpChan = Channel<Mode::FifoSpmc, Schema, Transport::Udp>;
-      UdpConfig eff = udp_cfg;
-      eff.num_producers = 1;
-      eff.producer_id = 0;
-      const bool multi_remote = (eff.fanout != UdpFanout::Unicast) ||
-                                !eff.unicast_peers.empty() || (eff.num_consumers > 1);
-      if (multi_remote && eff.num_consumers < 2) {
-        eff.num_consumers = static_cast<std::uint16_t>(
-            std::max<std::size_t>(64u, eff.unicast_peers.size()));
-      } else if (!multi_remote) {
-        eff.num_consumers = 1;
-      }
-      auto udp_ch = UdpChan::connect(eff);
-      if (!udp_ch) return unexpected(udp_ch.error());
-      auto udp_pub = udp_ch->publisher();
-      if (!udp_pub) return unexpected(udp_pub.error());
-      udp_pub->set_auto_flush(false);
-      auto eng = std::make_shared<TypedEngine>(std::move(*shm_sub), std::move(*udp_ch),
-                                               std::move(*udp_pub), bp);
-      return finish(std::move(*shm_ch), std::move(eng), drive_mode, wait_policy, cpu_index);
-    }
-  }
-
-  UdpEgressBridge(UdpEgressBridge&&) noexcept = default;
-  UdpEgressBridge& operator=(UdpEgressBridge&&) noexcept = default;
-  UdpEgressBridge(const UdpEgressBridge&) = delete;
-  UdpEgressBridge& operator=(const UdpEgressBridge&) = delete;
-  ~UdpEgressBridge() noexcept { pump_.stop(); }
-
-  bool progress() noexcept { return step_fn_ ? step_fn_() : false; }
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
-    return ep_fn_ ? ep_fn_() : EndpointAddress{};
-  }
-  [[nodiscard]] int native_handle() const noexcept { return fd_fn_ ? fd_fn_() : -1; }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return timeout_fn_ ? timeout_fn_() : std::chrono::nanoseconds::zero();
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    return fwd_fn_ ? fwd_fn_() : 0u;
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    return drop_fn_ ? drop_fn_() : 0u;
+    auto eng = detail::both::VarEgressEngine<M, Schema>::create(
+        std::move(*shm_sub), udp_cfg, shm_ch->publication_window(), bp);
+    if (!eng) return unexpected(eng.error());
+    UdpEgressBridge bridge(std::move(*eng));
+    auto started = bridge.start(drive_mode, wait_policy, cpu_index);
+    if (!started) return unexpected(started.error());
+    return bridge;
   }
 
  private:
-  struct TypedEngine {
-    using ShmSub = Subscriber<M, Schema, Transport::Ipc>;
-    using UdpChan = Channel<Mode::FifoSpmc, Schema, Transport::Udp>;
-    using UdpPub = Publisher<Mode::FifoSpmc, Schema, Transport::Udp>;
-
-    ShmSub shm_sub;
-    UdpChan udp_ch;
-    UdpPub udp_pub;
-    BothBackpressurePolicy bp;
-    std::optional<typename Schema::message_type> pending{};
-    std::atomic<std::uint64_t> forwarded{0};
-    std::atomic<std::uint64_t> dropped{0};
-
-    TypedEngine(ShmSub s, UdpChan uc, UdpPub up, BothBackpressurePolicy policy) noexcept
-        : shm_sub(std::move(s)), udp_ch(std::move(uc)), udp_pub(std::move(up)), bp(policy) {}
-
-    bool step() noexcept {
-      bool did = false;
-      (void)udp_pub.progress();
-      if (pending.has_value()) {
-        if (udp_pub.send(*pending)) {
-          pending.reset();
-          forwarded.fetch_add(1, std::memory_order_relaxed);
-          did = true;
-        } else if (bp == BothBackpressurePolicy::StrictReliable) {
-          return false;
-        } else {
-          pending.reset();
-          dropped.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-      for (int i = 0; i < 64; ++i) {
-        auto v = shm_sub.try_recv_copy();
-        if (!v || !v->has_value()) break;
-        if (udp_pub.send(**v)) {
-          forwarded.fetch_add(1, std::memory_order_relaxed);
-          did = true;
-        } else if (bp == BothBackpressurePolicy::StrictReliable) {
-          pending = **v;
-          break;
-        } else {
-          dropped.fetch_add(1, std::memory_order_relaxed);
-          did = true;
-        }
-      }
-      (void)udp_pub.progress();
-      return did;
-    }
-
-    [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return udp_ch.local_endpoint(); }
-    [[nodiscard]] int native_handle() const noexcept { return udp_pub.native_handle(); }
-    [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-      return udp_pub.next_timeout();
-    }
-    [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-      return forwarded.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-      return dropped.load(std::memory_order_relaxed);
-    }
-  };
-
-  template <class EngPtr>
-  static Result<UdpEgressBridge> finish(Channel<M, Schema, Transport::Ipc> shm_ch, EngPtr eng,
-                                        BothDriveMode drive_mode, IoWaitPolicy wait_policy,
-                                        int cpu_index) {
-    UdpEgressBridge b(std::move(shm_ch));
-    b.step_fn_ = [eng]() noexcept { return eng->step(); };
-    b.ep_fn_ = [eng]() noexcept { return eng->local_endpoint(); };
-    b.fd_fn_ = [eng]() noexcept { return eng->native_handle(); };
-    b.timeout_fn_ = [eng]() noexcept { return eng->next_timeout(); };
-    b.fwd_fn_ = [eng]() noexcept { return eng->forwarded_messages(); };
-    b.drop_fn_ = [eng]() noexcept { return eng->dropped_remote_messages(); };
-    if (drive_mode == BothDriveMode::DedicatedThread) {
-      auto started = detail::both::BridgePump::start(b.step_fn_, wait_policy, cpu_index);
-      if (!started) return unexpected(started.error());
-      b.pump_ = std::move(*started);
-    }
-    return b;
-  }
-
-  explicit UdpEgressBridge(Channel<M, Schema, Transport::Ipc> shm_ch) noexcept
-      : shm_ch_(std::move(shm_ch)) {}
-
-  Channel<M, Schema, Transport::Ipc> shm_ch_;
-  std::function<bool()> step_fn_{};
-  std::function<EndpointAddress()> ep_fn_{};
-  std::function<int()> fd_fn_{};
-  std::function<std::chrono::nanoseconds()> timeout_fn_{};
-  std::function<std::uint64_t()> fwd_fn_{};
-  std::function<std::uint64_t()> drop_fn_{};
-  detail::both::BridgePump pump_{};
+  using ExternalBridgeBase::ExternalBridgeBase;
 };
 
-/// 独立进程/旁路线程接收远端 UDP 流并零拷贝灌入本机具名 SHM 通用 Channel（ExternalBridge Ingress）
+/// 独立进程或旁路线程接收 UDP 流，写入本机具名 SHM 通道。
 template <Mode M, class Schema = RawPayloadSchema>
-class UdpIngressBridge {
+class UdpIngressBridge : public detail::both::ExternalBridgeBase {
   static constexpr bool kRaw = std::same_as<Schema, RawPayloadSchema>;
 
  public:
@@ -747,140 +595,26 @@ class UdpIngressBridge {
                                          int cpu_index = -1) {
     auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
     if (!shm_ch) return unexpected(shm_ch.error());
+    if (kRaw && bp == BothBackpressurePolicy::StrictReliable) {
+      auto ring_bytes = detail::udp::normalize_ring_bytes(udp_cfg.ring_bytes);
+      if (!ring_bytes || *ring_bytes > shm_ch->publication_window()) {
+        return unexpected(Error::BadConfig);
+      }
+    }
     auto shm_pub = shm_ch->publisher();
     if (!shm_pub) return unexpected(shm_pub.error());
 
-    if constexpr (kRaw) {
-      auto eng = detail::both::VarIngressEngine<M, RawPayloadSchema>::create(
-          std::move(*shm_pub), udp_cfg, detail::kRawPayloadSchema, bp);
-      if (!eng) return unexpected(eng.error());
-      return finish(std::move(*shm_ch), std::move(*eng), drive_mode, wait_policy, cpu_index);
-    } else {
-      using UdpChan = Channel<Mode::FifoMpsc, Schema, Transport::Udp>;
-      UdpConfig eff = udp_cfg;
-      eff.num_consumers = 1;
-      auto udp_ch = UdpChan::create(eff);
-      if (!udp_ch) return unexpected(udp_ch.error());
-      auto udp_sub = udp_ch->subscriber();
-      if (!udp_sub) return unexpected(udp_sub.error());
-      auto eng = std::make_shared<TypedEngine>(std::move(*shm_pub), std::move(*udp_ch),
-                                               std::move(*udp_sub), bp);
-      return finish(std::move(*shm_ch), std::move(eng), drive_mode, wait_policy, cpu_index);
-    }
-  }
-
-  UdpIngressBridge(UdpIngressBridge&&) noexcept = default;
-  UdpIngressBridge& operator=(UdpIngressBridge&&) noexcept = default;
-  UdpIngressBridge(const UdpIngressBridge&) = delete;
-  UdpIngressBridge& operator=(const UdpIngressBridge&) = delete;
-  ~UdpIngressBridge() noexcept { pump_.stop(); }
-
-  bool progress() noexcept { return step_fn_ ? step_fn_() : false; }
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
-    return ep_fn_ ? ep_fn_() : EndpointAddress{};
-  }
-  [[nodiscard]] int native_handle() const noexcept { return fd_fn_ ? fd_fn_() : -1; }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return timeout_fn_ ? timeout_fn_() : std::chrono::nanoseconds::zero();
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    return fwd_fn_ ? fwd_fn_() : 0u;
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    return drop_fn_ ? drop_fn_() : 0u;
+    auto eng = detail::both::VarIngressEngine<M, Schema>::create(
+        std::move(*shm_pub), udp_cfg, bp);
+    if (!eng) return unexpected(eng.error());
+    UdpIngressBridge bridge(std::move(*eng));
+    auto started = bridge.start(drive_mode, wait_policy, cpu_index);
+    if (!started) return unexpected(started.error());
+    return bridge;
   }
 
  private:
-  struct TypedEngine {
-    using ShmPub = Publisher<M, Schema, Transport::Ipc>;
-    using UdpChan = Channel<Mode::FifoMpsc, Schema, Transport::Udp>;
-    using UdpSub = Subscriber<Mode::FifoMpsc, Schema, Transport::Udp>;
-
-    ShmPub shm_pub;
-    UdpChan udp_ch;
-    UdpSub udp_sub;
-    BothBackpressurePolicy bp;
-    std::optional<typename Schema::message_type> pending{};
-    std::atomic<std::uint64_t> forwarded{0};
-    std::atomic<std::uint64_t> dropped{0};
-
-    TypedEngine(ShmPub p, UdpChan uc, UdpSub us, BothBackpressurePolicy policy) noexcept
-        : shm_pub(std::move(p)), udp_ch(std::move(uc)), udp_sub(std::move(us)), bp(policy) {}
-
-    bool step() noexcept {
-      bool did = false;
-      if (pending.has_value()) {
-        if (shm_pub.send(*pending)) {
-          pending.reset();
-          forwarded.fetch_add(1, std::memory_order_relaxed);
-          did = true;
-        } else if (bp == BothBackpressurePolicy::StrictReliable) {
-          return false;
-        } else {
-          pending.reset();
-          dropped.fetch_add(1, std::memory_order_relaxed);
-        }
-      }
-      for (int i = 0; i < 64; ++i) {
-        auto v = udp_sub.try_recv_copy();
-        if (!v || !v->has_value()) break;
-        if (shm_pub.send(**v)) {
-          forwarded.fetch_add(1, std::memory_order_relaxed);
-          did = true;
-        } else if (bp == BothBackpressurePolicy::StrictReliable) {
-          pending = **v;
-          break;
-        } else {
-          dropped.fetch_add(1, std::memory_order_relaxed);
-          did = true;
-        }
-      }
-      return did;
-    }
-
-    [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return udp_ch.local_endpoint(); }
-    [[nodiscard]] int native_handle() const noexcept { return udp_sub.native_handle(); }
-    [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-      return udp_sub.next_timeout();
-    }
-    [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-      return forwarded.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-      return dropped.load(std::memory_order_relaxed);
-    }
-  };
-
-  template <class EngPtr>
-  static Result<UdpIngressBridge> finish(Channel<M, Schema, Transport::Ipc> shm_ch, EngPtr eng,
-                                         BothDriveMode drive_mode, IoWaitPolicy wait_policy,
-                                         int cpu_index) {
-    UdpIngressBridge b(std::move(shm_ch));
-    b.step_fn_ = [eng]() noexcept { return eng->step(); };
-    b.ep_fn_ = [eng]() noexcept { return eng->local_endpoint(); };
-    b.fd_fn_ = [eng]() noexcept { return eng->native_handle(); };
-    b.timeout_fn_ = [eng]() noexcept { return eng->next_timeout(); };
-    b.fwd_fn_ = [eng]() noexcept { return eng->forwarded_messages(); };
-    b.drop_fn_ = [eng]() noexcept { return eng->dropped_remote_messages(); };
-    if (drive_mode == BothDriveMode::DedicatedThread) {
-      auto started = detail::both::BridgePump::start(b.step_fn_, wait_policy, cpu_index);
-      if (!started) return unexpected(started.error());
-      b.pump_ = std::move(*started);
-    }
-    return b;
-  }
-
-  explicit UdpIngressBridge(Channel<M, Schema, Transport::Ipc> shm_ch) noexcept
-      : shm_ch_(std::move(shm_ch)) {}
-
-  Channel<M, Schema, Transport::Ipc> shm_ch_;
-  std::function<bool()> step_fn_{};
-  std::function<EndpointAddress()> ep_fn_{};
-  std::function<int()> fd_fn_{};
-  std::function<std::chrono::nanoseconds()> timeout_fn_{};
-  std::function<std::uint64_t()> fwd_fn_{};
-  std::function<std::uint64_t()> drop_fn_{};
-  detail::both::BridgePump pump_{};
+  using ExternalBridgeBase::ExternalBridgeBase;
 };
 
 }  // namespace salias

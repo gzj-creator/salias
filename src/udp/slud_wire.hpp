@@ -3,14 +3,18 @@
  * @brief SLUD v2 24 字节紧凑小端线速网络协议头、控制帧负载与硬件加速 CRC32C。
  * @details 严格遵循设计文档 §4.1：
  *          - 24 字节 8B 对齐 Little-Endian 报文头（x86_64/ARM64 原生免 byteswap）；
- *          - 完整覆盖 HELLO / READY / DATA / SM / NAK (带 64 位 SACK 位图) / GAP / RESET；
- *          - 支持 MPSC/MPMC producer_id、Both 模式多写者同包干线复用子帧头（TrunkSubHeader）与可选硬件 CRC32C。
+ *          - 完整覆盖 HELLO / READY / DATA / SM / NAK / GAP / RESET；
+ *          - 支持 MPSC/MPMC producer_id与可选硬件 CRC32C。
  */
 #pragma once
 
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__linux__))
 #include <arm_acle.h>
-#elif defined(__x86_64__) && defined(__SSE4_2__)
+#if !defined(__ARM_FEATURE_CRC32)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#endif
+#elif defined(__x86_64__)
 #include <nmmintrin.h>
 #endif
 
@@ -33,6 +37,13 @@ inline constexpr std::uint8_t kSludVersion = 2u;
 inline constexpr std::size_t kSludHeaderBytes = 24u;
 inline constexpr std::size_t kSludCrcBytes = 4u;
 inline constexpr std::size_t kMaxSludDatagramBytes = 9216u;  // 支持 9000B Jumbo Frame
+inline constexpr std::size_t kMinSludDatagramBytes = 96u;
+
+inline constexpr std::size_t data_bytes(std::size_t mtu, bool crc, std::size_t unit) noexcept {
+  const auto overhead = kSludHeaderBytes + (crc ? kSludCrcBytes : 0u);
+  if (mtu <= overhead || unit == 0) return 0;
+  return (mtu - overhead) / unit * unit;
+}
 
 enum class PacketKind : std::uint8_t {
   Hello = 1,
@@ -46,11 +57,10 @@ enum class PacketKind : std::uint8_t {
 
 enum SludFlags : std::uint8_t {
   kFlagFixedSlots = 1u << 0,   ///< 载荷为定长紧密 K * sizeof(T)
-  kFlagSingleFrame = 1u << 1,  ///< 单条完整消息快路径提示
   kFlagEndOfBatch = 1u << 2,   ///< 当前批次尾包（或 PTO 尾位置探测包）
   kFlagRetransmit = 1u << 3,   ///< NAK 触发的选择性重传包（不参与 RTT 采样）
   kFlagCrc32c = 1u << 4,       ///< 报文末尾附加 4 字节小端 CRC32C
-  kFlagTrunkMux = 1u << 5,     ///< Both 模式多写者同包汇聚干线载荷
+  kFlagFrameCapacity = 1u << 6,  ///< HELLO 追加最大整帧字节数，READY 回显校验结果
 };
 
 inline constexpr std::uint8_t make_ver_kind(PacketKind kind) noexcept {
@@ -91,6 +101,12 @@ struct alignas(8) HelloBody {
 };
 static_assert(sizeof(HelloBody) == 40);
 
+struct CapacityHello {
+  HelloBody base{};
+  std::uint64_t required_frame_bytes = 0;
+};
+static_assert(sizeof(CapacityHello) == 48);
+
 struct alignas(8) ReadyBody {
   std::uint64_t consumed_pos = 0;
   std::uint64_t window_capacity = 0;
@@ -101,10 +117,10 @@ static_assert(sizeof(ReadyBody) == 24);
 
 struct alignas(8) SmBody {
   std::uint64_t consumed_pos = 0;
-  std::uint64_t contiguous_pos = 0;
+  std::uint64_t reserved_position = 0;  // SLUD v2 保留原字段宽度与偏移。
   std::uint64_t window_capacity = 0;
   std::uint32_t subscriber_token = 0;
-  std::uint32_t flags = 0;
+  std::uint32_t reserved_flags = 0;
 };
 static_assert(sizeof(SmBody) == 32);
 
@@ -114,13 +130,13 @@ struct alignas(8) NakBody {
   std::uint64_t missing_pos = 0;
   std::uint32_t missing_len = 0;
   std::uint32_t token_and_flags = 0;  ///< bit31=kNakFlagNeedHello，低 31 位=subscriber_token
-  std::uint64_t sack_bitmap = 0;
+  std::uint64_t reserved = 0;  // v2 按首个缺口请求重传。
 };
 static_assert(sizeof(NakBody) == 24);
 
 struct alignas(8) GapBody {
   std::uint64_t new_stream_pos = 0;
-  std::uint64_t skipped_units = 0;
+  std::uint64_t reserved = 0;
 };
 static_assert(sizeof(GapBody) == 16);
 
@@ -129,14 +145,6 @@ struct alignas(8) ResetBody {
   std::uint32_t target_subscriber_token = 0;  ///< 0 表示广播级重置；非 0 表示仅针对指定慢订阅者驱逐
 };
 static_assert(sizeof(ResetBody) == 8);
-
-/// Both 模式同机多写者干线合并（Trunking）子帧头：8 字节对齐紧凑封装不同生产者的消息块
-struct alignas(8) TrunkSubHeader {
-  std::uint16_t producer_id = 0;
-  std::uint16_t flags = 0;      ///< bit0=has_expiry
-  std::uint32_t payload_len = 0;
-};
-static_assert(sizeof(TrunkSubHeader) == 8);
 
 // ───────────────────────────── 硬件加速 CRC32C ─────────────────────────────
 
@@ -163,13 +171,12 @@ inline std::uint32_t update_sw(std::uint32_t crc, const std::uint8_t* p, std::si
   return crc;
 }
 
-}  // namespace crc_detail
-
-inline std::uint32_t crc32c_update(std::uint32_t crc_inv,
-                                   std::span<const std::byte> bytes) noexcept {
-  const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());
-  std::size_t len = bytes.size();
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__linux__))
+#if !defined(__ARM_FEATURE_CRC32)
+__attribute__((target("+crc")))
+#endif
+inline std::uint32_t update_hw(std::uint32_t crc_inv, const std::uint8_t* p,
+                               std::size_t len) noexcept {
   while (len >= 8) {
     std::uint64_t w = 0;
     std::memcpy(&w, p, sizeof(w));
@@ -182,7 +189,11 @@ inline std::uint32_t crc32c_update(std::uint32_t crc_inv,
     --len;
   }
   return crc_inv;
-#elif defined(__x86_64__) && defined(__SSE4_2__)
+}
+#elif defined(__x86_64__)
+__attribute__((target("sse4.2")))
+inline std::uint32_t update_hw(std::uint32_t crc_inv, const std::uint8_t* p,
+                               std::size_t len) noexcept {
   std::uint64_t crc64 = crc_inv;
   while (len >= 8) {
     std::uint64_t w = 0;
@@ -197,9 +208,23 @@ inline std::uint32_t crc32c_update(std::uint32_t crc_inv,
     --len;
   }
   return crc_inv;
-#else
-  return crc_detail::update_sw(crc_inv, p, len);
+}
 #endif
+
+}  // namespace crc_detail
+
+inline std::uint32_t crc32c_update(std::uint32_t crc_inv,
+                                   std::span<const std::byte> bytes) noexcept {
+  const auto* p = reinterpret_cast<const std::uint8_t*>(bytes.data());
+#if (defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)) || (defined(__x86_64__) && defined(__SSE4_2__))
+  return crc_detail::update_hw(crc_inv, p, bytes.size());
+#elif defined(__x86_64__)
+  if (__builtin_cpu_supports("sse4.2")) return crc_detail::update_hw(crc_inv, p, bytes.size());
+#elif defined(__aarch64__) && defined(__linux__)
+  static const bool available = (::getauxval(AT_HWCAP) & HWCAP_CRC32) != 0;
+  if (available) return crc_detail::update_hw(crc_inv, p, bytes.size());
+#endif
+  return crc_detail::update_sw(crc_inv, p, bytes.size());
 }
 
 inline std::uint32_t compute_packet_crc32c(const SludHeader& hdr,

@@ -41,6 +41,8 @@ struct VarRxBinding {
 Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannelImpl>& ch,
                                              std::size_t consumer_index) noexcept;
 Result<std::uint64_t> pump_var_udp_rx(UdpVarRxImpl* rx) noexcept;
+bool var_udp_rx_ready(const UdpVarRxImpl* rx) noexcept;
+std::uint16_t var_udp_rx_mtu(const UdpVarRxImpl* rx) noexcept;
 Error var_udp_rx_sticky_error(const UdpVarRxImpl* rx) noexcept;
 void notify_var_udp_rx_consumed(UdpVarRxImpl* rx, std::size_t lane_index,
                                 std::uint64_t consumed_pos) noexcept;
@@ -58,8 +60,7 @@ struct FixedRxLaneOps {
   void (*skip_to_gap)(void* ctx, std::uint64_t new_seq) noexcept = nullptr;
   void (*read_cursors)(const void* ctx, std::uint64_t* consumed,
                        std::uint64_t* contiguous) noexcept = nullptr;
-  std::uint32_t (*first_missing)(const void* ctx, std::uint64_t expected_seq,
-                                 std::uint64_t* out_sack_mask) noexcept = nullptr;
+  std::uint32_t (*first_missing)(const void* ctx, std::uint64_t expected_seq) noexcept = nullptr;
 };
 
 template <class FixedRxRingType>
@@ -82,11 +83,8 @@ FixedRxLaneOps make_fixed_rx_lane_ops(FixedRxRingType* ring) noexcept {
     *cons = r->consumed_head();
     *cont = r->contiguous_tail();
   };
-  ops.first_missing = [](const void* c, std::uint64_t exp, std::uint64_t* out_mask) noexcept {
-    const auto& sack = static_cast<const FixedRxRingType*>(c)->sack();
-    const std::uint32_t miss = sack.first_missing_count(exp);
-    *out_mask = (miss > 0) ? sack.sack_mask_after(exp + miss - 1u) : 0u;
-    return miss;
+  ops.first_missing = [](const void* c, std::uint64_t exp) noexcept {
+    return static_cast<const FixedRxRingType*>(c)->sack().first_missing_count(exp);
   };
   return ops;
 }
@@ -95,6 +93,8 @@ Result<std::shared_ptr<UdpFixedRxImpl>> open_fixed_udp_subscriber(
     const std::shared_ptr<UdpFixedChannelImpl>& ch, std::size_t consumer_index,
     std::span<const FixedRxLaneOps> lane_ops) noexcept;
 Result<void> pump_fixed_udp_rx(UdpFixedRxImpl* rx) noexcept;
+bool fixed_udp_rx_ready(const UdpFixedRxImpl* rx) noexcept;
+std::uint16_t fixed_udp_rx_mtu(const UdpFixedRxImpl* rx) noexcept;
 Error fixed_udp_rx_sticky_error(const UdpFixedRxImpl* rx) noexcept;
 void notify_fixed_udp_rx_consumed(UdpFixedRxImpl* rx, std::size_t lane_index,
                                   std::uint64_t consumed_slots) noexcept;
@@ -125,12 +125,12 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     const std::uint64_t now_ns = *pumped;
 
     if constexpr (kSingleProducer) {
-      return lanes_[0].try_read(now_ns);
+      return read_lane(0, now_ns);
     } else {
       const std::size_t n = lanes_.size();
       for (std::size_t step = 0; step < n; ++step) {
         const std::size_t idx = (rr_cursor_ + step) % n;
-        if (auto msg = lanes_[idx].try_read(now_ns)) {
+        if (auto msg = read_lane(idx, now_ns)) {
           rr_cursor_ = (idx + 1) % n;
           return msg;
         }
@@ -158,12 +158,12 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     std::optional<Message> msg;
     std::size_t lane_idx = 0;
     if constexpr (kSingleProducer) {
-      msg = lanes_[0].try_read(*pumped);
+      msg = read_lane(0, *pumped);
     } else {
       const std::size_t n = lanes_.size();
       for (std::size_t step = 0; step < n; ++step) {
         const std::size_t idx = (rr_cursor_ + step) % n;
-        msg = lanes_[idx].try_read(*pumped);
+        msg = read_lane(idx, *pumped);
         if (msg) {
           lane_idx = idx;
           rr_cursor_ = (idx + 1) % n;
@@ -209,10 +209,8 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
           handler(std::as_const(*msg));
           ++total;
         }
-        if (total != start) {
-          ring.release_to_read_cursor();
-          maybe_send_sparse_sm(0);
-        }
+        if (total != start) ring.release_to_read_cursor();
+        maybe_send_sparse_sm(0);
         if (total < end) break;
       }
     } else {
@@ -230,9 +228,9 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
           handler(std::as_const(*msg));
           ++burst;
         }
+        if (burst > 0) ring.release_to_read_cursor();
+        maybe_send_sparse_sm(idx);
         if (burst > 0) {
-          ring.release_to_read_cursor();
-          maybe_send_sparse_sm(idx);
           total += burst;
           empty_lanes = 0;
           if (burst == burst_limit) {
@@ -269,6 +267,9 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     return {};
   }
 
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return detail::udp::var_udp_rx_mtu(rx_.get());
+  }
   [[nodiscard]] int native_handle() const noexcept {
     return rx_ ? detail::udp::var_udp_rx_native_handle(rx_.get()) : -1;
   }
@@ -290,6 +291,14 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
         sm_threshold_bytes_(binding.sm_threshold_bytes),
         profile_(binding.profile) {}
 
+  std::optional<Message> read_lane(std::size_t idx, std::uint64_t now_ns) noexcept {
+    auto& lane = lanes_[idx];
+    const auto before = lane.consumed_head();
+    auto msg = lane.try_read(now_ns);
+    if (lane.consumed_head() != before) maybe_send_sparse_sm(idx);
+    return msg;
+  }
+
   void maybe_send_sparse_sm(std::size_t lane_idx) noexcept {
     const std::uint64_t consumed = lanes_[lane_idx].consumed_head();
     if (last_sm_pos_ != nullptr && sm_threshold_bytes_ > 0) {
@@ -310,12 +319,12 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     std::optional<Message> msg;
     std::size_t lane_idx = 0;
     if constexpr (kSingleProducer) {
-      msg = lanes_[0].try_read(*pumped);
+      msg = read_lane(0, *pumped);
     } else {
       const std::size_t n = lanes_.size();
       for (std::size_t step = 0; step < n; ++step) {
         const std::size_t idx = (rr_cursor_ + step) % n;
-        msg = lanes_[idx].try_read(*pumped);
+        msg = read_lane(idx, *pumped);
         if (msg) {
           lane_idx = idx;
           rr_cursor_ = (idx + 1) % n;
@@ -380,6 +389,9 @@ class Subscriber<M, Schema, Transport::Udp> {
     return subscriber_.expired_messages();
   }
 
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return subscriber_.effective_mtu_bytes();
+  }
   Result<void> progress() noexcept { return subscriber_.progress(); }
   [[nodiscard]] int native_handle() const noexcept { return subscriber_.native_handle(); }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {

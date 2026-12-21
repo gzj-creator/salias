@@ -18,6 +18,7 @@
 #include <cstring>
 #include <span>
 #include <thread>
+#include <vector>
 
 #include "common/platform/monotonic_clock.hpp"
 #include "salias/config.hpp"
@@ -36,6 +37,47 @@ namespace salias::udp {
 inline std::uint64_t now_monotonic_ns() noexcept {
   return platform::monotonic_now_ns().value_or(1'000'000ull);
 }
+
+// 0 表示普通 UDP 或本地优先。严格桥按变长字节数或定长槽数校验整帧。
+struct BridgeAdmission {
+  std::uint64_t required_units;
+  std::uint64_t start_ns;
+  std::chrono::milliseconds timeout;
+  Error timeout_error = Error::TimedOut;
+
+  BridgeAdmission(std::uint64_t required, std::chrono::milliseconds limit) noexcept
+      : required_units(required), start_ns(now_monotonic_ns()), timeout(limit) {}
+
+  bool strict() const noexcept { return required_units != 0; }
+  bool expired(std::uint64_t now, bool ready) const noexcept {
+    if (!strict() || ready) return false;
+    const auto elapsed = std::chrono::nanoseconds(now - start_ns);
+    return std::chrono::duration_cast<std::chrono::milliseconds>(elapsed) >= timeout;
+  }
+
+  std::chrono::nanoseconds next_timeout(std::uint64_t last, std::uint64_t retry) const noexcept {
+    using namespace std::chrono;
+    const auto now = now_monotonic_ns();
+    if (expired(now, false) || now - last >= retry) return nanoseconds::zero();
+    const auto elapsed = nanoseconds(now - start_ns);
+    const auto until_retry = nanoseconds(retry - (now - last));
+    if (timeout > duration_cast<milliseconds>(nanoseconds::max())) return until_retry;
+    return std::min(until_retry, duration_cast<nanoseconds>(timeout) - elapsed);
+  }
+
+  Error check_ready(const SludHeader& hdr, std::uint64_t window, bool fixed) const noexcept {
+    if (!fixed && (window < detail::udp::kMinVarRingBytes || (hdr.flags & kFlagFixedSlots))) {
+      return Error::BadConfig;
+    }
+    if (!strict()) return Error::Ok;
+    if (hdr.payload_bytes != sizeof(ReadyBody) || window < required_units ||
+        bool(hdr.flags & kFlagFixedSlots) != fixed || (fixed && (hdr.flags & kFlagFrameCapacity))) {
+      return Error::BadConfig;
+    }
+    if (!fixed && !(hdr.flags & kFlagFrameCapacity)) return Error::VersionMismatch;
+    return Error::Ok;
+  }
+};
 
 inline std::uint32_t make_session_epoch(std::uint64_t salt) noexcept {
   static std::atomic<std::uint64_t> s_seq{1};
@@ -89,9 +131,6 @@ struct RecvBatchArena {
 
   std::span<IncomingDatagram> prepare(std::size_t limit = kBatchCap) noexcept {
     const std::size_t n = std::min(limit, kBatchCap);
-    for (std::size_t i = 0; i < n; ++i) {
-      grams[i].size = 0;
-    }
     return std::span<IncomingDatagram>(grams.data(), n);
   }
 
@@ -106,7 +145,7 @@ inline bool verify_incoming_crc(const SludHeader& hdr, const std::byte* raw,
   if (require_crc && !has_crc) return false;
   const std::size_t need =
       kSludHeaderBytes + hdr.payload_bytes + (has_crc ? kSludCrcBytes : 0u);
-  if (total_size < need) return false;
+  if (total_size != need) return false;
   if (!has_crc) return true;
 
   std::uint32_t wire_crc = 0;
@@ -126,132 +165,94 @@ inline void finalize_packet_crc(PreparedPacket& pkt, bool enable_crc) noexcept {
   }
 }
 
+inline PreparedPacket build_hello_packet(CapacityHello& hello, const UdpConfig& cfg,
+                                         detail::SchemaDescriptor schema, std::uint32_t wire_mode,
+                                         std::uint64_t ring_capacity, std::uint16_t producer_id,
+                                         std::uint32_t epoch, const BridgeAdmission& admission,
+                                         std::uint64_t now_ns, std::uint64_t start_pos = 0) noexcept {
+  const bool fixed = (wire_mode & (1u << 16u)) != 0;
+  auto& body = hello.base;
+  body.schema_id = schema.schema_id;
+  body.schema_version = schema.version;
+  body.schema_payload_size = schema.payload_size;
+  body.has_schema = schema.typed ? 1u : 0u;
+  body.wire_family_mode = wire_mode;
+  body.ring_capacity = ring_capacity;
+  body.mtu_bytes = cfg.mtu_bytes;
+  body.num_producers = cfg.num_producers;
+  body.send_ts_us = static_cast<std::uint32_t>((now_ns / 1000ull) & 0xFFFF'FFFFull);
+
+  PreparedPacket pkt{};
+  pkt.header.magic = kSludMagic;
+  pkt.header.ver_kind = make_ver_kind(PacketKind::Hello);
+  pkt.header.flags = fixed ? kFlagFixedSlots : 0u;
+  pkt.header.producer_id = producer_id;
+  pkt.header.payload_bytes = sizeof(HelloBody);
+  if (!fixed && admission.strict()) {
+    pkt.header.flags |= kFlagFrameCapacity;
+    pkt.header.payload_bytes = sizeof(CapacityHello);
+    hello.required_frame_bytes = admission.required_units;
+  }
+  pkt.header.channel_id = cfg.channel_id;
+  pkt.header.session_epoch = epoch;
+  pkt.header.stream_pos = start_pos;
+  pkt.slice1 = std::as_bytes(std::span(&hello, 1)).first(pkt.header.payload_bytes);
+  finalize_packet_crc(pkt, cfg.enable_crc32c);
+  return pkt;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // 统一单生产者流发送核心（同时服务于 VarTxRing 与 FixedTxRingOps）
 // ─────────────────────────────────────────────────────────────────────────────
-class UdpSingleStreamTxCore {
+// 两类发送引擎共享游标、分片、PTO 探测和重传。只有所属生产者线程使用暂存区。
+class UdpTxDataPlane {
  public:
-  UdpSingleStreamTxCore(const UdpConfig& cfg, detail::SchemaDescriptor schema,
-                        std::uint32_t wire_family_mode, bool is_fixed, std::size_t unit_bytes,
-                        std::uint64_t ring_capacity_units, UdpSocket sock, Ipv4Endpoint peer_ep,
-                        std::uint16_t producer_id,
-                        std::atomic<std::uint32_t>* active_consumer_counter = nullptr)
+  /// 绑定变长环或定长环操作表
+  void bind_var_ring(detail::udp::UdpVarTxRing* ring) noexcept { var_ring_ = ring; }
+  void bind_fixed_ring(detail::udp::FixedTxRingOps ops) noexcept { fixed_ops_ = ops; }
+
+  [[nodiscard]] std::uint16_t mtu_bytes() const noexcept { return cfg_.mtu_bytes; }
+  [[nodiscard]] Error sticky_error() const noexcept { return sticky_error_; }
+  [[nodiscard]] int native_handle() const noexcept { return sock_.native_handle(); }
+  [[nodiscard]] std::size_t max_payload_bytes() const noexcept { return max_payload_bytes_; }
+
+ protected:
+  UdpTxDataPlane(const UdpConfig& cfg, detail::SchemaDescriptor schema,
+                 std::uint32_t wire_family_mode, bool is_fixed, std::size_t unit_bytes,
+                 std::uint64_t ring_capacity_units, UdpSocket sock, std::uint16_t producer_id,
+                 std::atomic<std::uint32_t>* active_consumer_counter, std::uint64_t required_units)
       : cfg_(cfg),
         schema_(schema),
         wire_family_mode_(wire_family_mode),
         is_fixed_(is_fixed),
         unit_bytes_(unit_bytes),
         ring_capacity_units_(ring_capacity_units),
+        admission_(required_units, cfg.handshake_timeout),
         producer_id_(producer_id),
         session_epoch_(make_session_epoch(
             (static_cast<std::uint64_t>(cfg.channel_id) << 16u) ^ producer_id)),
         sock_(std::move(sock)),
         rx_arena_(cfg.mtu_bytes + 64u),
         active_consumer_counter_(active_consumer_counter) {
-    const std::size_t overhead = kSludHeaderBytes + (cfg.enable_crc32c ? kSludCrcBytes : 0u);
-    std::size_t net = (cfg.mtu_bytes > overhead + 16u) ? (cfg.mtu_bytes - overhead) : 1400u;
-    if (!is_fixed_) {
-      net &= ~std::size_t{7u};  // 保持变长帧流 8B 对齐切片
-    }
-    max_payload_bytes_ = net;
-    max_units_per_pkt_ = is_fixed_ ? std::max<std::size_t>(1u, net / unit_bytes_) : net;
-
-    sink_.configure_single(peer_ep, sock_.is_connected());
+    max_payload_bytes_ = data_bytes(cfg.mtu_bytes, cfg.enable_crc32c,
+                                    is_fixed_ ? unit_bytes_ : detail::udp::kVarFrameAlign);
+    max_units_per_pkt_ = max_payload_bytes_ / unit_bytes_;
   }
 
-  /// 绑定变长环或定长环操作表
-  void bind_var_ring(detail::udp::UdpVarTxRing* ring) noexcept { var_ring_ = ring; }
-  void bind_fixed_ring(detail::udp::FixedTxRingOps ops) noexcept { fixed_ops_ = ops; }
-  void rebind_fixed_ctx(void* ctx) noexcept { fixed_ops_.ctx = ctx; }
-
-  /// 发送首包 HELLO 建连请求（非阻塞，0-RTT）
-  void send_initial_hello() noexcept {
-    if (sink_.has_targets()) {
-      (void)send_hello_packet(now_monotonic_ns());
-    }
+  ~UdpTxDataPlane() {
+    if (active_consumer_counter_) active_consumer_counter_->store(0, std::memory_order_relaxed);
   }
 
-  Result<void> step(bool flush_data) noexcept {
-    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
-
-    const std::uint64_t now_ns = now_monotonic_ns();
-    if (auto dr = drain_control_packets(now_ns); !dr) {
-      return salias::unexpected(dr.error());
+  // 自动冲刷只在稳定流量中摊薄控制包轮询。显式 progress、握手和背压始终完整步进。
+  bool control_due(std::uint64_t now, bool automatic, bool ready) noexcept {
+    if (automatic && ready && now - last_control_ns_ < 100'000 && ++auto_batches_ < 16) {
+      return false;
     }
-    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
-
-    std::uint64_t acked = 0;
-    std::uint64_t sent = 0;
-    std::uint64_t committed = 0;
-    read_cursors(acked, sent, committed);
-
-    if (!sink_.has_targets()) return {};
-
-    // 1. 0-RTT 建连保护：尚未收到 READY 时，随首个数据包前导发送（或按退避重发）HELLO
-    if (!peer_ready_) {
-      if (last_hello_ns_ == 0 ||
-          (now_ns - last_hello_ns_ >= rtt_.handshake_retry_ns()) ||
-          (flush_data && sent == 0 && committed > 0 && !hello_pipelined_)) {
-        (void)send_hello_packet(now_ns);
-        hello_pipelined_ = true;
-      }
-    }
-
-    // 2. 冲刷 [sent, committed) 新提交区间（自动合并多帧至满 MTU 并单次 sendmmsg 下发）
-    if (flush_data && committed > sent) {
-      auto fl = flush_unsent_range(sent, committed, now_ns);
-      if (!fl) return salias::unexpected(fl.error());
-      read_cursors(acked, sent, committed);
-    }
-
-    // 3. Tail-Loss PTO 探测：存在在途未确认数据且超过 PTO 未发包时，发 24B 零净荷尾位置信标
-    if (sent > acked && last_tx_ns_ != 0 && (now_ns - last_tx_ns_ >= rtt_.pto_ns())) {
-      if (!peer_ready_) {
-        (void)send_hello_packet(now_ns);
-      }
-      (void)send_tail_probe(sent, now_ns);
-    }
-    return {};
+    auto_batches_ = 0;
+    last_control_ns_ = now;
+    return true;
   }
 
-  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
-    const std::uint64_t start = now_monotonic_ns();
-    const std::uint64_t limit_ns =
-        (timeout.count() > 0) ? static_cast<std::uint64_t>(timeout.count()) * 1'000'000ull : 0ull;
-    send_initial_hello();
-    for (;;) {
-      if (auto s = step(false); !s) return s;
-      if (peer_ready_) return {};
-      if (now_monotonic_ns() - start >= limit_ns) {
-        return salias::unexpected(Error::TimedOut);
-      }
-      std::this_thread::sleep_for(std::chrono::microseconds{50});
-    }
-  }
-
-  [[nodiscard]] Error sticky_error() const noexcept { return sticky_error_; }
-  [[nodiscard]] bool is_peer_ready() const noexcept { return peer_ready_; }
-  [[nodiscard]] std::uint32_t active_consumer_count() const noexcept { return peer_ready_ ? 1u : 0u; }
-  [[nodiscard]] int native_handle() const noexcept { return sock_.native_handle(); }
-  [[nodiscard]] std::size_t max_payload_bytes() const noexcept { return max_payload_bytes_; }
-
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    std::uint64_t acked = 0;
-    std::uint64_t sent = 0;
-    std::uint64_t committed = 0;
-    read_cursors(acked, sent, committed);
-    if (committed > sent) return std::chrono::nanoseconds::zero();
-    if (!peer_ready_ || sent > acked) {
-      const std::uint64_t now_ns = now_monotonic_ns();
-      const std::uint64_t target =
-          last_tx_ns_ + (peer_ready_ ? rtt_.pto_ns() : rtt_.handshake_retry_ns());
-      if (now_ns >= target) return std::chrono::nanoseconds::zero();
-      return std::chrono::nanoseconds(target - now_ns);
-    }
-    return std::chrono::milliseconds{10};
-  }
-
- private:
   void read_cursors(std::uint64_t& acked, std::uint64_t& sent,
                     std::uint64_t& committed) const noexcept {
     if (!is_fixed_) {
@@ -287,37 +288,6 @@ class UdpSingleStreamTxCore {
     }
   }
 
-  Result<void> send_hello_packet(std::uint64_t now_ns) noexcept {
-    HelloBody body{};
-    body.schema_id = schema_.schema_id;
-    body.schema_version = schema_.version;
-    body.schema_payload_size = schema_.payload_size;
-    body.has_schema = schema_.typed ? 1u : 0u;
-    body.wire_family_mode = wire_family_mode_;
-    body.ring_capacity = ring_capacity_units_;
-    body.mtu_bytes = cfg_.mtu_bytes;
-    body.num_producers = cfg_.num_producers;
-    body.send_ts_us = static_cast<std::uint32_t>((now_ns / 1000ull) & 0xFFFF'FFFFull);
-
-    PreparedPacket pkt{};
-    pkt.header.magic = kSludMagic;
-    pkt.header.ver_kind = make_ver_kind(PacketKind::Hello);
-    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : 0u;
-    pkt.header.producer_id = producer_id_;
-    pkt.header.payload_bytes = sizeof(HelloBody);
-    pkt.header.channel_id = cfg_.channel_id;
-    pkt.header.session_epoch = session_epoch_;
-    pkt.header.stream_pos = 0;
-    pkt.slice1 = std::span<const std::byte>(reinterpret_cast<const std::byte*>(&body), sizeof(body));
-    finalize_packet_crc(pkt, cfg_.enable_crc32c);
-
-    last_hello_ns_ = now_ns;
-    last_tx_ns_ = now_ns;
-    auto sent = sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
-    if (!sent) return salias::unexpected(sent.error());
-    return {};
-  }
-
   Result<void> send_tail_probe(std::uint64_t sent_pos, std::uint64_t now_ns) noexcept {
     PreparedPacket pkt{};
     pkt.header.magic = kSludMagic;
@@ -341,8 +311,8 @@ class UdpSingleStreamTxCore {
                                   std::uint64_t now_ns) noexcept {
     const std::size_t mmsg_cap =
         (cfg_.profile == Profile::LowLatency) ? 16u : DatagramSink::kMaxBatchPackets;
-    std::array<PreparedPacket, DatagramSink::kMaxBatchPackets> pkts{};
-    std::array<std::uint64_t, DatagramSink::kMaxBatchPackets> next_cursors{};
+    auto& pkts = packets_;
+    auto& next_cursors = cursors_;
 
     while (sent < committed) {
       std::size_t batch_n = 0;
@@ -397,23 +367,9 @@ class UdpSingleStreamTxCore {
     return {};
   }
 
-  void handle_retransmit_nak(const NakBody& nak, const Ipv4Endpoint& requester,
-                             std::uint64_t now_ns) noexcept {
-    if ((nak.token_and_flags & kNakFlagNeedHello) != 0) {
-      (void)send_hello_packet(now_ns);
-    }
-
-    std::uint64_t acked = 0;
-    std::uint64_t sent = 0;
-    std::uint64_t committed = 0;
-    read_cursors(acked, sent, committed);
-
-    if (nak.missing_len == 0 || nak.missing_pos >= sent) return;
-    std::uint64_t start = std::max(nak.missing_pos, acked);
-    const std::uint64_t end = std::min<std::uint64_t>(nak.missing_pos + nak.missing_len, sent);
-    if (start >= end) return;
-
-    std::array<PreparedPacket, DatagramSink::kMaxBatchPackets> pkts{};
+  void retransmit(std::uint64_t start, std::uint64_t end, const Ipv4Endpoint& requester,
+                  std::uint64_t now_ns) noexcept {
+    auto& pkts = packets_;
     std::size_t batch_n = 0;
     std::uint64_t cursor = start;
 
@@ -462,76 +418,13 @@ class UdpSingleStreamTxCore {
     }
   }
 
-  Result<void> drain_control_packets(std::uint64_t now_ns) noexcept {
-    auto buf = rx_arena_.prepare(16);
-    auto got = sock_.recv_batch(buf);
-    if (!got) return salias::unexpected(got.error());
-
-    for (std::size_t i = 0; i < *got; ++i) {
-      const auto& d = buf[i];
-      if (d.size < kSludHeaderBytes) continue;
-      SludHeader hdr{};
-      std::memcpy(&hdr, d.buffer, sizeof(hdr));
-      if (hdr.magic != kSludMagic || unpack_version(hdr.ver_kind) != kSludVersion) continue;
-      if (hdr.channel_id != cfg_.channel_id) continue;
-      if (!verify_incoming_crc(hdr, d.buffer, d.size, cfg_.enable_crc32c)) continue;
-
-      const PacketKind kind = unpack_kind(hdr.ver_kind);
-      if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
-        if (hdr.session_epoch == 0 || hdr.session_epoch == session_epoch_) {
-          ResetBody rb{};
-          std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
-          sticky_error_ = static_cast<Error>(rb.error_code);
-          if (sticky_error_ == Error::Ok) sticky_error_ = Error::SessionLost;
-          return salias::unexpected(sticky_error_);
-        }
-        continue;
-      }
-
-      if (hdr.session_epoch != session_epoch_) continue;
-      sink_.add_or_update_peer(d.sender);
-
-      if (kind == PacketKind::Ready && hdr.payload_bytes >= sizeof(ReadyBody)) {
-        ReadyBody rb{};
-        std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
-        peer_ready_ = true;
-        if (active_consumer_counter_ != nullptr) {
-          active_consumer_counter_->store(1u, std::memory_order_relaxed);
-        }
-        if (rb.window_capacity > 0) {
-          set_remote_window(static_cast<std::size_t>(rb.window_capacity));
-        }
-        advance_acked(rb.consumed_pos);
-        const std::uint32_t now_us = static_cast<std::uint32_t>((now_ns / 1000ull) & 0xFFFF'FFFFull);
-        if (rb.echo_ts_us != 0 && now_us >= rb.echo_ts_us) {
-          rtt_.observe_sample_ns(static_cast<std::uint64_t>(now_us - rb.echo_ts_us) * 1000ull);
-        }
-      } else if (kind == PacketKind::Sm && hdr.payload_bytes >= sizeof(SmBody)) {
-        SmBody sm{};
-        std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
-        peer_ready_ = true;
-        if (active_consumer_counter_ != nullptr) {
-          active_consumer_counter_->store(1u, std::memory_order_relaxed);
-        }
-        if (sm.window_capacity > 0) {
-          set_remote_window(static_cast<std::size_t>(sm.window_capacity));
-        }
-        advance_acked(sm.consumed_pos);
-      } else if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
-        NakBody nak{};
-        std::memcpy(&nak, d.buffer + kSludHeaderBytes, sizeof(nak));
-        handle_retransmit_nak(nak, d.sender, now_ns);
-      }
-    }
-    return {};
-  }
-
   UdpConfig cfg_;
   detail::SchemaDescriptor schema_;
   std::uint32_t wire_family_mode_ = 0;
   bool is_fixed_ = false;
   std::size_t unit_bytes_ = 1;
   std::uint64_t ring_capacity_units_ = 0;
+  BridgeAdmission admission_;
   std::uint16_t producer_id_ = 0;
   std::uint32_t session_epoch_ = 1;
 
@@ -549,9 +442,244 @@ class UdpSingleStreamTxCore {
 
   std::uint64_t last_hello_ns_ = 0;
   std::uint64_t last_tx_ns_ = 0;
-  bool peer_ready_ = false;
   bool hello_pipelined_ = false;
   Error sticky_error_ = Error::Ok;
+  std::uint64_t last_control_ns_ = 0;
+  unsigned auto_batches_ = 0;
+  std::array<PreparedPacket, DatagramSink::kMaxBatchPackets> packets_{};
+  std::array<std::uint64_t, DatagramSink::kMaxBatchPackets> cursors_{};
+};
+
+class UdpSingleStreamTxCore : public UdpTxDataPlane {
+ public:
+  UdpSingleStreamTxCore(const UdpConfig& cfg, detail::SchemaDescriptor schema,
+                        std::uint32_t wire_family_mode, bool is_fixed, std::size_t unit_bytes,
+                        std::uint64_t ring_capacity_units, UdpSocket sock, Ipv4Endpoint peer_ep,
+                        std::uint16_t producer_id,
+                        std::atomic<std::uint32_t>* active_consumer_counter,
+                        std::uint64_t required_units)
+      : UdpTxDataPlane(cfg, schema, wire_family_mode, is_fixed, unit_bytes, ring_capacity_units,
+                       std::move(sock), producer_id, active_consumer_counter, required_units) {
+    sink_.configure_single(peer_ep, sock_.is_connected());
+  }
+
+  /// 发送首包 HELLO 建连请求（非阻塞，0-RTT）
+  void send_initial_hello() noexcept {
+    if (sink_.has_targets()) {
+      (void)send_hello_packet(now_monotonic_ns());
+    }
+  }
+
+  Result<void> step(bool flush_data, bool automatic = false) noexcept {
+    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    auto result = drive(flush_data, automatic);
+    // 批量发送可在完整前缀之后失败，先推进该前缀，再报告错误。重传也走同一个 socket。
+    if (sock_.send_errno()) sticky_error_ = Error::PlatformFail;
+    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    return result;
+  }
+
+ private:
+  Result<void> drive(bool flush_data, bool automatic) noexcept {
+    const std::uint64_t now_ns = now_monotonic_ns();
+    if (admission_.expired(now_ns, is_peer_ready())) {
+      sticky_error_ = admission_.timeout_error;
+      return salias::unexpected(sticky_error_);
+    }
+    if (control_due(now_ns, automatic, is_peer_ready())) {
+      if (auto dr = drain_control_packets(now_ns); !dr) return salias::unexpected(dr.error());
+    }
+    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+
+    std::uint64_t acked = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t committed = 0;
+    read_cursors(acked, sent, committed);
+
+    if (!sink_.has_targets()) return {};
+
+    // 1. 0-RTT 建连保护：尚未收到 READY 时，随首个数据包前导发送（或按退避重发）HELLO
+    if (!peer_ready_) {
+      if (last_hello_ns_ == 0 ||
+          (now_ns - last_hello_ns_ >= rtt_.handshake_retry_ns()) ||
+          (flush_data && sent == 0 && committed > 0 && !hello_pipelined_)) {
+        (void)send_hello_packet(now_ns);
+        hello_pipelined_ = true;
+      }
+    }
+
+    // 2. 冲刷 [sent, committed) 新提交区间（自动合并多帧至满 MTU 并单次 sendmmsg 下发）
+    if (admission_.strict() && !is_peer_ready()) return {};
+    if (flush_data && committed > sent) {
+      auto fl = flush_unsent_range(sent, committed, now_ns);
+      if (!fl) return salias::unexpected(fl.error());
+      read_cursors(acked, sent, committed);
+    }
+
+    // 3. Tail-Loss PTO 探测：存在在途未确认数据且超过 PTO 未发包时，发 24B 零净荷尾位置信标
+    if (sent > acked && last_tx_ns_ != 0 && (now_ns - last_tx_ns_ >= rtt_.pto_ns())) {
+      if (!peer_ready_) {
+        (void)send_hello_packet(now_ns);
+      }
+      (void)send_tail_probe(sent, now_ns);
+    }
+    return {};
+  }
+
+ public:
+  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
+    const std::uint64_t start = now_monotonic_ns();
+    const std::uint64_t limit_ns =
+        (timeout.count() > 0) ? static_cast<std::uint64_t>(timeout.count()) * 1'000'000ull : 0ull;
+    send_initial_hello();
+    for (;;) {
+      if (auto s = step(false); !s) return s;
+      if (peer_ready_) return {};
+      if (now_monotonic_ns() - start >= limit_ns) {
+        return salias::unexpected(Error::TimedOut);
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds{50});
+    }
+  }
+
+  [[nodiscard]] bool is_peer_ready() const noexcept { return peer_ready_; }
+  [[nodiscard]] std::uint32_t active_consumer_count() const noexcept { return peer_ready_ ? 1u : 0u; }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    std::uint64_t acked = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t committed = 0;
+    read_cursors(acked, sent, committed);
+    if (sticky_error_ != Error::Ok || committed > sent) return std::chrono::nanoseconds::zero();
+    if (admission_.strict() && !is_peer_ready()) {
+      return admission_.next_timeout(last_hello_ns_, rtt_.handshake_retry_ns());
+    }
+    if (!peer_ready_ || sent > acked) {
+      const std::uint64_t now_ns = now_monotonic_ns();
+      const std::uint64_t target =
+          last_tx_ns_ + (peer_ready_ ? rtt_.pto_ns() : rtt_.handshake_retry_ns());
+      if (now_ns >= target) return std::chrono::nanoseconds::zero();
+      return std::chrono::nanoseconds(target - now_ns);
+    }
+    return std::chrono::milliseconds{10};
+  }
+
+ private:
+  Result<void> send_hello_packet(std::uint64_t now_ns) noexcept {
+    CapacityHello hello{};
+    auto pkt = build_hello_packet(hello, cfg_, schema_, wire_family_mode_, ring_capacity_units_,
+                                  producer_id_, session_epoch_, admission_, now_ns);
+    last_hello_ns_ = now_ns;
+    last_tx_ns_ = now_ns;
+    auto sent = sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
+    if (!sent) return salias::unexpected(sent.error());
+    return {};
+  }
+
+  void handle_retransmit_nak(const NakBody& nak, const Ipv4Endpoint& requester,
+                             std::uint64_t now_ns) noexcept {
+    if ((nak.token_and_flags & kNakFlagNeedHello) != 0) {
+      (void)send_hello_packet(now_ns);
+    }
+
+    std::uint64_t acked = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t committed = 0;
+    read_cursors(acked, sent, committed);
+
+    if (nak.missing_len == 0 || nak.missing_pos >= sent) return;
+    std::uint64_t start = std::max(nak.missing_pos, acked);
+    const std::uint64_t end = std::min<std::uint64_t>(nak.missing_pos + nak.missing_len, sent);
+    if (start >= end) return;
+
+    retransmit(start, end, requester, now_ns);
+  }
+
+  Result<void> drain_control_packets(std::uint64_t now_ns) noexcept {
+    auto buf = rx_arena_.prepare(16);
+    auto got = sock_.recv_batch(buf);
+    if (!got) return salias::unexpected(got.error());
+
+    for (std::size_t i = 0; i < *got; ++i) {
+      const auto& d = buf[i];
+      if (d.size < kSludHeaderBytes) continue;
+      SludHeader hdr{};
+      std::memcpy(&hdr, d.buffer, sizeof(hdr));
+      if (hdr.magic != kSludMagic || unpack_version(hdr.ver_kind) != kSludVersion) continue;
+      if (hdr.channel_id != cfg_.channel_id || hdr.producer_id != producer_id_) continue;
+      if (admission_.strict() && hdr.session_epoch != session_epoch_) continue;
+      if (admission_.strict() && sink_.primary_target().valid_port() &&
+          d.sender != sink_.primary_target()) continue;
+      if (!verify_incoming_crc(hdr, d.buffer, d.size, cfg_.enable_crc32c)) continue;
+
+      const PacketKind kind = unpack_kind(hdr.ver_kind);
+      if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
+        if (hdr.session_epoch == 0 || hdr.session_epoch == session_epoch_) {
+          ResetBody rb{};
+          std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
+          sticky_error_ = static_cast<Error>(rb.error_code);
+          if (sticky_error_ == Error::Ok) sticky_error_ = Error::SessionLost;
+          return salias::unexpected(sticky_error_);
+        }
+        continue;
+      }
+
+      if (hdr.session_epoch != session_epoch_) continue;
+      if (!admission_.strict()) sink_.add_or_update_peer(d.sender);
+
+      if (kind == PacketKind::Ready && hdr.payload_bytes >= sizeof(ReadyBody)) {
+        ReadyBody rb{};
+        std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
+        sticky_error_ = admission_.check_ready(hdr, rb.window_capacity, is_fixed_);
+        if ((!is_fixed_ || admission_.strict()) && peer_ready_ &&
+            (rb.window_capacity != peer_window_ || rb.subscriber_token != peer_token_)) {
+          sticky_error_ = Error::BadConfig;
+        }
+        if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+        sink_.add_or_update_peer(d.sender);
+        peer_window_ = rb.window_capacity;
+        peer_token_ = rb.subscriber_token;
+        peer_ready_ = true;
+        if (active_consumer_counter_ != nullptr) {
+          active_consumer_counter_->store(1u, std::memory_order_relaxed);
+        }
+        if (rb.window_capacity > 0) {
+          set_remote_window(static_cast<std::size_t>(rb.window_capacity));
+        }
+        advance_acked(rb.consumed_pos);
+        const std::uint32_t now_us = static_cast<std::uint32_t>((now_ns / 1000ull) & 0xFFFF'FFFFull);
+        if (rb.echo_ts_us != 0 && now_us >= rb.echo_ts_us) {
+          rtt_.observe_sample_ns(static_cast<std::uint64_t>(now_us - rb.echo_ts_us) * 1000ull);
+        }
+      } else if (kind == PacketKind::Sm && hdr.payload_bytes >= sizeof(SmBody)) {
+        SmBody sm{};
+        std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
+        if (!is_fixed_ || admission_.strict()) {
+          if (!peer_ready_ || peer_token_ != sm.subscriber_token) continue;
+          if (sm.window_capacity != peer_window_ ||
+              bool(hdr.flags & kFlagFixedSlots) != is_fixed_) {
+            sticky_error_ = Error::BadConfig;
+            return salias::unexpected(sticky_error_);
+          }
+        } else {
+          peer_ready_ = true;
+          if (active_consumer_counter_ != nullptr) {
+            active_consumer_counter_->store(1u, std::memory_order_relaxed);
+          }
+          set_remote_window(static_cast<std::size_t>(sm.window_capacity));
+        }
+        advance_acked(sm.consumed_pos);
+      } else if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
+        NakBody nak{};
+        std::memcpy(&nak, d.buffer + kSludHeaderBytes, sizeof(nak));
+        handle_retransmit_nak(nak, d.sender, now_ns);
+      }
+    }
+    return {};
+  }
+
+  std::uint64_t peer_window_ = 0;
+  std::uint32_t peer_token_ = 0;
+  bool peer_ready_ = false;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -561,12 +689,13 @@ class UdpStreamRxCore {
  public:
   struct LaneState {
     std::uint32_t active_epoch = 0;
+    Error error = Error::Ok;
     bool schema_validated = false;
+    std::uint64_t required_frame_bytes = 0;
+    std::uint16_t peer_mtu = 0;
     Ipv4Endpoint sender_ep{};
     std::size_t rx_sock_idx = 0;
-    std::size_t remote_max_payload = 1448;
     NakController nak;
-    std::uint64_t last_sm_sent_ns = 0;
 
     explicit LaneState(std::uint64_t seed = 1) noexcept : nak(seed) {}
   };
@@ -618,10 +747,7 @@ class UdpStreamRxCore {
       auto got = s.recv_batch(buf);
       if (!got) return salias::unexpected(got.error());
       if (*got == 0) return {};
-      if (now_ns == 0) {
-        now_ns = now_monotonic_ns();
-        cached_now_ns_ = now_ns;
-      }
+      if (now_ns == 0) now_ns = now_monotonic_ns();
       for (std::size_t i = 0; i < *got; ++i) {
         process_datagram(buf[i], sock_idx, now_ns);
         if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
@@ -636,29 +762,26 @@ class UdpStreamRxCore {
       }
     }
 
-    if (now_ns == 0) {
-      now_ns = has_active_nak() ? now_monotonic_ns() : cached_now_ns_;
-      if (now_ns != 0) cached_now_ns_ = now_ns;
+    // 空轮询也可能读取上次收到的 TTL 帧，或重试因 SHM 背压而挂起的入站帧。
+    const bool check_naks = has_active_nak();
+    if (!now_ns && (check_naks || std::ranges::any_of(
+            var_lanes_, &detail::udp::UdpVarRxRing::has_readable_frames))) {
+      now_ns = now_monotonic_ns();
     }
+    if (check_naks) check_nak_timers(now_ns);
+    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    return now_ns;
+  }
 
-    // 检查各活跃 lane 的乱序 NAK 定时器
-    if (has_active_nak()) {
-      const std::uint64_t t_now = (now_ns != 0) ? now_ns : now_monotonic_ns();
-      check_nak_timers(t_now);
-    }
-
-    return (now_ns != 0) ? now_ns : now_monotonic_ns();
+  [[nodiscard]] bool is_peer_ready() const noexcept {
+    return std::ranges::any_of(lanes_, &LaneState::schema_validated);
   }
 
   void notify_consumed(std::size_t lane_idx, std::uint64_t consumed_pos) noexcept {
     if (lane_idx >= lanes_.size()) return;
     auto& lane = lanes_[lane_idx];
-    if (lane.active_epoch == 0) return;
-    std::uint64_t cons = 0;
-    std::uint64_t cont = 0;
-    read_lane_cursors(lane_idx, cons, cont);
-    (void)consumed_pos;
-    send_sm(lane_idx, cons, cont);
+    if (!lane.schema_validated) return;
+    send_sm(lane_idx, consumed_pos);
   }
 
   Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
@@ -668,14 +791,7 @@ class UdpStreamRxCore {
     for (;;) {
       auto p = pump();
       if (!p) return salias::unexpected(p.error());
-      bool any_ready = false;
-      for (const auto& l : lanes_) {
-        if (l.schema_validated) {
-          any_ready = true;
-          break;
-        }
-      }
-      if (any_ready) return {};
+      if (is_peer_ready()) return {};
       if (now_monotonic_ns() - start >= limit_ns) {
         return salias::unexpected(Error::TimedOut);
       }
@@ -683,6 +799,7 @@ class UdpStreamRxCore {
     }
   }
 
+  [[nodiscard]] std::uint16_t mtu_bytes() const noexcept { return cfg_.mtu_bytes; }
   [[nodiscard]] Error sticky_error() const noexcept { return sticky_error_; }
   [[nodiscard]] int native_handle() const noexcept { return sock_.native_handle(); }
 
@@ -698,6 +815,14 @@ class UdpStreamRxCore {
   }
 
  private:
+  // 协议错误只终止对应生产者的会话。单生产者仍通过原有接口报告终止错误。
+  void fail_lane(LaneState& lane, Error error) noexcept {
+    lane.error = error;
+    lane.schema_validated = false;
+    lane.nak.reset();
+    if (lanes_.size() == 1) sticky_error_ = error;
+  }
+
   [[nodiscard]] bool has_active_nak() const noexcept {
     for (const auto& l : lanes_) {
       if (l.nak.active()) return true;
@@ -715,16 +840,9 @@ class UdpStreamRxCore {
     }
   }
 
-  std::uint32_t query_first_missing(std::size_t idx, std::uint64_t contiguous,
-                                    std::uint64_t& out_sack_mask) const noexcept {
-    if (!is_fixed_) {
-      const auto& sack = var_lanes_[idx].sack();
-      const std::uint32_t miss = sack.first_missing_bytes(contiguous);
-      out_sack_mask =
-          (miss > 0) ? sack.sack_mask_after(contiguous + miss, lanes_[idx].remote_max_payload) : 0u;
-      return miss;
-    }
-    return fixed_lanes_[idx].first_missing(fixed_lanes_[idx].ctx, contiguous, &out_sack_mask);
+  std::uint32_t query_first_missing(std::size_t idx, std::uint64_t contiguous) const noexcept {
+    if (!is_fixed_) return var_lanes_[idx].sack().first_missing_bytes(contiguous);
+    return fixed_lanes_[idx].first_missing(fixed_lanes_[idx].ctx, contiguous);
   }
 
   void process_datagram(const IncomingDatagram& d, std::size_t rx_sock_idx,
@@ -733,26 +851,28 @@ class UdpStreamRxCore {
     SludHeader hdr{};
     std::memcpy(&hdr, d.buffer, sizeof(hdr));
     if (hdr.magic != kSludMagic || unpack_version(hdr.ver_kind) != kSludVersion) return;
-    if (hdr.channel_id != cfg_.channel_id) return;
+    if (hdr.channel_id != cfg_.channel_id || hdr.producer_id >= lanes_.size()) return;
 
     if (!verify_incoming_crc(hdr, d.buffer, d.size, cfg_.enable_crc32c)) {
-      if (cfg_.enable_crc32c) {
+      // CRC 失败时 producer_id 也不可信。共享 socket 丢弃坏包，缺口由 NAK/PTO 修复。
+      if (cfg_.enable_crc32c && lanes_.size() == 1) {
         sticky_error_ = Error::ChecksumMismatch;
       }
       return;
     }
 
     const PacketKind kind = unpack_kind(hdr.ver_kind);
-    if (hdr.producer_id >= lanes_.size()) return;
     const std::size_t lane_idx = hdr.producer_id;
     auto& lane = lanes_[lane_idx];
+    if (lane.error != Error::Ok && kind != PacketKind::Hello) return;
 
     // 组播控制监听：若收到其他同组订阅者的 NAK，执行随机退避组播 NAK 抑制！
     if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
       NakBody peer_nak{};
       std::memcpy(&peer_nak, d.buffer + kSludHeaderBytes, sizeof(peer_nak));
       const std::uint32_t peer_tok = peer_nak.token_and_flags & ~kNakFlagNeedHello;
-      if (peer_tok != subscriber_token_ && is_multicast_) {
+      if (lane.schema_validated && hdr.session_epoch == lane.active_epoch &&
+          peer_tok != (subscriber_token_ & ~kNakFlagNeedHello) && is_multicast_) {
         const std::uint64_t base_delay =
             std::max<std::uint64_t>(static_cast<std::uint64_t>(cfg_.nak_delay.count()) * 1000ull,
                                     100'000ull);
@@ -764,40 +884,73 @@ class UdpStreamRxCore {
     if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
       ResetBody rb{};
       std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
+      if (lane.active_epoch != 0 &&
+          (hdr.session_epoch != lane.active_epoch || d.sender != lane.sender_ep)) return;
       const std::uint32_t my_token = subscriber_token_ & ~kNakFlagNeedHello;
       if (rb.target_subscriber_token != 0 && rb.target_subscriber_token != my_token) {
         return;  // 组播下针对其他慢订阅者的定向驱逐 RESET，本健康节点直接忽略
       }
-      sticky_error_ = static_cast<Error>(rb.error_code);
-      if (sticky_error_ == Error::Ok) sticky_error_ = Error::SessionLost;
+      fail_lane(lane, rb.error_code ? static_cast<Error>(rb.error_code) : Error::SessionLost);
       return;
     }
 
-    if (d.sender.valid_port()) {
-      lane.sender_ep = d.sender;
-      lane.rx_sock_idx = rx_sock_idx;
-    }
-
-    if (kind == PacketKind::Hello && hdr.payload_bytes >= sizeof(HelloBody)) {
-      HelloBody hb{};
-      std::memcpy(&hb, d.buffer + kSludHeaderBytes, sizeof(hb));
-      const Error err = validate_hello_schema(hb, schema_, wire_family_mode_);
+    // 只让验证通过的 HELLO 建立反向路径，旧会话和未知来源不能重定向控制报文。
+    if (!d.sender.valid_port()) return;
+    if (lane.schema_validated &&
+        (d.sender != lane.sender_ep || rx_sock_idx != lane.rx_sock_idx ||
+         (kind != PacketKind::Hello && hdr.session_epoch != lane.active_epoch))) return;
+    if (kind == PacketKind::Hello) {
+      // 握手被拒时尚未写入接收环，允许修正配置的生产者重新握手。
+      if (lane.error != Error::Ok && lane.active_epoch != 0) {
+        send_reset(lane_idx, hdr.session_epoch, lane.error, d.sender, rx_sock_idx);
+        return;
+      }
+      const bool extended = (hdr.flags & kFlagFrameCapacity) != 0;
+      const auto expected_size = extended ? sizeof(CapacityHello) : sizeof(HelloBody);
+      CapacityHello hello{};
+      if (hdr.payload_bytes == expected_size) {
+        std::memcpy(&hello, d.buffer + kSludHeaderBytes, expected_size);
+      }
+      const auto& hb = hello.base;
+      const auto required = hello.required_frame_bytes;
+      Error err = validate_hello_schema(hb, schema_, wire_family_mode_);
+      if (hdr.payload_bytes != expected_size || hdr.session_epoch == 0 ||
+          (!is_fixed_ && hdr.stream_pos % detail::udp::kVarFrameAlign != 0) ||
+          (is_fixed_ && !data_bytes(hb.mtu_bytes, hdr.flags & kFlagCrc32c, schema_.payload_size)) ||
+          bool(hdr.flags & kFlagFixedSlots) != is_fixed_ || hb.ring_capacity == 0 ||
+          hb.mtu_bytes < kMinSludDatagramBytes || hb.mtu_bytes > cfg_.mtu_bytes ||
+          (extended && (is_fixed_ || required < detail::udp::kVarHeaderBytes ||
+                        required % detail::udp::kVarFrameAlign != 0 ||
+                        required > hb.ring_capacity || required > window_capacity_units_)) ||
+          (lane.schema_validated && hdr.session_epoch == lane.active_epoch &&
+           (lane.peer_mtu != hb.mtu_bytes || lane.required_frame_bytes != required))) {
+        err = Error::BadConfig;
+      }
       if (err != Error::Ok) {
-        send_reset(lane_idx, hdr.session_epoch, err);
-        sticky_error_ = err;
+        send_reset(lane_idx, hdr.session_epoch, err, d.sender, rx_sock_idx);
+        fail_lane(lane, err);
         return;
       }
       if (lane.active_epoch != 0 && lane.active_epoch != hdr.session_epoch) {
-        send_reset(lane_idx, hdr.session_epoch, Error::SessionLost);
-        sticky_error_ = Error::SessionLost;
+        send_reset(lane_idx, hdr.session_epoch, Error::SessionLost, d.sender, rx_sock_idx);
+        fail_lane(lane, Error::SessionLost);
         return;
       }
-      lane.active_epoch = hdr.session_epoch;
-      lane.schema_validated = true;
-      const std::size_t overhead = kSludHeaderBytes + (cfg_.enable_crc32c ? kSludCrcBytes : 0u);
-      if (hb.mtu_bytes > overhead + 16u) {
-        lane.remote_max_payload = (hb.mtu_bytes - overhead) & ~std::size_t{7u};
+      // 新成员从组播 HELLO 指定的整帧边界开始。重复 HELLO 不得跳过现有成员的未读消息。
+      if (is_multicast_ && !lane.schema_validated && hdr.stream_pos != 0) {
+        if (is_fixed_) {
+          fixed_lanes_[lane_idx].reset_session(fixed_lanes_[lane_idx].ctx, hdr.stream_pos);
+        } else {
+          var_lanes_[lane_idx].reset_session(hdr.stream_pos);
+        }
       }
+      lane.sender_ep = d.sender;
+      lane.rx_sock_idx = rx_sock_idx;
+      lane.active_epoch = hdr.session_epoch;
+      lane.error = Error::Ok;
+      lane.schema_validated = true;
+      lane.required_frame_bytes = required;
+      lane.peer_mtu = hb.mtu_bytes;
       std::uint64_t cons = 0;
       std::uint64_t cont = 0;
       read_lane_cursors(lane_idx, cons, cont);
@@ -810,7 +963,7 @@ class UdpStreamRxCore {
       GapBody gb{};
       std::memcpy(&gb, d.buffer + kSludHeaderBytes, sizeof(gb));
       if (!is_fixed_) {
-        var_lanes_[lane_idx].skip_to_gap(gb.new_stream_pos);
+        var_lanes_[lane_idx].skip_to_gap(gb.new_stream_pos, now_ns);
       } else {
         fixed_lanes_[lane_idx].skip_to_gap(fixed_lanes_[lane_idx].ctx, gb.new_stream_pos);
       }
@@ -819,17 +972,16 @@ class UdpStreamRxCore {
     }
 
     if (kind == PacketKind::Data) {
+      if (lane.schema_validated && d.size > lane.peer_mtu) {
+        send_reset(lane_idx, hdr.session_epoch, Error::BadConfig, d.sender, rx_sock_idx);
+        fail_lane(lane, Error::BadConfig);
+        return;
+      }
       if (!lane.schema_validated) {
         // 0-RTT 首包 HELLO 丢失而 DATA 先到：绝不交付未校验 Schema 的载荷，立即带 NEED_HELLO 请求补发
-        send_nak(lane_idx, hdr.session_epoch, 0, 0, 0, /*need_hello=*/true);
+        send_nak(lane_idx, hdr.session_epoch, 0, 0, true, &d.sender, rx_sock_idx);
         return;
       }
-      if (hdr.session_epoch != lane.active_epoch) {
-        send_reset(lane_idx, hdr.session_epoch, Error::SessionLost);
-        sticky_error_ = Error::SessionLost;
-        return;
-      }
-
       const std::span<const std::byte> payload(d.buffer + kSludHeaderBytes, hdr.payload_bytes);
       std::uint64_t cons = 0;
       std::uint64_t cont = 0;
@@ -845,11 +997,11 @@ class UdpStreamRxCore {
           lane.nak.update_gap(cont, gap, now_ns, is_multicast_ ? base_delay : 0ull, is_multicast_);
           if (lane.nak.should_fire(now_ns, std::max<std::uint64_t>(base_delay, 400'000ull),
                                    is_multicast_)) {
-            send_nak(lane_idx, lane.active_epoch, cont, gap, 0, false);
+            send_nak(lane_idx, lane.active_epoch, cont, gap, false);
           }
         } else if (hdr.stream_pos == cont) {
           // 所有数据均已收齐，说明此前反向 SM 可能丢失，立即补发 SM 解除发送端满窗等待
-          send_sm(lane_idx, cons, cont);
+          send_sm(lane_idx, cons);
         }
         return;
       }
@@ -864,15 +1016,14 @@ class UdpStreamRxCore {
       if (!ok) return;
 
       read_lane_cursors(lane_idx, cons, cont);
-      std::uint64_t sack_mask = 0;
-      const std::uint32_t miss = query_first_missing(lane_idx, cont, sack_mask);
+      const std::uint32_t miss = query_first_missing(lane_idx, cont);
       const std::uint64_t base_delay =
           static_cast<std::uint64_t>(cfg_.nak_delay.count()) * 1000ull;
       lane.nak.update_gap(cont, miss, now_ns, base_delay, is_multicast_);
       if (miss > 0 &&
           lane.nak.should_fire(now_ns, std::max<std::uint64_t>(base_delay * 2u, 400'000ull),
                                is_multicast_)) {
-        send_nak(lane_idx, lane.active_epoch, cont, miss, sack_mask, false);
+        send_nak(lane_idx, lane.active_epoch, cont, miss, false);
       }
     }
   }
@@ -887,51 +1038,53 @@ class UdpStreamRxCore {
       std::uint64_t cons = 0;
       std::uint64_t cont = 0;
       read_lane_cursors(idx, cons, cont);
-      std::uint64_t sack_mask = 0;
-      const std::uint32_t miss = query_first_missing(idx, cont, sack_mask);
+      const std::uint32_t miss = query_first_missing(idx, cont);
       if (miss == 0 && lane.nak.missing_pos() < cont) {
         lane.nak.reset();
         continue;
       }
       const std::uint32_t eff_miss = (miss > 0) ? miss : lane.nak.missing_len();
       if (eff_miss > 0 && lane.nak.should_fire(now_ns, cooldown, is_multicast_)) {
-        send_nak(idx, lane.active_epoch, cont, eff_miss, sack_mask, false);
+        send_nak(idx, lane.active_epoch, cont, eff_miss, false);
       }
     }
   }
 
   void send_control_to_producer(std::size_t lane_idx, PreparedPacket& pkt,
-                                bool multicast_also = false) noexcept {
+                                bool multicast_also = false, const Ipv4Endpoint* reply = nullptr,
+                                std::size_t reply_sock = 0) noexcept {
     finalize_packet_crc(pkt, cfg_.enable_crc32c);
     const auto& lane = lanes_[lane_idx];
+    const auto sock_idx = reply ? reply_sock : lane.rx_sock_idx;
+    const auto& peer = reply ? *reply : lane.sender_ep;
     UdpSocket& active_sock =
-        (lane.rx_sock_idx > 0 && lane.rx_sock_idx <= extra_socks_.size())
-            ? extra_socks_[lane.rx_sock_idx - 1u]
+        (sock_idx > 0 && sock_idx <= extra_socks_.size())
+            ? extra_socks_[sock_idx - 1u]
             : sock_;
     const Ipv4Endpoint& active_mcast_peer =
-        (lane.rx_sock_idx > 0 && lane.rx_sock_idx <= shard_mcast_peers_.size())
-            ? shard_mcast_peers_[lane.rx_sock_idx - 1u]
+        (sock_idx > 0 && sock_idx <= shard_mcast_peers_.size())
+            ? shard_mcast_peers_[sock_idx - 1u]
             : default_peer_;
 
     if (active_sock.is_connected()) {
       OutgoingDatagram out{};
       fill_outgoing_iov(out, pkt);
-      (void)active_sock.send_one(out);
+      if (!active_sock.send_one(out)) sticky_error_ = Error::PlatformFail;
       return;
     }
-    if (lane.sender_ep.valid_port()) {
+    if (peer.valid_port()) {
       OutgoingDatagram out{};
-      out.peer = &lane.sender_ep;
+      out.peer = &peer;
       fill_outgoing_iov(out, pkt);
-      (void)active_sock.send_one(out);
+      if (!active_sock.send_one(out)) sticky_error_ = Error::PlatformFail;
     }
     // 组播 NAK 抑制：若配置了组播组，同时向对应分片组播组广播 NAK 以便同组兄弟订阅者抑制自身 NAK！
     if (multicast_also && is_multicast_ && active_mcast_peer.valid_port() &&
-        active_mcast_peer != lane.sender_ep) {
+        active_mcast_peer != peer) {
       OutgoingDatagram mcast_out{};
       mcast_out.peer = &active_mcast_peer;
       fill_outgoing_iov(mcast_out, pkt);
-      (void)active_sock.send_one(mcast_out);
+      if (!active_sock.send_one(mcast_out)) sticky_error_ = Error::PlatformFail;
     }
   }
 
@@ -947,6 +1100,7 @@ class UdpStreamRxCore {
     pkt.header.ver_kind = make_ver_kind(PacketKind::Ready);
     pkt.header.flags = is_fixed_ ? kFlagFixedSlots : 0u;
     pkt.header.producer_id = static_cast<std::uint16_t>(lane_idx);
+    if (lanes_[lane_idx].required_frame_bytes != 0) pkt.header.flags |= kFlagFrameCapacity;
     pkt.header.payload_bytes = sizeof(ReadyBody);
     pkt.header.channel_id = cfg_.channel_id;
     pkt.header.session_epoch = lanes_[lane_idx].active_epoch;
@@ -955,10 +1109,9 @@ class UdpStreamRxCore {
     send_control_to_producer(lane_idx, pkt);
   }
 
-  void send_sm(std::size_t lane_idx, std::uint64_t consumed, std::uint64_t contiguous) noexcept {
+  void send_sm(std::size_t lane_idx, std::uint64_t consumed) noexcept {
     SmBody sm{};
     sm.consumed_pos = consumed;
-    sm.contiguous_pos = contiguous;
     sm.window_capacity = window_capacity_units_;
     sm.subscriber_token = subscriber_token_ & ~kNakFlagNeedHello;
 
@@ -976,13 +1129,13 @@ class UdpStreamRxCore {
   }
 
   void send_nak(std::size_t lane_idx, std::uint32_t epoch, std::uint64_t missing_pos,
-                std::uint32_t missing_len, std::uint64_t sack_mask, bool need_hello) noexcept {
+                std::uint32_t missing_len, bool need_hello,
+                const Ipv4Endpoint* reply = nullptr, std::size_t rx_sock_idx = 0) noexcept {
     NakBody nb{};
     nb.missing_pos = missing_pos;
     nb.missing_len = missing_len;
     nb.token_and_flags =
         (subscriber_token_ & ~kNakFlagNeedHello) | (need_hello ? kNakFlagNeedHello : 0u);
-    nb.sack_bitmap = sack_mask;
 
     PreparedPacket pkt{};
     pkt.header.magic = kSludMagic;
@@ -994,12 +1147,14 @@ class UdpStreamRxCore {
     pkt.header.session_epoch = epoch;
     pkt.header.stream_pos = missing_pos;
     pkt.slice1 = std::span<const std::byte>(reinterpret_cast<const std::byte*>(&nb), sizeof(nb));
-    send_control_to_producer(lane_idx, pkt, /*multicast_also=*/!need_hello);
+    send_control_to_producer(lane_idx, pkt, !need_hello, reply, rx_sock_idx);
   }
 
-  void send_reset(std::size_t lane_idx, std::uint32_t epoch, Error reason) noexcept {
+  void send_reset(std::size_t lane_idx, std::uint32_t epoch, Error reason,
+                  const Ipv4Endpoint& sender, std::size_t rx_sock_idx) noexcept {
     ResetBody rb{};
     rb.error_code = static_cast<std::uint32_t>(reason);
+    rb.target_subscriber_token = subscriber_token_ & ~kNakFlagNeedHello;
 
     PreparedPacket pkt{};
     pkt.header.magic = kSludMagic;
@@ -1011,7 +1166,7 @@ class UdpStreamRxCore {
     pkt.header.session_epoch = epoch;
     pkt.header.stream_pos = 0;
     pkt.slice1 = std::span<const std::byte>(reinterpret_cast<const std::byte*>(&rb), sizeof(rb));
-    send_control_to_producer(lane_idx, pkt);
+    send_control_to_producer(lane_idx, pkt, false, &sender, rx_sock_idx);
   }
 
   UdpConfig cfg_;
@@ -1032,7 +1187,6 @@ class UdpStreamRxCore {
   std::span<detail::udp::UdpVarRxRing> var_lanes_{};
   std::vector<detail::udp::FixedRxLaneOps> fixed_lanes_{};
 
-  std::uint64_t cached_now_ns_ = 0;
   Error sticky_error_ = Error::Ok;
 };
 

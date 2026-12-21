@@ -7,7 +7,7 @@
 #include <chrono>
 #include <concepts>
 #include <cstddef>
-#include <functional>
+#include <atomic>
 #include <memory>
 #include <span>
 #include <type_traits>
@@ -20,10 +20,74 @@
 
 namespace salias::detail::both {
 
-struct InlineBridgeHooks {
-  std::function<bool()> step_fn{};
-  std::function<int()> fd_fn{};
-  std::function<std::chrono::nanoseconds()> timeout_fn{};
+// 只有驱动线程写入状态，业务线程通过原子快照查询握手结果和终止错误。
+class BridgeState {
+ public:
+  virtual ~BridgeState() = default;
+  virtual bool step() noexcept = 0;
+  virtual int native_handle() const noexcept = 0;
+  virtual std::chrono::nanoseconds next_timeout() const noexcept = 0;
+  virtual EndpointAddress local_endpoint() const noexcept = 0;
+  virtual std::uint16_t effective_mtu_bytes() const noexcept = 0;
+
+  // Inline 阻塞接收也要驱动网络。短等待后复查其他分片和 SHM 背压。
+  void wait_input() const noexcept;
+  [[nodiscard]] Result<bool> bridge_status() const noexcept {
+    const Error error = error_.load(std::memory_order_acquire);
+    if (error != Error::Ok) return unexpected(error);
+    return ready_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
+    return forwarded_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
+    return dropped_remote_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool drain_local_on_error() const noexcept { return drain_local_; }
+
+ protected:
+  explicit BridgeState(BothBackpressurePolicy policy, bool egress) noexcept
+      : strict_(policy == BothBackpressurePolicy::StrictReliable),
+        drain_local_(egress && !strict_) {}
+
+  bool strict() const noexcept { return strict_; }
+  bool failed() const noexcept { return error_.load(std::memory_order_relaxed) != Error::Ok; }
+  bool fail(Error error) noexcept {
+    error_.store(error, std::memory_order_release);
+    return false;
+  }
+  bool can_read_local(Result<void> control, bool ready) noexcept {
+    if (!control) fail(control.error());
+    if (failed()) return drain_local_;
+    return admitted(ready);
+  }
+  bool admitted(bool ready) noexcept {
+    if (ready && !ready_.load(std::memory_order_relaxed)) {
+      ready_.store(true, std::memory_order_release);
+    }
+    return ready || !strict_;
+  }
+  // 返回 true 才能释放源消息。严格模式只有临时背压可在下一轮重试。
+  bool finish_frame(Error error) noexcept {
+    if (error == Error::Ok) {
+      forwarded_.fetch_add(1, std::memory_order_relaxed);
+    } else if (!strict_) {
+      dropped_remote_.fetch_add(1, std::memory_order_relaxed);
+    } else if (error == Error::BackPressured) {
+      return false;
+    } else {
+      return fail(error);
+    }
+    return true;
+  }
+
+ private:
+  bool strict_;
+  bool drain_local_;
+  std::atomic<bool> ready_{false};
+  std::atomic<Error> error_{Error::Ok};
+  std::atomic<std::uint64_t> forwarded_{0};
+  std::atomic<std::uint64_t> dropped_remote_{0};
 };
 
 }  // namespace salias::detail::both
@@ -117,22 +181,22 @@ class Publisher<M, RawPayloadSchema, Transport::Both> {
 
   /// Inline 模式下在当前线程推进 SHM -> UDP 桥接步进（DedicatedThread 模式下为空操作）
   bool progress() noexcept {
-    return (hooks_ && hooks_->step_fn) ? hooks_->step_fn() : false;
+    return hooks_ ? hooks_->step() : false;
   }
   [[nodiscard]] int native_handle() const noexcept {
-    return (hooks_ && hooks_->fd_fn) ? hooks_->fd_fn() : -1;
+    return hooks_ ? hooks_->native_handle() : -1;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return (hooks_ && hooks_->timeout_fn) ? hooks_->timeout_fn() : std::chrono::nanoseconds::zero();
+    return hooks_ ? hooks_->next_timeout() : std::chrono::nanoseconds::zero();
   }
 
  private:
   Publisher(Publisher<M, RawPayloadSchema, Transport::Ipc> shm_pub,
-            std::shared_ptr<detail::both::InlineBridgeHooks> hooks) noexcept
+            std::shared_ptr<detail::both::BridgeState> hooks) noexcept
       : shm_pub_(std::move(shm_pub)), hooks_(std::move(hooks)) {}
 
   Publisher<M, RawPayloadSchema, Transport::Ipc> shm_pub_;
-  std::shared_ptr<detail::both::InlineBridgeHooks> hooks_{};
+  std::shared_ptr<detail::both::BridgeState> hooks_{};
 
   template <Mode, class, Transport>
   friend class Channel;
@@ -186,22 +250,22 @@ class Publisher<M, Schema, Transport::Both> {
   }
 
   bool progress() noexcept {
-    return (hooks_ && hooks_->step_fn) ? hooks_->step_fn() : false;
+    return hooks_ ? hooks_->step() : false;
   }
   [[nodiscard]] int native_handle() const noexcept {
-    return (hooks_ && hooks_->fd_fn) ? hooks_->fd_fn() : -1;
+    return hooks_ ? hooks_->native_handle() : -1;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return (hooks_ && hooks_->timeout_fn) ? hooks_->timeout_fn() : std::chrono::nanoseconds::zero();
+    return hooks_ ? hooks_->next_timeout() : std::chrono::nanoseconds::zero();
   }
 
  private:
   Publisher(Publisher<M, Schema, Transport::Ipc> shm_pub,
-            std::shared_ptr<detail::both::InlineBridgeHooks> hooks) noexcept
+            std::shared_ptr<detail::both::BridgeState> hooks) noexcept
       : shm_pub_(std::move(shm_pub)), hooks_(std::move(hooks)) {}
 
   Publisher<M, Schema, Transport::Ipc> shm_pub_;
-  std::shared_ptr<detail::both::InlineBridgeHooks> hooks_{};
+  std::shared_ptr<detail::both::BridgeState> hooks_{};
 
   template <Mode, class, Transport>
   friend class Channel;

@@ -95,15 +95,26 @@ class UdpSocket {
   [[nodiscard]] int native_handle() const noexcept { return fd_; }
   [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
   [[nodiscard]] bool is_connected() const noexcept { return connected_; }
+  [[nodiscard]] int send_errno() const noexcept { return send_errno_; }
   [[nodiscard]] EndpointAddress local_endpoint() const noexcept;
+  Result<std::uint16_t> startup_mtu(const UdpConfig& cfg, bool sending,
+                                    const Ipv4Endpoint& peer,
+                                    std::span<const Ipv4Endpoint> peers = {}) const;
 
   void close() noexcept;
 
  private:
   explicit UdpSocket(int fd) noexcept : fd_(fd) {}
 
+#if defined(__linux__)
+  // 收发串行使用同一 socket。输入字段逐条重填，内核负责写回 msg_len。
+  static constexpr std::size_t kMaxMmsgBatch = 64;
+  std::array<mmsghdr, kMaxMmsgBatch> messages_{};
+  std::array<iovec, kMaxMmsgBatch> receive_iov_{};
+#endif
   int fd_ = -1;
   bool connected_ = false;
+  int send_errno_ = 0;
 };
 
 }  // namespace salias::udp

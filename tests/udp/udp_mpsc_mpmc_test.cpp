@@ -77,6 +77,78 @@ std::string unique_shm_name(const char* tag) {
          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
 }
 
+template <class Channel>
+void check_bad_producer_isolation() {
+  salias::UdpConfig cfg{.channel_id = 4002, .num_producers = 2, .mtu_bytes = 512};
+  auto rx = Channel::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  auto first = Channel::connect(cfg).value().publisher(0).value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(first.wait_ready(1s));
+  auto check_delivery = [&](std::uint32_t seq) {
+    ASSERT_TRUE(first.send(Msg16{.seq = seq}));
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    do {
+      ASSERT_TRUE(first.progress());
+      auto got = sub.try_recv_copy();
+      ASSERT_TRUE(got);
+      if (*got) {
+        EXPECT_EQ((*got)->seq, seq);
+        return;
+      }
+    } while (std::chrono::steady_clock::now() < deadline);
+    FAIL() << "Missing message " << seq;
+  };
+  check_delivery(42);
+
+  cfg.mtu_bytes = 1024;
+  auto second = Channel::connect(cfg).value().publisher(1).value();
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  do {
+    ASSERT_TRUE(sub.progress());
+    if (!second.progress()) break;
+  } while (std::chrono::steady_clock::now() < deadline);
+  auto rejected = second.progress();
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), salias::Error::BadConfig);
+  check_delivery(43);
+}
+
+TEST(UdpMpscMpmcTest, ANewLaneDoesNotClearAnotherLanesConsumers) {
+  using Channel = salias::Channel<salias::Mode::FifoMpmc, Msg16Schema, salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 4019, .num_producers = 2, .num_consumers = 2};
+  cfg.fanout = salias::UdpFanout::Multicast;
+  cfg.multicast_interface = "127.0.0.1";
+  cfg.peer = {"239.255.10.37", pick_unused_port_pair(1)};
+  auto rx = Channel::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  auto tx = Channel::connect(cfg).value();
+  {
+    auto first = tx.publisher(0).value();
+    ASSERT_TRUE(sub.wait_ready(1s));
+    ASSERT_TRUE(first.wait_ready(1s));
+    ASSERT_EQ(tx.connected_consumer_count(), 1u);
+    auto second = tx.publisher(1).value();
+    EXPECT_EQ(tx.connected_consumer_count(), 1u);
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!second.wait_ready(0ms) && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(sub.progress());
+    }
+    ASSERT_TRUE(second.wait_ready(100ms));
+    EXPECT_EQ(tx.connected_consumer_count(), 1u);
+  }
+  EXPECT_EQ(tx.connected_consumer_count(), 0u);
+}
+
+TEST(UdpMpscMpmcTest, RejectedProducerDoesNotBlockHealthyLane) {
+  check_bad_producer_isolation<
+      salias::Channel<salias::Mode::FifoMpsc, Msg16Schema, salias::Transport::Udp>>();
+  check_bad_producer_isolation<
+      salias::FixedChannel<salias::FixedTopology::Mpsc, Msg16Schema, 64, 2, 1,
+                           salias::Transport::Udp>>();
+}
+
 TEST(UdpMpscMpmcTest, MultiThreadedMpscVarAndFixedIndependentSockets) {
   constexpr std::size_t kProducers = 4;
   constexpr std::uint32_t kPerProdVar = 300;

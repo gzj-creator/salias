@@ -1,4 +1,5 @@
 #include "salias/salias.hpp"
+#include "udp/udp_spmc_engine.hpp"
 
 #include <gtest/gtest.h>
 
@@ -7,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -14,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fcntl.h>
+#include <span>
 #include <string>
 #include <thread>
 #include <vector>
@@ -152,6 +155,176 @@ std::string unique_shm_name(const char* tag) {
   static std::atomic<std::uint32_t> seq{1};
   return std::string("salias-p3-") + tag + "-" + std::to_string(::getpid()) + "-" +
          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
+}
+
+TEST(UdpRingsUnitTest, EvictedMembersDoNotUseActiveSlots) {
+  using Table = salias::udp::RemoteConsumerTable;
+  using Status = Table::UpsertStatus;
+  Table table(2);
+  const auto ep = salias::udp::parse_ipv4_endpoint({"127.0.0.1", 9090}).value();
+  ASSERT_EQ(table.upsert(1, ep, 16, 4096, 16, 1), Status::Added);
+  for (std::uint32_t token = 2; token < 160; ++token) {
+    ASSERT_EQ(table.upsert(token, ep, 0, 4096, 16, 1), Status::Added);
+    ASSERT_TRUE(table.full());
+    ASSERT_EQ(table.evict_slow_consumers(4, 16, 2, {}), 1u);
+    EXPECT_EQ(table.upsert(token, ep, 0, 4096, 16, 5), Status::AlreadyEvicted);
+    EXPECT_EQ(table.ready_count(), 1u);
+    EXPECT_EQ(table.min_consumed_pos(), 16u);
+  }
+}
+
+TEST(UdpSpmcTest, MulticastPublisherReportsItsBoundSocket) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spmc, Tick24Schema, 64, 1, 2,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg;
+  cfg.channel_id = 3041;
+  cfg.fanout = salias::UdpFanout::Multicast;
+  cfg.multicast_interface = "127.0.0.1";
+  cfg.peer = {"239.255.10.27", pick_unused_port()};
+  cfg.local = {"0.0.0.0", 0};
+  auto check = [](auto ch, const salias::EndpointAddress& expected) {
+    const auto endpoint = ch.local_endpoint();
+    auto pub = ch.publisher().value();
+    sockaddr_in actual{};
+    socklen_t length = sizeof(actual);
+    ASSERT_EQ(::getsockname(pub.native_handle(), reinterpret_cast<sockaddr*>(&actual), &length), 0);
+    EXPECT_EQ(endpoint, ch.local_endpoint());
+    EXPECT_EQ(endpoint.address, expected.address);
+    EXPECT_EQ(endpoint.address, ::inet_ntoa(actual.sin_addr));
+    EXPECT_EQ(endpoint.port, ntohs(actual.sin_port));
+    EXPECT_NE(endpoint.port, 0u);
+    if (expected.port) EXPECT_EQ(endpoint.port, expected.port);
+  };
+  check(Raw::connect(cfg).value(), cfg.local);
+  check(Fixed::connect(cfg).value(), cfg.local);
+  cfg.control_local = {"127.0.0.1", pick_unused_port()};
+  check(Raw::connect(cfg).value(), cfg.control_local);
+  check(Fixed::connect(cfg).value(), cfg.control_local);
+}
+
+TEST(UdpSpmcTest, MulticastDiscoversNewSubscriberWhileIdle) {
+  using Channel = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                                  salias::Transport::Udp>;
+  salias::UdpConfig cfg;
+  cfg.channel_id = 3042;
+  cfg.num_consumers = 3;
+  cfg.fanout = salias::UdpFanout::Multicast;
+  cfg.multicast_interface = "127.0.0.1";
+  cfg.peer = {"239.255.10.28", pick_unused_port()};
+  cfg.enable_crc32c = true;
+  auto rx = Channel::create(cfg).value();
+  auto first = rx.subscriber().value();
+  auto tx = Channel::connect(cfg).value();
+  auto pub = tx.publisher().value();
+  ASSERT_TRUE(first.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  auto await_member = [&](auto& sub, std::uint32_t count) {
+    const auto deadline = std::chrono::steady_clock::now() + 250ms;
+    while (tx.connected_consumer_count() < count && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress());
+      ASSERT_TRUE(first.progress());
+      ASSERT_TRUE(sub.progress());
+      std::this_thread::sleep_for(200us);
+    }
+    ASSERT_EQ(tx.connected_consumer_count(), count);
+    ASSERT_TRUE(sub.wait_ready(0ms));
+  };
+  // 尚未发过 DATA，不存在尾包探测或 NAK 触发的 HELLO。
+  auto second = rx.subscriber().value();
+  ASSERT_NO_FATAL_FAILURE(await_member(second, 2));
+  auto receive = [&](auto& sub) {
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    do {
+      (void)pub.progress();
+      if (auto msg = sub.template try_recv_copy<int>().value()) return *msg;
+    } while (std::chrono::steady_clock::now() < deadline);
+    return -1;
+  };
+  ASSERT_TRUE(pub.send(42));
+  ASSERT_EQ(receive(first), 42);
+  ASSERT_EQ(receive(second), 42);
+
+  auto third = rx.subscriber().value();
+  ASSERT_NO_FATAL_FAILURE(await_member(third, 3));
+  ASSERT_TRUE(pub.send(43));
+  EXPECT_EQ(receive(first), 43);
+  EXPECT_EQ(receive(second), 43);
+  EXPECT_EQ(receive(third), 43);
+}
+
+TEST(UdpSpmcTest, PartialMultiUnicastHandshakeKeepsConservativeWindow) {
+  using Channel = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                                  salias::Transport::Udp>;
+  const auto window = std::max<std::size_t>(16384, ::getpagesize());
+  salias::UdpConfig cfg{.channel_id = 3043, .ring_bytes = 4 * window};
+  auto large = Channel::create(cfg).value();
+  auto first = large.subscriber().value();
+  cfg.ring_bytes = window;
+  auto small = Channel::create(cfg).value();
+  auto second = small.subscriber().value();
+  cfg.ring_bytes = 4 * window;
+  cfg.num_consumers = 2;
+  cfg.fanout = salias::UdpFanout::MultiUnicast;
+  cfg.unicast_peers = {large.local_endpoint(), small.local_endpoint()};
+  auto pub = Channel::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(first.wait_ready(1s));
+  EXPECT_FALSE(pub.wait_ready(5ms));
+  const std::vector<std::byte> payload(window);
+  auto pending = pub.send(payload);
+  ASSERT_FALSE(pending);
+  EXPECT_EQ(pending.error(), salias::Error::BackPressured);
+  ASSERT_TRUE(second.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  auto rejected = pub.send(payload);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), salias::Error::MessageTooLarge);
+  ASSERT_TRUE(pub.send(std::span(payload).first(window - 8)));
+}
+
+TEST(UdpSpmcTest, StrictMulticastRejectsSmallReceiverAndKeepsCompatibleMember) {
+  using Rx = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Both = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                                salias::Transport::Both>;
+  const auto port = pick_unused_port();
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("mcast-admission");
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.udp.channel_id = 3040;
+  cfg.udp.fanout = salias::UdpFanout::Multicast;
+  cfg.udp.multicast_interface = "127.0.0.1";
+  cfg.udp.peer = {"239.255.10.26", port};
+  cfg.udp.local = {"0.0.0.0", port};
+  cfg.udp.ring_bytes = 256u << 10;
+  auto healthy = Rx::create(cfg.udp).value().subscriber().value();
+  auto small_cfg = cfg.udp;
+  small_cfg.ring_bytes = 16u << 10;
+  auto small = Rx::create(small_cfg).value().subscriber().value();
+  cfg.udp.local = {"127.0.0.1", 0};
+  auto ch = Both::create(cfg).value();
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(healthy.wait_ready(1s));
+  ASSERT_TRUE(pub.send(101));
+  const auto deadline = std::chrono::steady_clock::now() + 2s;
+  auto receive = [&] {
+    while (std::chrono::steady_clock::now() < deadline) {
+      (void)ch.progress();
+      auto got = healthy.try_recv_copy<int>().value();
+      if (got) return *got;
+      std::this_thread::yield();
+    }
+    return -1;
+  };
+  ASSERT_EQ(receive(), 101);
+  auto rejected = small.wait_ready(1s);
+  ASSERT_FALSE(rejected);
+  EXPECT_EQ(rejected.error(), salias::Error::BadConfig);
+  ASSERT_TRUE(pub.send(102));
+  EXPECT_EQ(receive(), 102);
+  EXPECT_TRUE(ch.bridge_status().value());
+  EXPECT_EQ(ch.forwarded_messages(), 2u);
 }
 
 TEST(UdpSpmcTest, MulticastVarAndFixedFanoutWithJumboMtu) {

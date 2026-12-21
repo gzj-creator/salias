@@ -39,6 +39,53 @@ TEST(ExpectedAbiTest, TrivialTypesKeepTrivialCopyabilityAndCompactRegisterSize) 
   EXPECT_EQ(err_void.error(), salias::Error::BackPressured);
 }
 
+TEST(ExpectedAbiTest, BooleanConversionPreservesErrorsAndConvertsThePayload) {
+  salias::Result<int> failed = salias::unexpected(salias::Error::NotFound);
+  const salias::Result<int> zero = 0;
+  const salias::Result<bool> error(failed);
+  ASSERT_FALSE(error.has_value());
+  EXPECT_EQ(error.error(), salias::Error::NotFound);
+  EXPECT_FALSE(salias::Result<bool>(zero).value());
+  EXPECT_TRUE(salias::Result<bool>(salias::Result<int>{7}).value());
+  EXPECT_FALSE(salias::Result<bool>(std::move(failed)).has_value());
+}
+
+struct ThrowsOnTransfer {
+  ThrowsOnTransfer() = default;
+  ThrowsOnTransfer(const ThrowsOnTransfer&) { throw 1; }
+  ThrowsOnTransfer(ThrowsOnTransfer&&) { throw 2; }
+  ThrowsOnTransfer& operator=(const ThrowsOnTransfer&) = default;
+  ThrowsOnTransfer& operator=(ThrowsOnTransfer&&) = default;
+};
+
+TEST(ExpectedAbiTest, CrossStateAssignmentRestoresOldMemberOnThrow) {
+  using E = salias::detail::Expected<ThrowsOnTransfer, std::shared_ptr<int>>;
+  auto saved = std::make_shared<int>(7);
+  {
+    E old = salias::unexpected(saved);
+    E value;
+    EXPECT_THROW(old = value, int);
+    ASSERT_FALSE(old);
+    EXPECT_EQ(old.error(), saved);
+    EXPECT_THROW(old = std::move(value), int);
+    ASSERT_FALSE(old);
+    EXPECT_EQ(old.error(), saved);
+    EXPECT_THROW(old = ThrowsOnTransfer{}, int);
+    ASSERT_FALSE(old);
+    EXPECT_EQ(old.error(), saved);
+    EXPECT_EQ(saved.use_count(), 2);
+  }
+  EXPECT_EQ(saved.use_count(), 1);
+  salias::detail::Expected<std::shared_ptr<int>, ThrowsOnTransfer> value(saved);
+  salias::Unexpected<ThrowsOnTransfer> error(std::in_place);
+  EXPECT_THROW(value = error, int);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(*value, saved);
+  EXPECT_THROW(value = std::move(error), int);
+  ASSERT_TRUE(value);
+  EXPECT_EQ(*value, saved);
+}
+
 TEST(ExpectedAbiTest, MoveOnlyAndStdUnexpectedInterop) {
   using PtrRes = salias::Result<std::unique_ptr<int>>;
   static_assert(!std::is_copy_constructible_v<PtrRes>);

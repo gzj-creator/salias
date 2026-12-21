@@ -62,20 +62,21 @@ enum class UdpFanout : std::uint8_t {
 enum class BothDriveMode : std::uint8_t {
   DedicatedThread = 0,  ///< 后台独立可绑核 I/O 泵线程（默认最强性能：业务写线程零 syscall 抖动）。
   Inline = 1,           ///< 单核协作式（无后台线程，由 progress() 内联调用同一 step()）。
-  ExternalBridge = 2,   ///< 仅创建兼容 SHM，由独立 UdpBridge 进程挂载转发（支持多进程干线汇聚）。
+  ExternalBridge = 2,   ///< 通用 Channel 仅创建 SHM，由独立桥挂载。FixedChannel 不支持。
 };
 
 /// 后台 I/O 泵线程的空闲等待策略。
 enum class IoWaitPolicy : std::uint8_t {
   AdaptiveSpin = 0,  ///< 短暂忙轮询后礼让/微睡（兼顾微秒级响应与空载 CPU 占用）。
   BusySpin = 1,      ///< 独占核 100% 紧轮询（极致低延迟）。
-  Futex = 2,         ///< 空闲时短周期休眠等待（低功耗后台桥接）。
+  Sleep = 2,         ///< 短暂自旋后每次休眠 200 µs。
+  Futex = Sleep,     ///< 兼容旧名称，行为与 Sleep 相同。
 };
 
 /// Transport::Both 模式下本机 SHM 与远端 UDP 的背压耦合策略。
 enum class BothBackpressurePolicy : std::uint8_t {
-  StrictReliable = 0,  ///< 远端 SM 确认前保留 SHM 环空间，满环背压生产者（远端绝对零丢包）。
-  LocalPriority = 1,   ///< 永不因远端慢而阻塞本机 SHM，环追尾时向远端发送 GAP 跳读通知。
+  StrictReliable = 0,  ///< 桥接遇到背压时保序重试。原始字节出站的默认 SHM 窗口受本机 UDP 环限制。
+  LocalPriority = 1,   ///< 桥接目标无法接收时跳过该帧并累加 dropped_remote_messages()。
 };
 
 /// IPv4 地址与 UDP 端口描述（port = 0 表示由操作系统分配临时端口）。
@@ -110,21 +111,21 @@ struct UdpConfig {
   UdpFanout fanout = UdpFanout::Unicast;       ///< 单播、硬件组播或共享 iovec 多单播。
   EndpointAddress local{};                     ///< 本端绑定地址与端口。
   EndpointAddress peer{};                      ///< 对端单播地址，或 SPMC/MPMC 组播组地址。
-  EndpointAddress control_local{};             ///< 组播发送端可选独立控制接收地址（空则复用 local）。
+  EndpointAddress control_local{"", 0};        ///< 组播发送端可选独立控制接收地址（空则复用 local）。
   std::string multicast_interface{};           ///< 组播绑定网卡 IPv4（空表示系统默认接口）。
   std::uint8_t multicast_ttl = 1;              ///< IP 组播 TTL。
   bool multicast_loop = true;                  ///< 是否启用同机组播环回。
   std::vector<EndpointAddress> unicast_peers{};  ///< MultiUnicast 模式下的静态或初始远端订阅者列表。
 
   std::size_t ring_bytes = 1u << 20;           ///< 变长环滑窗字节数（2 的幂，会自动向上页对齐）。
-  std::uint16_t mtu_bytes = 1472;              ///< UDP 报文总上限（标准以太网 1472，Jumbo Frame 可设 8972）。
-  Profile profile = Profile::Throughput;       ///< LowLatency 或 Throughput。
+  std::uint16_t mtu_bytes = 0;                 ///< 0 在端点启动时检测，96..9216 限制 UDP 载荷（含 SLUD 头和 CRC）。
+  Profile profile = Profile::Throughput;       ///< Throughput 合包，批末调 progress()。LowLatency 逐条刷网。
   bool busy_poll = false;                      ///< Linux SO_BUSY_POLL 忙轮询开关。
   bool enable_crc32c = false;                  ///< 是否附加并校验 32 位硬件 CRC32C 尾校验码。
   bool port_sharding = false;                  ///< MPMC 多端口 RSS 硬件分流（peer.port + producer_id % num_rx_queues）。
   std::uint16_t num_rx_queues = 1;             ///< port_sharding 开启时的接收端口队列数。
   std::chrono::microseconds nak_delay{50};     ///< 乱序容忍等待 / 组播 NAK 随机退避上限（0 表示立即发 NAK）。
-  std::chrono::milliseconds handshake_timeout{1000};   ///< wait_ready 建连握手超时。
+  std::chrono::milliseconds handshake_timeout{1000};   ///< 严格出站桥等待兼容接收端的期限。
   std::chrono::milliseconds slow_consumer_timeout{0};  ///< SPMC/MPMC 慢远端熔断阈值（0 表示不驱逐）。
 };
 
