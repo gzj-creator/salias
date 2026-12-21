@@ -97,6 +97,17 @@ consteval SchemaDescriptor schema_descriptor() {
 
 inline constexpr SchemaDescriptor kRawPayloadSchema{};
 
+template <class Schema>
+struct ChannelTypes { using T = typename Schema::message_type; };
+template <>
+struct ChannelTypes<RawPayloadSchema> {};
+
+template <class Schema>
+consteval SchemaDescriptor channel_schema() {
+  if constexpr (std::same_as<Schema, RawPayloadSchema>) return kRawPayloadSchema;
+  else return schema_descriptor<Schema>();
+}
+
 /// @brief 获取一个固定类型值的只读字节视图，不分配内存。
 template <WireMessage T>
 std::span<const std::byte> as_bytes(const T& value) noexcept {

@@ -76,20 +76,6 @@ class SlotSackBitmap {
     return expected_seq;
   }
 
-  /// 生成紧随 missing_seq 之后的 64 个槽位 SACK 接收掩码（bit k == 1 表示 missing_seq + 1 + k 已收到）。
-  [[nodiscard]] constexpr std::uint64_t sack_mask_after(std::uint64_t missing_seq) const noexcept {
-    if (ooo_slots_ == 0) return 0;
-    std::uint64_t mask = 0;
-    const std::size_t limit = std::min<std::size_t>(64u, CapacitySlots - 1u);
-    for (std::size_t k = 0; k < limit; ++k) {
-      const std::size_t idx = static_cast<std::size_t>(missing_seq + 1u + k) & kSlotMask;
-      if ((words_[idx >> 6] & (std::uint64_t{1} << (idx & 63u))) != 0) {
-        mask |= (std::uint64_t{1} << k);
-      }
-    }
-    return mask;
-  }
-
   /// 查找从 expected_seq 起的第一个缺口长度（若尚无后续乱序包到达则返回 0）。
   [[nodiscard]] constexpr std::uint32_t first_missing_count(
       std::uint64_t expected_seq) const noexcept {
@@ -207,25 +193,6 @@ class ByteSackIntervals {
     if (count_ == 0 || ranges_[0].begin <= contiguous_pos) return 0;
     const std::uint64_t gap = ranges_[0].begin - contiguous_pos;
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(gap, 0xFFFF'FFFFull));
-  }
-
-  /// 以 unit_bytes（通常为发送端最大净荷块大小）为粒度生成 missing_pos+missing_len 之后的 64 位 SACK 位图。
-  [[nodiscard]] constexpr std::uint64_t sack_mask_after(std::uint64_t gap_end,
-                                                        std::size_t unit_bytes) const noexcept {
-    if (count_ == 0 || unit_bytes == 0) return 0;
-    std::uint64_t mask = 0;
-    for (std::size_t k = 0; k < 64; ++k) {
-      const std::uint64_t chunk_begin = gap_end + k * unit_bytes;
-      const std::uint64_t chunk_end = chunk_begin + unit_bytes;
-      for (std::size_t i = 0; i < count_; ++i) {
-        if (ranges_[i].begin > chunk_begin) break;
-        if (ranges_[i].end >= chunk_end) {
-          mask |= (std::uint64_t{1} << k);
-          break;
-        }
-      }
-    }
-    return mask;
   }
 
   constexpr std::uint64_t skip_to(std::uint64_t new_pos) noexcept {

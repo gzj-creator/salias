@@ -81,7 +81,7 @@ void BridgeState::wait_input() const noexcept {
   pollfd fd{native_handle(), POLLIN, 0};
   const auto timeout = next_timeout();
   if (timeout <= std::chrono::nanoseconds::zero()) return;
-  // poll 的最小非零等待为 1ms，限制分片和本地 SHM 的重查周期。
+  // 多分片由聚合句柄唤醒，最长 1ms 后重查本地 SHM。
   (void)::poll(&fd, 1, 1);
 }
 

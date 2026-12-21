@@ -11,6 +11,11 @@
 
 namespace {
 
+template <class A, class B>
+concept HasEquality = requires(const A& a, const B& b) { a == b; };
+static_assert(!HasEquality<salias::Result<int>, salias::Result<void>>);
+static_assert(HasEquality<salias::Result<int>, salias::Result<long>>);
+
 TEST(ExpectedAbiTest, TrivialTypesKeepTrivialCopyabilityAndCompactRegisterSize) {
   using VoidRes = salias::Result<void>;
   using IntRes = salias::Result<std::uint64_t>;

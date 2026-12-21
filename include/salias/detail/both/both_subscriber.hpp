@@ -53,6 +53,10 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
   }
 
   Message recv() noexcept {
+    if (background_) {
+      auto result = shm_sub_.recv_until_error(background_->terminal_error());
+      return result.value_or(Message{});
+    }
     if (!inline_ingress_ || !hooks_) return shm_sub_.recv();
     for (;;) {
       if (auto msg = try_recv()) return *msg;
@@ -63,6 +67,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
 
   template <detail::WireMessage T>
   Result<T> recv_copy() noexcept {
+    if (background_) return shm_sub_.template copy_until_error<T>(background_->terminal_error());
     if (!inline_ingress_ || !hooks_) return shm_sub_.template recv_copy<T>();
     return detail::both::wait_copy<T>(*hooks_, [&] { return try_recv_copy<T>(); });
   }
@@ -90,13 +95,15 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
  private:
   Subscriber(Subscriber<M, RawPayloadSchema, Transport::Ipc> shm_sub,
              std::shared_ptr<detail::both::BridgeState> hooks,
-             bool inline_ingress) noexcept
+             bool ingress, std::shared_ptr<detail::both::BridgeState> background) noexcept
       : shm_sub_(std::move(shm_sub)),
         hooks_(std::move(hooks)),
-        inline_ingress_(inline_ingress) {}
+        background_(std::move(background)),
+        inline_ingress_(ingress && hooks_) {}
 
   Subscriber<M, RawPayloadSchema, Transport::Ipc> shm_sub_;
   std::shared_ptr<detail::both::BridgeState> hooks_{};
+  std::shared_ptr<detail::both::BridgeState> background_{};
   bool inline_ingress_ = false;
 
   template <Mode, class, Transport>
@@ -124,6 +131,9 @@ class Subscriber<M, Schema, Transport::Both> {
   }
 
   Result<T> recv_copy() noexcept {
+    if (background_) {
+      return shm_sub_.subscriber_.template copy_until_error<T>(background_->terminal_error());
+    }
     if (!inline_ingress_ || !hooks_) return shm_sub_.recv_copy();
     return detail::both::wait_copy<T>(*hooks_, [&] { return try_recv_copy(); });
   }
@@ -145,13 +155,15 @@ class Subscriber<M, Schema, Transport::Both> {
  private:
   Subscriber(Subscriber<M, Schema, Transport::Ipc> shm_sub,
              std::shared_ptr<detail::both::BridgeState> hooks,
-             bool inline_ingress) noexcept
+             bool ingress, std::shared_ptr<detail::both::BridgeState> background) noexcept
       : shm_sub_(std::move(shm_sub)),
         hooks_(std::move(hooks)),
-        inline_ingress_(inline_ingress) {}
+        background_(std::move(background)),
+        inline_ingress_(ingress && hooks_) {}
 
   Subscriber<M, Schema, Transport::Ipc> shm_sub_;
   std::shared_ptr<detail::both::BridgeState> hooks_{};
+  std::shared_ptr<detail::both::BridgeState> background_{};
   bool inline_ingress_ = false;
 
   template <Mode, class, Transport>

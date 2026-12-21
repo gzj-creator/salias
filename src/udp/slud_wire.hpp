@@ -9,13 +9,20 @@
 #pragma once
 
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRC32) || defined(__linux__))
+#if defined(__GNUC__) && !defined(__clang__) && !defined(__ARM_FEATURE_CRC32)
+#pragma GCC push_options
+#pragma GCC target("+crc")
 #include <arm_acle.h>
+#pragma GCC pop_options
+#else
+#include <arm_acle.h>
+#endif
 #if !defined(__ARM_FEATURE_CRC32)
 #include <sys/auxv.h>
 #include <asm/hwcap.h>
 #endif
 #elif defined(__x86_64__)
-#include <nmmintrin.h>
+#include <immintrin.h>
 #endif
 
 #include <array>
@@ -56,6 +63,7 @@ enum class PacketKind : std::uint8_t {
 };
 
 enum SludFlags : std::uint8_t {
+  kFlagNone = 0,
   kFlagFixedSlots = 1u << 0,   ///< 载荷为定长紧密 K * sizeof(T)
   kFlagEndOfBatch = 1u << 2,   ///< 当前批次尾包（或 PTO 尾位置探测包）
   kFlagRetransmit = 1u << 3,   ///< NAK 触发的选择性重传包（不参与 RTT 采样）

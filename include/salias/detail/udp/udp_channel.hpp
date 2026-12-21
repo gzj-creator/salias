@@ -34,49 +34,32 @@
 
 namespace salias {
 
-namespace detail::both {
-template <class ShmFixedChannel>
-class FixedEgressEngine;
-}  // namespace detail::both
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 1. Channel<M, Schema, Transport::Udp>
-// ─────────────────────────────────────────────────────────────────────────────
-
-template <Mode M>
-class Channel<M, RawPayloadSchema, Transport::Udp> {
+template <Mode M, class Schema>
+  requires (std::same_as<Schema, RawPayloadSchema> || detail::WireSchema<Schema>)
+class Channel<M, Schema, Transport::Udp> : public detail::ChannelTypes<Schema> {
  public:
-  static Result<Channel> create(const UdpConfig& config) {
-    auto state =
-        detail::udp::open_var_udp_channel(M, config, detail::kRawPayloadSchema, /*is_connect=*/false);
-    if (!state) return unexpected(state.error());
-    return Channel(std::move(*state));
-  }
-
-  static Result<Channel> connect(const UdpConfig& config) {
-    auto state =
-        detail::udp::open_var_udp_channel(M, config, detail::kRawPayloadSchema, /*is_connect=*/true);
-    if (!state) return unexpected(state.error());
-    return Channel(std::move(*state));
-  }
+  static Result<Channel> create(const UdpConfig& config) { return open(config, false); }
+  static Result<Channel> connect(const UdpConfig& config) { return open(config, true); }
 
   Channel(Channel&&) noexcept = default;
   Channel& operator=(Channel&&) noexcept = default;
   Channel(const Channel&) = default;
   Channel& operator=(const Channel&) = default;
 
-  [[nodiscard]] Result<Publisher<M, RawPayloadSchema, Transport::Udp>> publisher(
+  [[nodiscard]] Result<Publisher<M, Schema, Transport::Udp>> publisher(
       std::size_t index = ~std::size_t{0}) noexcept {
     auto binding = detail::udp::open_var_udp_publisher(state_, index);
     if (!binding) return unexpected(binding.error());
-    return Publisher<M, RawPayloadSchema, Transport::Udp>(std::move(*binding));
+    Publisher<M, RawPayloadSchema, Transport::Udp> raw(std::move(*binding));
+    return Publisher<M, Schema, Transport::Udp>(std::move(raw));
   }
 
-  [[nodiscard]] Result<Subscriber<M, RawPayloadSchema, Transport::Udp>> subscriber(
+  [[nodiscard]] Result<Subscriber<M, Schema, Transport::Udp>> subscriber(
       std::size_t index = ~std::size_t{0}) noexcept {
     auto binding = detail::udp::open_var_udp_subscriber(state_, index);
     if (!binding) return unexpected(binding.error());
-    return Subscriber<M, RawPayloadSchema, Transport::Udp>(std::move(*binding));
+    Subscriber<M, RawPayloadSchema, Transport::Udp> raw(std::move(*binding));
+    return Subscriber<M, Schema, Transport::Udp>(std::move(raw));
   }
 
   [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
@@ -96,9 +79,9 @@ class Channel<M, RawPayloadSchema, Transport::Udp> {
   }
 
  private:
-  static Result<Channel> open_with_schema(const UdpConfig& config, detail::SchemaDescriptor schema,
-                                          bool is_connect) {
-    auto state = detail::udp::open_var_udp_channel(M, config, schema, is_connect);
+  static Result<Channel> open(const UdpConfig& config, bool is_connect) {
+    auto state = detail::udp::open_var_udp_channel(
+        M, config, detail::channel_schema<Schema>(), is_connect);
     if (!state) return unexpected(state.error());
     return Channel(std::move(*state));
   }
@@ -107,66 +90,6 @@ class Channel<M, RawPayloadSchema, Transport::Udp> {
       : state_(std::move(state)) {}
 
   std::shared_ptr<detail::udp::UdpVarChannelImpl> state_{};
-
-  template <Mode, class, Transport>
-  friend class Channel;
-};
-
-template <Mode M, detail::WireSchema Schema>
-class Channel<M, Schema, Transport::Udp> {
- public:
-  using T = typename Schema::message_type;
-
-  static Result<Channel> create(const UdpConfig& config) {
-    auto raw = Channel<M, RawPayloadSchema, Transport::Udp>::open_with_schema(
-        config, detail::schema_descriptor<Schema>(), /*is_connect=*/false);
-    if (!raw) return unexpected(raw.error());
-    return Channel(std::move(*raw));
-  }
-
-  static Result<Channel> connect(const UdpConfig& config) {
-    auto raw = Channel<M, RawPayloadSchema, Transport::Udp>::open_with_schema(
-        config, detail::schema_descriptor<Schema>(), /*is_connect=*/true);
-    if (!raw) return unexpected(raw.error());
-    return Channel(std::move(*raw));
-  }
-
-  Channel(Channel&&) noexcept = default;
-  Channel& operator=(Channel&&) noexcept = default;
-  Channel(const Channel&) = default;
-  Channel& operator=(const Channel&) = default;
-
-  [[nodiscard]] Result<Publisher<M, Schema, Transport::Udp>> publisher(
-      std::size_t index = ~std::size_t{0}) noexcept {
-    auto raw = channel_.publisher(index);
-    if (!raw) return unexpected(raw.error());
-    return Publisher<M, Schema, Transport::Udp>(std::move(*raw));
-  }
-
-  [[nodiscard]] Result<Subscriber<M, Schema, Transport::Udp>> subscriber(
-      std::size_t index = ~std::size_t{0}) noexcept {
-    auto raw = channel_.subscriber(index);
-    if (!raw) return unexpected(raw.error());
-    return Subscriber<M, Schema, Transport::Udp>(std::move(*raw));
-  }
-
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
-    return channel_.local_endpoint();
-  }
-  [[nodiscard]] std::uint32_t connected_consumer_count() const noexcept {
-    return channel_.connected_consumer_count();
-  }
-  [[nodiscard]] std::size_t capacity() const noexcept { return channel_.capacity(); }
-  [[nodiscard]] Profile profile() const noexcept { return channel_.profile(); }
-  [[nodiscard]] std::size_t publication_window() const noexcept {
-    return channel_.publication_window();
-  }
-
- private:
-  explicit Channel(Channel<M, RawPayloadSchema, Transport::Udp> channel) noexcept
-      : channel_(std::move(channel)) {}
-
-  Channel<M, RawPayloadSchema, Transport::Udp> channel_;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -244,7 +167,7 @@ class UdpFixedPublisher {
     }
     if (!pushed) return unexpected(map_udp_ring_error(pushed.error()));
     if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= state_->max_payload_bytes) {
-      return step_fixed_udp_tx(state_->tx.get(), true, true);
+      return step_fixed_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
     }
     return {};
   }
@@ -289,7 +212,7 @@ class UdpFixedPublisher {
     claim.payload_ = {};
 
     if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= state_->max_payload_bytes) {
-      return step_fixed_udp_tx(state_->tx.get(), true, true);
+      return step_fixed_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
     }
     return {};
   }
@@ -320,7 +243,6 @@ class UdpFixedPublisher {
   }
 
  private:
-  template <class> friend class ::salias::detail::both::FixedEgressEngine;
   struct State {
     TxRingType ring{};
     std::shared_ptr<UdpFixedTxImpl> tx{};
@@ -568,18 +490,15 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   static constexpr std::size_t consumer_count() noexcept { return ConsumerCount; }
 
  private:
-  template <class>
-  friend class detail::both::FixedEgressEngine;
-
   explicit FixedChannel(std::shared_ptr<detail::udp::UdpFixedChannelImpl> state) noexcept
       : state_(std::move(state)) {}
 
-  Result<Publisher> open_publisher(std::size_t index, bool strict_bridge = false) noexcept {
+  Result<Publisher> open_publisher(std::size_t index) noexcept {
     if (!state_ || index >= ProducerCount) return unexpected(Error::BadConfig);
     try {
       auto pub_state = std::make_unique<typename Publisher::State>();
       auto tx = detail::udp::open_fixed_udp_publisher(
-          state_, index, detail::udp::make_fixed_tx_ops(&pub_state->ring), strict_bridge);
+          state_, index, detail::udp::make_fixed_tx_ops(&pub_state->ring), false);
       if (!tx) return unexpected(tx.error());
       pub_state->max_payload_bytes = detail::udp::fixed_udp_tx_payload(tx->get());
       pub_state->tx = std::move(*tx);

@@ -28,7 +28,7 @@ enum class Mode {
   FifoMpmc = 1,
   OrderedMpsc = 2,
   OrderedMpmc = 3,
-  // v16 的值 4 留给已退役的旧窗口协议，避免与单环模式混连。
+  // 值 4 已随旧窗口协议退役。
   FifoSpsc = 5,
   FifoSpmc = 6,
 };

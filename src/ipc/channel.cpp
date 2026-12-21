@@ -58,12 +58,12 @@ namespace {
 /// @brief 匿名命名空间，仅本翻译单元可见的具名通道辅助类型与函数。
 
 inline constexpr std::uint32_t kNamedMagic = 0x53414C43u;  // ASCII "SALC"，校验控制段归属。
-inline constexpr std::uint32_t kNamedVersion = 16;  // schema 元数据协议版本，connect 须严格匹配。
+inline constexpr std::uint32_t kNamedVersion = 17;  // schema 元数据协议版本，connect 须严格匹配。
 inline constexpr std::size_t kControlSize = 16u * 1024u;  // 控制段固定 16 KiB。
 inline constexpr std::size_t kCacheLineGuard = 128;  // 双 cache line 填充宽度，规避伪共享。
 inline constexpr std::size_t kMaxProducers = 16;  // 单 channel 最大 producer 数。
-inline constexpr std::uint32_t kEgressReader = 0x45475253;  // EGRS，最后一个槽由出站桥独占。
-inline constexpr std::size_t kMaxConsumers = 8;   // 单 channel 最大 consumer 数。
+inline constexpr std::size_t kMaxLocalConsumers = 8;
+inline constexpr std::size_t kConsumerSlots = kMaxLocalConsumers + 1;  // 出站桥独占最后一个启用的槽。
 // 非法端点哨兵值，用于标记未分配或无效的 producer/consumer id。
 inline constexpr std::uint32_t kInvalidEndpoint = std::numeric_limits<std::uint32_t>::max();
 inline constexpr std::uint64_t kDeadProcessStartToken = std::numeric_limits<std::uint64_t>::max();
@@ -118,16 +118,15 @@ struct alignas(kCacheLineGuard) NamedProducerSlot {
   std::uint64_t local_sequence = 0;  ///< 本地已 claim 的序列号（可能尚未发布）。
   std::uint64_t reservation_position = 0;  ///< 当前 producer 已预留到的写尾。
   std::uint64_t reservation_sequence = 0;  ///< reservation_position 对应的下一序列号。
-  std::byte reserved[16]{};  // 保持 v16 可靠通道的消息计数偏移。
   std::uint64_t reservation_message_sequence = 0;  ///< producer 已预留消息数。
-  std::byte hot_pad[kCacheLineGuard - 7 * sizeof(std::uint64_t)]{};  ///< 隔离发布热游标。
+  std::byte hot_pad[kCacheLineGuard - 5 * sizeof(std::uint64_t)]{};  ///< 隔离发布热游标。
 
   alignas(kCacheLineGuard) std::uint32_t producer_pid = 0;  ///< 当前 producer 槽所有者。
   std::uint64_t producer_process_start = 0;                 ///< producer 进程启动标识。
   std::uint32_t claim_active = 0;  ///< claim 正在更新 reservation 时置位。
   std::byte
       coordination_pad[kCacheLineGuard - (3 * sizeof(std::uint32_t) + sizeof(std::uint64_t))]{};
-  std::array<NamedConsumerCursorSlot, kMaxConsumers> consumers{};  ///< 各 consumer 游标。
+  std::array<NamedConsumerCursorSlot, kConsumerSlots> consumers{};  ///< 各 consumer 游标。
 };
 
 /// @brief 控制段布局，固定 16 KiB，跨进程共享，存放 channel 元数据与全部 producer/consumer 游标。
@@ -146,7 +145,7 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t wait_word = 0;           ///< 等待策略唤醒字（wait strategy 回填）。
   std::uint32_t notification_enabled = 0;  ///< Adaptive 通知 sticky 开关。
   std::uint64_t publication_window = 0;  ///< 发布流控窗口。
-  std::uint32_t reserved = 0;  // v16 可靠通道保留字段。
+  std::uint32_t num_local_consumers = 0;  ///< 业务订阅槽数。
   std::uint64_t publication_window_messages = 0;  ///< 每 producer ring 的消息数窗口。
   std::uint64_t registration_gate = 0;            ///< 注册订阅者时暂时阻止新 claim。
   std::uint64_t registration_gate_process_start = 0;  ///< gate 所有者进程启动标识。
@@ -160,11 +159,10 @@ struct alignas(kCacheLineGuard) NamedControl {
   alignas(kCacheLineGuard) std::uint64_t global_sequence = 0;  ///< 全局单调序列号。
   alignas(kCacheLineGuard) std::uint32_t producer_slots = 0;  ///< 已占用的发布槽位图。
   alignas(kCacheLineGuard) std::uint32_t num_producers = 0;  ///< 预设 producer 总数。
-  alignas(kCacheLineGuard) std::uint32_t next_consumer = 0;  ///< 下一个待分配 consumer id。
-  alignas(kCacheLineGuard) std::uint32_t num_consumers = 0;  ///< 预设 consumer 总数。
-  alignas(kCacheLineGuard) std::array<NamedConsumerSlot, kMaxConsumers> consumers{};
+  alignas(kCacheLineGuard) std::uint32_t num_consumers = 0;  ///< 启用的订阅槽总数，含出站桥。
+  alignas(kCacheLineGuard) std::array<NamedConsumerSlot, kConsumerSlots> consumers{};
   // 各 consumer 的消费 sequence 槽。
-  alignas(kCacheLineGuard) std::array<NamedPositionSlot, kMaxConsumers> consumer_sequences{};
+  alignas(kCacheLineGuard) std::array<NamedPositionSlot, kConsumerSlots> consumer_sequences{};
   // 各 producer 的共享状态槽（含其 consumer 游标）。
   alignas(kCacheLineGuard) std::array<NamedProducerSlot, kMaxProducers> producers{};
 };
@@ -173,12 +171,7 @@ struct alignas(kCacheLineGuard) NamedControl {
 static_assert(sizeof(NamedPositionSlot) == 64);
 static_assert(sizeof(NamedConsumerSlot) == 64);
 static_assert(sizeof(NamedConsumerCursorSlot) == 64);
-static_assert(sizeof(NamedProducerSlot) == 2 * kCacheLineGuard + 64 * kMaxConsumers);
-static_assert(sizeof(NamedControl) <= kControlSize);
-// 协议 16 在控制段填充区增加 profile，控制段尺寸与
-// global_sequence 等热字段的偏移必须保持逐字节不变，避免引入任何布局效应。
-static_assert(sizeof(NamedControl) == 14'208);
-static_assert(offsetof(NamedControl, global_sequence) == 2 * kCacheLineGuard);
+static_assert(sizeof(NamedControl) == kControlSize);
 
 static_assert(alignof(NamedPositionSlot) == 64);
 static_assert(offsetof(NamedPositionSlot, value) == 0);
@@ -197,14 +190,14 @@ static_assert(offsetof(NamedConsumerCursorSlot, sequence) == 8);
 static_assert(offsetof(NamedConsumerCursorSlot, message_sequence) == 16);
 static_assert(offsetof(NamedConsumerCursorSlot, generation) == 24);
 
-static_assert(sizeof(NamedProducerSlot) == 768);
+static_assert(sizeof(NamedProducerSlot) == 896);
 static_assert(alignof(NamedProducerSlot) == 128);
 static_assert(offsetof(NamedProducerSlot, visible_producer_pos) == 0);
 static_assert(offsetof(NamedProducerSlot, local_sequence) == 8);
 static_assert(offsetof(NamedProducerSlot, reservation_position) == 16);
 static_assert(offsetof(NamedProducerSlot, reservation_sequence) == 24);
-static_assert(offsetof(NamedProducerSlot, reservation_message_sequence) == 48);
-static_assert(offsetof(NamedProducerSlot, hot_pad) == 56);
+static_assert(offsetof(NamedProducerSlot, reservation_message_sequence) == 32);
+static_assert(offsetof(NamedProducerSlot, hot_pad) == 40);
 static_assert(offsetof(NamedProducerSlot, producer_pid) == 128);
 static_assert(offsetof(NamedProducerSlot, producer_process_start) == 136);
 static_assert(offsetof(NamedProducerSlot, claim_active) == 144);
@@ -222,6 +215,7 @@ static_assert(offsetof(NamedControl, ready) == 32);
 static_assert(offsetof(NamedControl, wait_word) == 36);
 static_assert(offsetof(NamedControl, notification_enabled) == 40);
 static_assert(offsetof(NamedControl, publication_window) == 48);
+static_assert(offsetof(NamedControl, num_local_consumers) == 56);
 static_assert(offsetof(NamedControl, publication_window_messages) == 64);
 static_assert(offsetof(NamedControl, registration_gate) == 72);
 static_assert(offsetof(NamedControl, registration_gate_process_start) == 80);
@@ -234,17 +228,17 @@ static_assert(offsetof(NamedControl, pad) == 106);
 static_assert(offsetof(NamedControl, global_sequence) == 256);
 static_assert(offsetof(NamedControl, producer_slots) == 384);
 static_assert(offsetof(NamedControl, num_producers) == 512);
-static_assert(offsetof(NamedControl, next_consumer) == 640);
-static_assert(offsetof(NamedControl, num_consumers) == 768);
-static_assert(offsetof(NamedControl, consumers) == 896);
+static_assert(offsetof(NamedControl, num_consumers) == 640);
+static_assert(offsetof(NamedControl, consumers) == 768);
 static_assert(offsetof(NamedControl, consumer_sequences) == 1408);
-static_assert(offsetof(NamedControl, producers) == 1920);
+static_assert(offsetof(NamedControl, producers) == 2048);
 
 static_assert(kNamedMagic == 0x53414C43u);
-static_assert(kNamedVersion == 16);
+static_assert(kNamedVersion == 17);
 static_assert(kControlSize == 16'384);
 static_assert(kMaxProducers == 16);
-static_assert(kMaxConsumers == 8);
+static_assert(kMaxLocalConsumers == 8);
+static_assert(kConsumerSlots == 9);
 
 template <Mode M>
 inline constexpr bool kSingleProducer = M == Mode::FifoSpsc || M == Mode::FifoSpmc;
@@ -711,16 +705,17 @@ std::vector<typename SharedChannel<M>::ProducerSharedState> make_producer_states
     state.producer_process_start = &control.producers[producer_id].producer_process_start;
     if constexpr (M != Mode::FifoSpsc) state.consumers.resize(control.num_consumers);
     for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
+      auto& cursor = control.producers[producer_id].consumers[consumer_id];
+      auto& slot = control.consumers[consumer_id];
       state.consumers[consumer_id] = {
-          .position = &control.producers[producer_id].consumers[consumer_id].position,
-          .sequence = &control.producers[producer_id].consumers[consumer_id].sequence,
-          .message_sequence =
-              &control.producers[producer_id].consumers[consumer_id].message_sequence,
-          .process_id = &control.consumers[consumer_id].pid,
-          .process_start = &control.consumers[consumer_id].process_start,
-          .registration_state = &control.consumers[consumer_id].state,
-          .notification_ticket = &control.consumers[consumer_id].notification_ticket,
-          .cursor_generation = &control.producers[producer_id].consumers[consumer_id].generation,
+          .position = &cursor.position,
+          .sequence = &cursor.sequence,
+          .message_sequence = &cursor.message_sequence,
+          .process_id = &slot.pid,
+          .process_start = &slot.process_start,
+          .registration_state = &slot.state,
+          .notification_ticket = &slot.notification_ticket,
+          .cursor_generation = &cursor.generation,
       };
     }
     states.push_back(std::move(state));
@@ -836,7 +831,7 @@ class NamedChannelState {
       return 0;
     }
     std::uint32_t connected = 0;
-    for (std::uint32_t consumer_id = 0; consumer_id < control->num_consumers; ++consumer_id) {
+    for (std::uint32_t consumer_id = 0; consumer_id < control->num_local_consumers; ++consumer_id) {
       auto& slot = control->consumers[consumer_id];
       const auto state = std::atomic_ref<std::uint64_t>(slot.state).load(std::memory_order_acquire);
       if ((state & channel::consumer_registration::kPhaseMask) !=
@@ -907,9 +902,9 @@ class NamedChannelState {
 
     const auto pid = static_cast<std::uint32_t>(::getpid());
     const auto start = process_start_token(pid);
-    const bool reserved = control->reserved == kEgressReader;
-    const auto limit = control->num_consumers - (reserved && !egress ? 1u : 0u);
-    const auto first = reserved && egress ? limit - 1u : 0u;
+    const bool use_bridge_slot = egress && control->num_consumers > control->num_local_consumers;
+    const auto first = use_bridge_slot ? control->num_local_consumers : 0u;
+    const auto limit = use_bridge_slot ? control->num_consumers : control->num_local_consumers;
     for (std::uint32_t consumer_id = first; consumer_id < limit; ++consumer_id) {
       auto& slot = control->consumers[consumer_id];
       auto state = std::atomic_ref<std::uint64_t>(slot.state);
@@ -962,8 +957,8 @@ class NamedChannelState {
       }();
       for (std::uint32_t producer_id = 0; producer_id < control->num_producers; ++producer_id) {
         auto& producer = control->producers[producer_id];
-        const auto cursor_generation =
-            std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].generation);
+        auto& cursor = producer.consumers[consumer_id];
+        const auto cursor_generation = std::atomic_ref<std::uint64_t>(cursor.generation);
         cursor_generation.store(generation, std::memory_order_relaxed);
         const auto position = std::atomic_ref<std::uint64_t>(producer.reservation_position)
                                   .load(std::memory_order_acquire);
@@ -972,11 +967,11 @@ class NamedChannelState {
           sequence = std::atomic_ref<std::uint64_t>(producer.reservation_sequence)
                          .load(std::memory_order_relaxed);
         }
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].position)
+        std::atomic_ref<std::uint64_t>(cursor.position)
             .store(position, std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].sequence)
+        std::atomic_ref<std::uint64_t>(cursor.sequence)
             .store(sequence, std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(producer.consumers[consumer_id].message_sequence)
+        std::atomic_ref<std::uint64_t>(cursor.message_sequence)
             .store(std::atomic_ref<std::uint64_t>(producer.reservation_message_sequence)
                        .load(std::memory_order_relaxed),
                    std::memory_order_relaxed);
@@ -1182,7 +1177,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
   if (!shm_detail::valid_name(config.name) ||
       !is_valid_ring_capacity(capacity) || config.num_producers == 0 ||
       config.num_producers > kMaxProducers || config.num_consumers == 0 ||
-      config.num_consumers > kMaxConsumers || (!kFanout<M> && config.num_consumers != 1) ||
+      config.num_consumers > kMaxLocalConsumers || (!kFanout<M> && config.num_consumers != 1) ||
       (kSingleProducer<M> && config.num_producers != 1) ||
       !valid_frame_budget(capacity, window, config.profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
@@ -1242,8 +1237,8 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
     control->schema_version = schema.version;
     control->schema_flags = schema.typed ? 1u : 0u;
     control->num_producers = config.num_producers;
-    control->reserved = egress ? kEgressReader : 0;
-    control->num_consumers = egress ? std::max(2u, config.num_consumers) : config.num_consumers;
+    control->num_local_consumers = config.num_consumers;
+    control->num_consumers = config.num_consumers + (egress ? 1u : 0u);
     control->profile = config.profile;
     control->publication_window = window;
     if (config.profile == Profile::LowLatency) {
@@ -1304,11 +1299,11 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
   }
   if (control->mode != static_cast<std::uint32_t>(M) ||
       !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
-      control->num_producers > kMaxProducers || control->num_consumers == 0 ||
-      control->num_consumers > kMaxConsumers ||
-      (!kFanout<M> && control->num_consumers != (control->reserved == kEgressReader ? 2u : 1u)) ||
-      (kSingleProducer<M> && control->num_producers != 1) ||
-      (control->reserved != 0 && (control->reserved != kEgressReader || control->num_consumers < 2)) ||
+      control->num_producers > kMaxProducers || (kSingleProducer<M> && control->num_producers != 1) ||
+      control->num_local_consumers == 0 || control->num_local_consumers > kMaxLocalConsumers ||
+      (!kFanout<M> && control->num_local_consumers != 1) ||
+      control->num_consumers < control->num_local_consumers ||
+      control->num_consumers > control->num_local_consumers + 1u ||
       !valid_frame_budget(control->capacity, control->publication_window,
                           control->profile, schema.payload_size) ||
       !channel::hybrid_detail::sequence_low_window_fits(
@@ -1821,6 +1816,16 @@ Message Subscriber<M, RawPayloadSchema>::recv() noexcept {
     return {};
   }
   return endpoint_->rx.recv();
+}
+
+template <Mode M>
+Result<Message> Subscriber<M, RawPayloadSchema>::recv_until_error(
+    const std::atomic<Error>& error) noexcept {
+  if (!endpoint_) return detail::unexpected(Error::BadConfig);
+  auto message = endpoint_->rx.template recv_payload<false>(0, &error);
+  if (message.next_position != message.position) return message;
+  const auto reason = error.load(std::memory_order_acquire);
+  return detail::unexpected(reason == Error::Ok ? Error::BadConfig : reason);
 }
 
 template <Mode M>

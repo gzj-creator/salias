@@ -10,6 +10,9 @@
 #include <sys/ioctl.h>
 #if defined(__APPLE__)
 #include <sys/sockio.h>
+#include <sys/event.h>
+#elif defined(__linux__)
+#include <sys/epoll.h>
 #endif
 #include <unistd.h>
 #include <utility>
@@ -127,12 +130,71 @@ bool is_multicast_ipv4(const Ipv4Endpoint& ep) noexcept {
   return (host_ip & 0xF000'0000u) == 0xE000'0000u;  // 224.0.0.0/4
 }
 
+RxPollGroup::RxPollGroup(RxPollGroup&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+
+RxPollGroup::~RxPollGroup() noexcept {
+  if (fd_ >= 0) ::close(fd_);
+}
+
+Result<void> RxPollGroup::open(const UdpSocket& first, std::span<const UdpSocket> extra) noexcept {
+  if (fd_ >= 0) ::close(std::exchange(fd_, -1));
+  RxPollGroup candidate;
+#if defined(__linux__)
+  candidate.fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+  auto watch = [&candidate](int fd) {
+    epoll_event event{};
+    event.events = EPOLLIN;
+    event.data.fd = fd;
+    return ::epoll_ctl(candidate.fd_, EPOLL_CTL_ADD, fd, &event);
+  };
+#else
+  candidate.fd_ = ::kqueue();
+  if (candidate.fd_ >= 0 && ::fcntl(candidate.fd_, F_SETFD, FD_CLOEXEC) < 0) {
+    return salias::unexpected(Error::PlatformFail);
+  }
+  auto watch = [&candidate](int fd) {
+    struct kevent event{};
+    EV_SET(&event, fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
+    return ::kevent(candidate.fd_, &event, 1, nullptr, 0, nullptr);
+  };
+#endif
+  if (candidate.fd_ < 0 || watch(first.native_handle()) < 0) {
+    return salias::unexpected(Error::PlatformFail);
+  }
+  for (const auto& sock : extra) {
+    if (watch(sock.native_handle()) < 0) return salias::unexpected(Error::PlatformFail);
+  }
+  fd_ = std::exchange(candidate.fd_, -1);
+  return {};
+}
+
+// 外层 poll 只观察事件队列。清掉已排空的通知，仍有数据的分片由水平触发重新入队。
+void RxPollGroup::refresh() const noexcept {
+#if defined(__linux__)
+  epoll_event events[64];
+  (void)::epoll_wait(fd_, events, 64, 0);
+#else
+  struct kevent events[64];
+  const timespec now{};
+  (void)::kevent(fd_, nullptr, 0, events, 64, &now);
+#endif
+}
+
+UdpSocket::UdpSocket() noexcept {
+#if defined(__linux__)
+  for (std::size_t i = 0; i < receive_messages_.size(); ++i) {
+    auto& header = receive_messages_[i].msg_hdr;
+    header.msg_iov = &receive_iov_[i];
+    header.msg_iovlen = 1;
+  }
+#endif
+}
+
 UdpSocket::~UdpSocket() noexcept { close(); }
 
-UdpSocket::UdpSocket(UdpSocket&& other) noexcept
-    : fd_(std::exchange(other.fd_, -1)),
-      connected_(std::exchange(other.connected_, false)),
-      send_errno_(std::exchange(other.send_errno_, 0)) {}
+UdpSocket::UdpSocket(UdpSocket&& other) noexcept : UdpSocket() {
+  *this = std::move(other);
+}
 
 UdpSocket& UdpSocket::operator=(UdpSocket&& other) noexcept {
   if (this != &other) {
@@ -188,7 +250,6 @@ Result<UdpSocket> UdpSocket::open_multicast_tx(const EndpointAddress& local,
   (void)::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_LOOP, &loop_opt, sizeof(loop_opt));
 
   auto if_addr = parse_ipv4_addr(multicast_if);
-  if (if_addr && if_addr->s_addr == htonl(INADDR_ANY)) *if_addr = bind_ep->addr.sin_addr;
   if (!if_addr) {
     ::close(*fd);
     return salias::unexpected(Error::BadConfig);
@@ -238,18 +299,9 @@ Result<UdpSocket> UdpSocket::open_multicast_rx(const EndpointAddress& local_bind
     }
     mreq.imr_interface = *if_addr;
   }
-  if (mreq.imr_interface.s_addr == htonl(INADDR_ANY)) {
-    auto local = parse_ipv4_addr(local_bind.address);
-    if (local && !IN_MULTICAST(ntohl(local->s_addr))) mreq.imr_interface = *local;
-  }
-
   if (::setsockopt(*fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-    // macOS 无默认公网路由时回退绑定 127.0.0.1 环回接口加组，保证离线/单机环境 100% 可用
-    (void)::inet_pton(AF_INET, "127.0.0.1", &mreq.imr_interface);
-    if (::setsockopt(*fd, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq)) < 0) {
-      ::close(*fd);
-      return salias::unexpected(Error::PlatformFail);
-    }
+    ::close(*fd);
+    return salias::unexpected(Error::PlatformFail);
   }
   // 同步设置组播发送接口与环回，确保订阅者发出的组播 NAK 抑制包可触达同机/同网段兄弟订阅者
   const unsigned char loop_opt = 1u;
@@ -327,7 +379,6 @@ Result<std::uint16_t> UdpSocket::startup_mtu(const UdpConfig& cfg, bool sending,
                        (cfg.control_local.port != 0 || !cfg.control_local.address.empty());
   const auto& bound = control ? cfg.control_local.address : cfg.local.address;
   auto local = parse_ipv4_addr(multicast ? cfg.multicast_interface : bound);
-  if (multicast && local && local->s_addr == htonl(INADDR_ANY)) local = parse_ipv4_addr(bound);
   if (!local) return salias::unexpected(local.error());
   const bool wildcard = local->s_addr == htonl(INADDR_ANY);
   if (!sending || (multicast && !wildcard) || (!peer.valid_port() && peers.empty())) {
@@ -341,7 +392,7 @@ Result<std::uint16_t> UdpSocket::startup_mtu(const UdpConfig& cfg, bool sending,
     // 临时 UDP connect 只做路由选择，保留实际扇出 socket 的未连接状态。
     const auto targets = peers.empty() ? std::span(&peer, 1) : peers;
     for (const auto& target : targets) {
-      auto probe = open_unicast({bound, 0});
+      auto probe = open_unicast({multicast ? "0.0.0.0" : bound, 0});
       int mtu = 0;
       if (probe && probe->connect_peer(target)) mtu = route_mtu(probe->native_handle());
       if (!limit(mtu)) return salias::unexpected(Error::PlatformFail);
@@ -392,7 +443,7 @@ Result<std::size_t> UdpSocket::send_batch(std::span<OutgoingDatagram> specs) noe
   bool retried_refused = false;
   while (total_sent < specs.size()) {
     const std::size_t chunk = std::min<std::size_t>(kMaxMmsgBatch, specs.size() - total_sent);
-    auto& msgs = messages_;
+    auto& msgs = send_messages_;
     for (std::size_t i = 0; i < chunk; ++i) {
       auto& d = specs[total_sent + i];
       auto& hdr = msgs[i].msg_hdr;
@@ -442,13 +493,14 @@ Result<std::size_t> UdpSocket::send_batch(std::span<OutgoingDatagram> specs) noe
 #endif
 }
 
-Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets) noexcept {
+Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets,
+                                          bool* drained) noexcept {
   if (fd_ < 0) return salias::unexpected(Error::BadConfig);
   if (packets.empty()) return std::size_t{0};
 
 #if defined(__linux__)
   const std::size_t chunk = std::min<std::size_t>(kMaxMmsgBatch, packets.size());
-  auto& msgs = messages_;
+  auto& msgs = receive_messages_;
   auto& iovs = receive_iov_;
   for (std::size_t i = 0; i < chunk; ++i) {
     iovs[i].iov_base = packets[i].buffer;
@@ -456,13 +508,12 @@ Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets) n
     msgs[i].msg_hdr.msg_flags = 0;
     msgs[i].msg_hdr.msg_name = &packets[i].sender.addr;
     msgs[i].msg_hdr.msg_namelen = sizeof(sockaddr_in);
-    msgs[i].msg_hdr.msg_iov = &iovs[i];
-    msgs[i].msg_hdr.msg_iovlen = 1;
   }
   for (;;) {
     const int rc = ::recvmmsg(fd_, msgs.data(), static_cast<unsigned int>(chunk), MSG_DONTWAIT,
                               nullptr);
     if (rc >= 0) {
+      if (drained && rc > 0) *drained = true;
       std::size_t count = 0;
       for (std::size_t i = 0; i < static_cast<std::size_t>(rc); ++i) {
         if (msgs[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
@@ -491,6 +542,7 @@ Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets) n
 
     const ssize_t n = ::recvmsg(fd_, &msg, MSG_DONTWAIT);
     if (n >= 0) {
+      if (drained) *drained = true;
       if (msg.msg_flags & MSG_TRUNC) continue;
       pkt.size = static_cast<std::size_t>(n);
       ++count;

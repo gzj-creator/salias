@@ -61,7 +61,7 @@ struct IncomingDatagram {
 
 class UdpSocket {
  public:
-  UdpSocket() noexcept = default;
+  UdpSocket() noexcept;
   ~UdpSocket() noexcept;
 
   UdpSocket(UdpSocket&& other) noexcept;
@@ -89,8 +89,9 @@ class UdpSocket {
   /// 批量发送最多 specs.size() 个报文，返回成功送入内核套接字缓冲区的报文个数。
   Result<std::size_t> send_batch(std::span<OutgoingDatagram> specs) noexcept;
 
-  /// 批量非阻塞收取最多 packets.size() 个报文，返回实际收取的报文个数（无可读包返回 0）。
-  Result<std::size_t> recv_batch(std::span<IncomingDatagram> packets) noexcept;
+  /// 返回完整报文数。只要取走过报文（含截断包），就将跨分片累计标志 drained 置为 true。
+  Result<std::size_t> recv_batch(std::span<IncomingDatagram> packets,
+                                 bool* drained = nullptr) noexcept;
 
   [[nodiscard]] int native_handle() const noexcept { return fd_; }
   [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
@@ -104,17 +105,34 @@ class UdpSocket {
   void close() noexcept;
 
  private:
-  explicit UdpSocket(int fd) noexcept : fd_(fd) {}
+  explicit UdpSocket(int fd) noexcept : UdpSocket() { fd_ = fd; }
 
 #if defined(__linux__)
-  // 收发串行使用同一 socket。输入字段逐条重填，内核负责写回 msg_len。
+  // sendmmsg 改写 iovec 指针，接收描述符独立绑定到本对象的 iovec。
   static constexpr std::size_t kMaxMmsgBatch = 64;
-  std::array<mmsghdr, kMaxMmsgBatch> messages_{};
+  std::array<mmsghdr, kMaxMmsgBatch> send_messages_{};
+  std::array<mmsghdr, kMaxMmsgBatch> receive_messages_{};
   std::array<iovec, kMaxMmsgBatch> receive_iov_{};
 #endif
   int fd_ = -1;
   bool connected_ = false;
   int send_errno_ = 0;
+};
+
+// 多分片接收时提供一个可读事件句柄，单套接字路径不创建事件队列。
+class RxPollGroup {
+ public:
+  RxPollGroup() noexcept = default;
+  ~RxPollGroup() noexcept;
+  RxPollGroup(RxPollGroup&& other) noexcept;
+  RxPollGroup(const RxPollGroup&) = delete;
+  RxPollGroup& operator=(const RxPollGroup&) = delete;
+  Result<void> open(const UdpSocket& first, std::span<const UdpSocket> extra) noexcept;
+  void refresh() const noexcept;
+  [[nodiscard]] int native_handle() const noexcept { return fd_; }
+
+ private:
+  int fd_ = -1;
 };
 
 }  // namespace salias::udp

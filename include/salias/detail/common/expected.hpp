@@ -488,7 +488,7 @@ class Expected {
   }
 
   template <class T2>
-    requires (!IsUnexpected<T2>::value)
+    requires (!IsUnexpected<T2>::value && !IsExpected<std::remove_cvref_t<T2>>::value)
   friend constexpr bool operator==(const Expected& lhs, const T2& rhs) {
     return lhs.has_val_ && static_cast<bool>(lhs.storage_.val_ == rhs);
   }

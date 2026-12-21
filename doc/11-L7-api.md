@@ -7,7 +7,7 @@
 
 | 类型 | 创建 | 连接时核对 |
 |---|---|---|
-| `Channel<Mode, Schema>` | `create({.name = "orders"})` | v16、模式、类型、容量、窗口、发布协议 |
+| `Channel<Mode, Schema>` | `create({.name = "orders"})` | v17、模式、类型、容量、窗口、发布协议 |
 | `FixedChannel<Topology, Schema, Slots, Producers, Consumers>` | `create("ticks")`，可传第二个参数 `HugePage` | 固定控制段 v1、槽布局、参与者数量、类型 |
 | `LatestChannel<LatestTopology, Schema, Capacity, Producers>` | `create("recent")`，可传 `HugePage` | Latest v1、拓扑、类型、容量、发布者数 |
 
@@ -39,7 +39,11 @@
 `Channel` 和 `FixedChannel` 的最后一个模板参数可选 `Transport::Udp` 或 `Transport::Both`。
 UDP 接收端用 `create(UdpConfig)`，发送端用 `connect(UdpConfig)`，两端的 `channel_id`
 相同且非零。发布端持有发送引擎需要的通道状态，可在创建它的 UDP 通道句柄销毁后继续使用。
-同一发布端及其副本须串行驱动。`wait_ready(timeout)` 采用调用方传入的超时。
+同一 UDP 端点及其副本须串行驱动。变长发布端副本共享刷新策略，订阅端副本共享轮询游标。
+最后一个副本销毁后可重新申请该槽。重开发布端会建立新会话，接收方检测到同一 IP 上
+来自新端口的有效新会话 HELLO 时也会报告 `SessionLost`。`wait_ready(timeout)` 使用调用方传入的超时。
+开启 `port_sharding` 且有多个接收队列时，接收端 `native_handle()` 聚合全部分片的可读事件。
+用 `poll` 等待该句柄，再调用 `progress()` 或接收接口处理数据。
 纯 UDP 的 `OrderedMpsc` 和 `OrderedMpmc` 配置多个写者时返回 `BadConfig`。
 需要本机多个写者共享全局顺序时，可在具名 SHM 中排序，再通过一个 Both 出站桥转发。
 
@@ -50,6 +54,7 @@ UDP 的变长和定长发布者在 `Profile::Throughput` 下默认合包。`send
 多生产者的 `connected_consumer_count()` 返回各发送流活跃计数的最大值，静态预注册目标
 也计入其中。它不能表示所有生产者均已完成握手，需分别确认发布端就绪。
 
+UDP 变长帧通过双映射连续跨越环尾，收发端只处理数据帧和可选的 TTL。
 纯 UDP 和 `LocalPriority` 的变长发送环在握手前最多允许 4 KiB 在途数据，包含帧头、TTL 和对齐。
 纯 UDP 超过该预算时返回 `BackPressured`，收到 READY 后可重试。单帧超过本地环或已确认的
 远端窗口时返回 `MessageTooLarge`。静态多单播收到所有目标的 READY 后按最小窗口发布。
@@ -62,17 +67,19 @@ UDP 的变长和定长发布者在 `Profile::Throughput` 下默认合包。`send
 指定 `96..9216` 可进一步限制包长。定长对象须能整条放入一个数据包，否则返回 `BadConfig`。
 UDP 端点、Both 通道及独立桥提供 `effective_mtu_bytes()`，单位为 UDP 载荷字节。
 
-多单播取各配置目标的最小预算。组播优先按 `multicast_interface` 选取接口，未指定时
-按绑定地址探测，发送端绑定通配地址时再探测路由。
-组播发送端默认绑定 `local`，显式设置 `control_local` 时使用该地址。`local_endpoint()` 返回
-主套接字实际绑定的地址和端口。组播发送端在空闲时也需要驱动 `progress()`，以便定期发送 HELLO。
+多单播取各配置目标的最小预算。`multicast_interface` 为空时，组播加组和发送使用系统默认接口，
+发送端按路由探测包长，默认回环绑定地址自动换为通配地址。本机组播可显式设为 `127.0.0.1`。
+组播发布者 0 使用 `control_local` 指定的控制口，省略时使用 `local`，其余发布者使用临时端口。
+`local_endpoint()` 返回 `create` 的主接收地址或 `connect` 的主发送地址。
+组播发送端在空闲时也需要驱动 `progress()`，以便定期发送 HELLO。
 新订阅者从 HELLO 指定的整帧边界加入，已有订阅者保留各自的读取位置。
 通配监听且无法确定入接口时，自动接收预算为 9,216 B。自动发送需要可确定的出口，
 查询失败返回 `PlatformFail`，缺少目标且绑定通配地址时返回 `BadConfig`。
 系统查询只能反映本机已知的路由信息，跨隧道或混合 MTU 网络可显式填写共同上限。
 
 `Both` 用 `create(BothConfig)` 创建具名共享内存。`ingress = false` 表示从 SHM 转到 UDP，
-`true` 表示从 UDP 写入 SHM。`Inline` 由一个执行线程调用 `progress()`。
+`true` 表示从 UDP 写入 SHM。`Inline` 允许独立端点并发请求 `progress()`。
+同一桥接器串行处理显式和隐式步进，忙时并发请求跳过本次步进，订阅者仍可读取 SHM。
 `DedicatedThread` 由后台线程推进，此时通道及独立桥的 `progress()` 返回 `false`，
 `next_timeout()` 返回 `0ns`。`ExternalBridge` 的业务进程只创建 SHM，桥接进程调用
 `UdpEgressBridge::attach` 或 `UdpIngressBridge::attach`。使用专用线程时，业务端须持有
@@ -83,13 +90,16 @@ Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停
 `ExternalBridge` 的业务侧没有网络引擎，查询状态返回 `BadConfig`，包长返回 0，
 请在独立桥上查询。入站桥收到首个兼容的 HELLO 后就绪。
 
-通用 `Both` 出站保留最后一个订阅槽，槽总数至少为 2。`FifoSpsc`、`FifoMpsc` 和
+通用 `Both` 出站额外预留一个桥接槽。`shm.num_consumers` 指本机业务订阅槽数，
+`Both` 及连接同一段的 IPC 通道用 `connected_consumer_count()` 统计本机业务订阅者。`FifoSpsc`、`FifoMpsc` 和
 `OrderedMpsc` 仍按原模式连接，可同时使用一个本机订阅者和一个出站桥。独立出站桥挂载到
 普通 IPC 时仍使用普通订阅槽。出站桥直接从 SHM 借用消息，复制到独立的 UDP 重传环后按批归还。
-`Inline` 入站的 `recv()` 和 `recv_copy()` 会驱动桥并等待网络输入，桥失败时前者返回
-空消息，后者返回错误。同一桥的显式和隐式步进均由一个线程负责。
+通用 `Both` 入站的 `recv()` 和 `recv_copy()` 在 `Inline` 下会驱动桥并等待网络输入。
+`Inline` 和 `DedicatedThread` 的入站桥失败后，阻塞接收会先交付 SHM 中可读的消息，
+随后 `recv()` 返回空消息，`recv_copy()` 返回桥接错误。
 
-固定槽 `Both` 出站占用最后一个消费者，入站占用生产者 0。通过 `Both` 或 `Ipc::connect`
+固定槽 `Both` 出站占用最后一个消费者，入站占用生产者 0。入站按 `udp.num_producers`
+为各远端写者建立独立接收环，轮询转发并保持各写者内部顺序。通过 `Both` 或 `Ipc::connect`
 打开这些索引会返回 `NoSubscriberSlots` 或 `NoPublisherSlots`。要同时本机和远端消费，
 请使用至少两个消费者的 SPMC 或 MPMC。固定槽 `ExternalBridge` 返回 `BadConfig`。
 后台等待策略 `IoWaitPolicy::Sleep` 在短暂自旋后休眠 200 µs，旧名称 `Futex` 仍可用。

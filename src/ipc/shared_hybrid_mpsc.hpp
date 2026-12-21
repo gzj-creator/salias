@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "salias/detail/common/channel_error.hpp"
+#include "salias/error.hpp"
 #include "ipc/hybrid_detail.hpp"
 #include "salias/detail/common/channel_message.hpp"
 #include "common/frame/codec.hpp"
@@ -1256,7 +1257,8 @@ class SharedHybridMpscChannel {
     }
 
     template <bool FixedPayloadSize>
-    salias::Message recv_payload(std::uint32_t fixed_payload_size) noexcept {
+    salias::Message recv_payload(std::uint32_t fixed_payload_size,
+                                 const std::atomic<Error>* terminal = nullptr) noexcept {
       std::uint32_t spin_attempts = 0;
       for (;;) {
         if (channel_ == nullptr) {
@@ -1298,10 +1300,13 @@ class SharedHybridMpscChannel {
           expected = std::atomic_ref<std::uint32_t>(*channel_->control_.wait_word)
                          .load(std::memory_order_acquire);
         }
+        // 在最后一次扫描前读取桥状态，优先交付已写入的消息。等待策略最多 1 ms 后复查。
+        const bool stopped = terminal && terminal->load(std::memory_order_acquire) != Error::Ok;
         if (auto message = try_recv_payload<FixedPayloadSize>(fixed_payload_size);
             message.has_value()) {
           return *message;
         }
+        if (stopped) return {};
 
         if (channel_->control_.wait_word == nullptr) {
           wait::cpu_relax();

@@ -273,6 +273,8 @@ class UdpFixedRxRing {
     return storage_ + ((consumed_head_ & kMask) * PayloadSize);
   }
 
+  void cancel_read() noexcept { reading_ = false; }
+
   void release_slot() noexcept {
     if (reading_) {
       reading_ = false;

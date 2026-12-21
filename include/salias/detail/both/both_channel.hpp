@@ -47,7 +47,12 @@ struct BothVarChannelState {
         drive_mode(mode),
         ingress(is_ingress) {}
 
-  ~BothVarChannelState() noexcept { pump.stop(); }
+  ~BothVarChannelState() noexcept {
+    pump.stop();
+    if (ingress && drive_mode == BothDriveMode::DedicatedThread && engine) {
+      engine->finish_ingress();
+    }
+  }
 };
 
 template <Mode M, class Schema>
@@ -112,14 +117,9 @@ Result<std::shared_ptr<BothVarChannelState<M, Schema>>> create_both_var_channel(
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. Channel<M, Schema, Transport::Both>
 // ─────────────────────────────────────────────────────────────────────────────
-namespace detail::both {
-template <class Schema> struct ChannelTypes { using T = typename Schema::message_type; };
-template <> struct ChannelTypes<RawPayloadSchema> {};
-}
-
 template <Mode M, class Schema>
   requires (std::same_as<Schema, RawPayloadSchema> || detail::WireSchema<Schema>)
-class Channel<M, Schema, Transport::Both> : public detail::both::ChannelTypes<Schema> {
+class Channel<M, Schema, Transport::Both> : public detail::ChannelTypes<Schema> {
  public:
   static Result<Channel> create(const BothConfig& config) {
     auto st = detail::both::create_both_var_channel<M, Schema>(config);
@@ -143,9 +143,9 @@ class Channel<M, Schema, Transport::Both> : public detail::both::ChannelTypes<Sc
     if (!state_) return unexpected(Error::BadConfig);
     auto s = state_->shm_channel.subscriber();
     if (!s) return unexpected(s.error());
+    const bool background = state_->ingress && state_->drive_mode == BothDriveMode::DedicatedThread;
     return Subscriber<M, Schema, Transport::Both>(
-        std::move(*s), state_->inline_engine(),
-        state_->ingress && state_->drive_mode == BothDriveMode::Inline);
+        std::move(*s), state_->inline_engine(), state_->ingress, background ? state_->engine : nullptr);
   }
 
   [[nodiscard]] Result<bool> bridge_status() const noexcept {

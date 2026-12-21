@@ -194,6 +194,14 @@ class Subscriber<M, RawPayloadSchema> {
 
   Result<std::optional<Message>> try_recv_checked_fixed(std::uint32_t payload_size) noexcept;
   Message recv_fixed(std::uint32_t payload_size) noexcept;
+  Result<Message> recv_until_error(const std::atomic<Error>& error) noexcept;
+
+  template <detail::WireMessage T>
+  Result<T> copy_until_error(const std::atomic<Error>& error) noexcept {
+    auto message = recv_until_error(error);
+    if (!message) return unexpected(message.error());
+    return copy_received<T>(*message);
+  }
 
   // 端点及其副本共用 Rx 的本地游标。晚加入且前方仍有提交缺口时交给 Rx 校验。
   struct PollLane {
@@ -279,6 +287,7 @@ class Subscriber<M, Schema> {
   std::uint64_t expired_messages() const noexcept { return subscriber_.expired_messages(); }
 
  private:
+  template <Mode, class, Transport> friend class Subscriber;
   friend struct detail::both::EgressAccess;
   template <Mode, class> friend class detail::both::VarEgressEngine;
   explicit Subscriber(Subscriber<M, RawPayloadSchema> subscriber) noexcept

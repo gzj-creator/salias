@@ -276,7 +276,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/message.hpp",
-        "line": 129,
+        "line": 140,
         "declaration": "struct Schema final {"
       },
       "replacement": "salias::Schema<T, Id, Version> (self)",
@@ -1362,7 +1362,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "Both channels expose bridge_status() and effective_mtu_bytes(). Strict egress waits for compatible receivers."
+      "notes": "Generic Both egress reserves an additional slot. Blocking ingress receives observe terminal bridge errors. Fixed ingress accepts one lane per UDP producer."
     },
     {
       "name": "salias::BadExpectedAccess",
@@ -1424,7 +1424,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 549,
+        "line": 584,
         "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpEgressBridge (self)",
@@ -1442,7 +1442,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 586,
+        "line": 621,
         "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpIngressBridge (self)",
@@ -1505,5 +1505,5 @@
     "note": "Downstream source usage was not collected by decision; no external usage or migration-cost claim is made. Owner approval for removal is recorded separately in removal_metadata.",
     "evidence": "doc/api/channel-api-downstream-evidence.md"
   },
-  "wire_protocol_version": 16
+  "wire_protocol_version": 17
 }

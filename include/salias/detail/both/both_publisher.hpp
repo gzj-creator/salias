@@ -20,17 +20,32 @@
 
 namespace salias::detail::both {
 
-// 只有驱动线程写入状态，业务线程通过原子快照查询握手结果和终止错误。
+// 多个本机端点可以同时请求步进，只有取得执行权的线程访问网络状态机。
 class BridgeState {
  public:
   virtual ~BridgeState() = default;
-  virtual bool step() noexcept = 0;
+  bool step() noexcept {
+    if (busy_.test_and_set(std::memory_order_acquire)) return false;
+    const bool work = drive();
+    busy_.clear(std::memory_order_release);
+    return work;
+  }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    if (busy_.test_and_set(std::memory_order_acquire)) return {};
+    const auto timeout = timeout_impl();
+    busy_.clear(std::memory_order_release);
+    return timeout;
+  }
+  const std::atomic<Error>& terminal_error() const noexcept { return error_; }
+  // 后台线程已经退出。仍持有订阅端的调用方可以排空 SHM 并结束等待。
+  void finish_ingress() noexcept {
+    if (!failed()) fail(Error::SessionLost);
+  }
   virtual int native_handle() const noexcept = 0;
-  virtual std::chrono::nanoseconds next_timeout() const noexcept = 0;
   virtual EndpointAddress local_endpoint() const noexcept = 0;
   virtual std::uint16_t effective_mtu_bytes() const noexcept = 0;
 
-  // Inline 阻塞接收也要驱动网络。短等待后复查其他分片和 SHM 背压。
+  // Inline 阻塞接收也要驱动网络。短等待后复查 SHM 背压。
   void wait_input() const noexcept;
   [[nodiscard]] Result<bool> bridge_status() const noexcept {
     const Error error = error_.load(std::memory_order_acquire);
@@ -68,11 +83,11 @@ class BridgeState {
     return ready || !strict_;
   }
   // 返回 true 才能释放源消息。严格模式只有临时背压可在下一轮重试。
-  bool finish_frame(Error error) noexcept {
+  bool finish_frame(Error error, std::size_t count = 1) noexcept {
     if (error == Error::Ok) {
-      forwarded_.fetch_add(1, std::memory_order_relaxed);
+      forwarded_.fetch_add(count, std::memory_order_relaxed);
     } else if (!strict_) {
-      dropped_remote_.fetch_add(1, std::memory_order_relaxed);
+      dropped_remote_.fetch_add(count, std::memory_order_relaxed);
     } else if (error == Error::BackPressured) {
       return false;
     } else {
@@ -82,6 +97,9 @@ class BridgeState {
   }
 
  private:
+  virtual bool drive() noexcept = 0;
+  virtual std::chrono::nanoseconds timeout_impl() const noexcept = 0;
+  mutable std::atomic_flag busy_{};
   bool strict_;
   bool drain_local_;
   std::atomic<bool> ready_{false};

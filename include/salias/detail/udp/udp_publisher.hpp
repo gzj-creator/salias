@@ -70,11 +70,13 @@ inline constexpr Error map_udp_ring_error(ring::FastRingError err) noexcept {
 // 由 src/udp/udp_channel.cpp 实现的底层非阻塞钩子（严禁暴露 OS Socket 类型）
 std::uint64_t udp_monotonic_now_ns() noexcept;
 
+enum class ControlPoll { Always, Automatic, AlreadyPolled };
+
 struct VarTxBinding {
   std::shared_ptr<UdpVarTxImpl> handle{};
   UdpVarTxRing* ring = nullptr;
   std::size_t max_payload_bytes = 1448;
-  Profile profile = Profile::Throughput;
+  bool* auto_flush = nullptr;
 };
 
 Result<std::size_t> normalize_ring_bytes(std::size_t requested) noexcept;
@@ -89,7 +91,8 @@ std::uint32_t var_udp_connected_consumers(const UdpVarChannelImpl* ch) noexcept;
 Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelImpl>& ch,
                                             std::size_t producer_index,
                                             std::size_t required_frame_bytes = 0) noexcept;
-Result<void> step_var_udp_tx(UdpVarTxImpl* tx, bool flush_now, bool automatic = false) noexcept;
+Result<void> step_var_udp_tx(UdpVarTxImpl* tx, bool flush_now,
+                              ControlPoll poll = ControlPoll::Always) noexcept;
 bool var_udp_tx_ready(const UdpVarTxImpl* tx) noexcept;
 std::uint16_t var_udp_tx_mtu(const UdpVarTxImpl* tx) noexcept;
 Error var_udp_tx_sticky_error(const UdpVarTxImpl* tx) noexcept;
@@ -158,7 +161,8 @@ Result<std::shared_ptr<UdpFixedTxImpl>> open_fixed_udp_publisher(
     FixedTxRingOps ring_ops, bool strict_bridge) noexcept;
 Profile fixed_udp_profile(const UdpFixedChannelImpl* ch) noexcept;
 std::size_t fixed_udp_tx_payload(const UdpFixedTxImpl* tx) noexcept;
-Result<void> step_fixed_udp_tx(UdpFixedTxImpl* tx, bool flush_now, bool automatic = false) noexcept;
+Result<void> step_fixed_udp_tx(UdpFixedTxImpl* tx, bool flush_now,
+                              ControlPoll poll = ControlPoll::Always) noexcept;
 bool fixed_udp_tx_ready(const UdpFixedTxImpl* tx) noexcept;
 std::uint16_t fixed_udp_tx_mtu(const UdpFixedTxImpl* tx) noexcept;
 Error fixed_udp_tx_sticky_error(const UdpFixedTxImpl* tx) noexcept;
@@ -290,8 +294,8 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     }
     claim.mark_committed();
 
-    if (auto_flush_ || ring_->unsent_bytes() >= max_payload_bytes_) {
-      return detail::udp::step_var_udp_tx(tx_.get(), true, true);
+    if (*auto_flush_ || ring_->unsent_bytes() >= max_payload_bytes_) {
+      return detail::udp::step_var_udp_tx(tx_.get(), true, detail::udp::ControlPoll::Automatic);
     }
     return {};
   }
@@ -349,8 +353,10 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   }
 
   /// Throughput 默认合包，批末须调用 progress()。LowLatency 默认逐条刷新。
-  void set_auto_flush(bool enabled) noexcept { auto_flush_ = enabled; }
-  [[nodiscard]] bool auto_flush() const noexcept { return auto_flush_; }
+  void set_auto_flush(bool enabled) noexcept {
+    if (tx_) *auto_flush_ = enabled;
+  }
+  [[nodiscard]] bool auto_flush() const noexcept { return tx_ && *auto_flush_; }
 
   [[nodiscard]] int native_handle() const noexcept {
     return tx_ ? detail::udp::var_udp_tx_native_handle(tx_.get()) : -1;
@@ -370,7 +376,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
       : tx_(std::move(binding.handle)),
         ring_(binding.ring),
         max_payload_bytes_(binding.max_payload_bytes),
-        auto_flush_(binding.profile == Profile::LowLatency) {}
+        auto_flush_(binding.auto_flush) {}
 
   Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
                                       std::optional<std::uint64_t> rel_ttl_ns) noexcept {
@@ -402,7 +408,8 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
       ++count;
     }
 
-    if (auto flushed = detail::udp::step_var_udp_tx(tx_.get(), true); !flushed && count == 0) {
+    auto flushed = detail::udp::step_var_udp_tx(tx_.get(), true, detail::udp::ControlPoll::AlreadyPolled);
+    if (!flushed && count == 0) {
       return unexpected(flushed.error());
     }
     return count;
@@ -411,7 +418,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   std::shared_ptr<detail::udp::UdpVarTxImpl> tx_{};
   detail::udp::UdpVarTxRing* ring_ = nullptr;
   std::size_t max_payload_bytes_ = 1448;
-  bool auto_flush_ = false;
+  bool* auto_flush_ = nullptr;
 
   template <Mode, class, Transport>
   friend class Channel;

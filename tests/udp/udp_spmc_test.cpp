@@ -195,7 +195,9 @@ TEST(UdpSpmcTest, MulticastPublisherReportsItsBoundSocket) {
     EXPECT_EQ(endpoint.address, ::inet_ntoa(actual.sin_addr));
     EXPECT_EQ(endpoint.port, ntohs(actual.sin_port));
     EXPECT_NE(endpoint.port, 0u);
-    if (expected.port) EXPECT_EQ(endpoint.port, expected.port);
+    if (expected.port) {
+      EXPECT_EQ(endpoint.port, expected.port);
+    }
   };
   check(Raw::connect(cfg).value(), cfg.local);
   check(Fixed::connect(cfg).value(), cfg.local);

@@ -46,7 +46,7 @@ void expect_control_image(salias::Config config) {
   ControlImage expected{};
   // create writes these fields after value-initializing the control segment.
   write_field(expected, 0, std::uint32_t{0x53414C43});
-  write_field(expected, 4, std::uint32_t{16});
+  write_field(expected, 4, std::uint32_t{17});
   write_field(expected, 8, static_cast<std::uint32_t>(Mode));
   write_field(expected, 12, std::uint32_t{0});  // Ordinary POSIX shm backend.
   write_field(expected, 16, static_cast<std::uint64_t>(config.capacity));
@@ -56,6 +56,7 @@ void expect_control_image(salias::Config config) {
       config.profile == salias::Profile::LowLatency ? std::min<std::size_t>(256 * 1024, config.capacity - 8)
                                                     : config.capacity;
   write_field(expected, 48, static_cast<std::uint64_t>(window));
+  write_field(expected, 56, config.num_consumers);
   write_field(expected, 64, static_cast<std::uint64_t>(config.publication_window_messages));
   write_field(expected, 88, std::uint64_t{0});  // Raw schema id.
   write_field(expected, 96, std::uint32_t{0});  // Raw schema version.
@@ -64,7 +65,7 @@ void expect_control_image(salias::Config config) {
               static_cast<std::uint8_t>(salias::platform::fence::select_channel_protocol()));
   write_field(expected, 105, static_cast<std::uint8_t>(config.profile));
   write_field(expected, 512, config.num_producers);
-  write_field(expected, 768, config.num_consumers);
+  write_field(expected, 640, config.num_consumers);
 
   const auto name = control_name(config.name);
   const int descriptor = ::shm_open(name.c_str(), O_RDONLY, 0);
@@ -83,7 +84,7 @@ void expect_control_image(salias::Config config) {
   }
 }
 
-TEST(NamedControlImageTest, FifoMpscStartsWithV16Defaults) {
+TEST(NamedControlImageTest, FifoMpscStartsWithV17Defaults) {
   expect_control_image<salias::Mode::FifoMpsc>(salias::Config{
       .name = "named-image-mpsc-" + std::to_string(::getpid()),
       .capacity = 16384,
@@ -92,7 +93,7 @@ TEST(NamedControlImageTest, FifoMpscStartsWithV16Defaults) {
   });
 }
 
-TEST(NamedControlImageTest, FifoMpmcStartsWithV16Defaults) {
+TEST(NamedControlImageTest, FifoMpmcStartsWithV17Defaults) {
   expect_control_image<salias::Mode::FifoMpmc>(salias::Config{
       .name = "named-image-mpmc-" + std::to_string(::getpid()),
       .capacity = 32768,

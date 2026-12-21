@@ -8,7 +8,7 @@
  *          2. fork 后子进程重新创建 Publisher 仍能正常发布（membarrier 注册状态随 mm 继承）。
  *          3. 故障注入：heavy fence 失败时注册必须失败且不损坏消息；
  *             发布端注册失败时退回 seq_cst 且照常发布。
- *          4. 协议边界：v15 控制段与未知协议值都必须被连接端拒绝；
+ *          4. 协议边界：v15、v16 控制段与未知协议值都必须被连接端拒绝；
  *             注销路径在 heavy fence 失败时 fail closed（不清理槽位）。
  *          线程/进程模型：所有子进程一律 _exit()，避免继承来的 Channel 句柄在子进程里
  *          析构并 unlink 父进程仍在使用的共享段。
@@ -494,7 +494,7 @@ TEST(AsymmetricFenceFaultTest, ReleaseFailureKeepsRegistration) {
   EXPECT_EQ(blocked.error(), salias::Error::NoSubscriberSlots);
 }
 
-/// @brief 版本与协议边界：v15 控制段、未知协议值都必须拒绝连接。
+/// @brief 版本与协议边界：v15、v16 控制段、未知协议值都必须拒绝连接。
 TEST(AsymmetricFenceProtocolTest, RejectsLegacyVersionAndUnknownProtocol) {
   salias::Config config;
   config.name = unique_name("protocol");
@@ -505,11 +505,13 @@ TEST(AsymmetricFenceProtocolTest, RejectsLegacyVersionAndUnknownProtocol) {
   ASSERT_TRUE(created.has_value());
 
   const std::string name = config.name;
-  ASSERT_TRUE(patch_control_byte(name, kVersionOffset, 15));
-  auto legacy = salias::Channel<salias::Mode::FifoMpsc>::connect(name);
-  ASSERT_FALSE(legacy.has_value());
-  EXPECT_EQ(legacy.error(), salias::Error::VersionMismatch);
-  ASSERT_TRUE(patch_control_byte(name, kVersionOffset, 16));
+  for (const auto version : {15, 16}) {
+    ASSERT_TRUE(patch_control_byte(name, kVersionOffset, version));
+    auto legacy = salias::Channel<salias::Mode::FifoMpsc>::connect(name);
+    ASSERT_FALSE(legacy.has_value());
+    EXPECT_EQ(legacy.error(), salias::Error::VersionMismatch);
+  }
+  ASSERT_TRUE(patch_control_byte(name, kVersionOffset, 17));
 
   ASSERT_TRUE(patch_control_byte(name, kClaimFenceProtocolOffset, 2));
   auto unknown = salias::Channel<salias::Mode::FifoMpsc>::connect(name);

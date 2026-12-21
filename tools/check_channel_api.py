@@ -470,7 +470,7 @@ def validate_docs(by_name: dict[str, dict]) -> None:
         fail("missing mcpp instructions")
     for name in (*REMOVED_ALIAS_NAMES, *REMOVED_PUBLIC_HEADERS, "import salias.extras;",
                  "Channel<salias::Mode::LatestMpmc>", "try_subscriber", "offer_batch",
-                 "poll<", "Config::mode", "v15", "v16"):
+                 "poll<", "Config::mode", "v15", "v16", f"v{current_wire_version()}"):
         if name not in migration:
             fail(f"missing migration entry: {name}")
     for name in by_name:

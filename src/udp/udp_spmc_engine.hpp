@@ -286,10 +286,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
                 std::uint64_t required_units)
       : UdpTxDataPlane(cfg, schema, wire_family_mode, is_fixed, unit_bytes, ring_capacity_units,
                        std::move(sock), producer_id, active_consumer_counter, required_units),
-        slow_timeout_ns_(cfg.slow_consumer_timeout.count() > 0
-                             ? static_cast<std::uint64_t>(cfg.slow_consumer_timeout.count()) *
-                                   1'000'000ull
-                             : 0ull),
+        slow_timeout_ns_(timeout_ns(cfg.slow_consumer_timeout)),
         consumers_(cfg.num_consumers) {
     if (cfg.fanout == UdpFanout::Multicast) {
       sink_.configure_multicast(group_or_peer_ep);
@@ -317,9 +314,10 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     }
   }
 
-  Result<void> step(bool flush_data, bool automatic = false) noexcept {
+  Result<void> step(bool flush_data,
+                    detail::udp::ControlPoll poll = detail::udp::ControlPoll::Always) noexcept {
     if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
-    auto result = drive(flush_data, automatic);
+    auto result = drive(flush_data, poll);
     // 批量发送可在完整前缀之后失败，先推进该前缀，再报告错误。重传也走同一个 socket。
     if (sock_.send_errno()) sticky_error_ = Error::PlatformFail;
     if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
@@ -327,13 +325,14 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
   }
 
  private:
-  Result<void> drive(bool flush_data, bool automatic) noexcept {
+  Result<void> drive(bool flush_data, detail::udp::ControlPoll poll) noexcept {
     const std::uint64_t now_ns = now_monotonic_ns();
     if (admission_.expired(now_ns, is_peer_ready())) {
       sticky_error_ = admission_.timeout_error;
       return salias::unexpected(sticky_error_);
     }
-    if (control_due(now_ns, automatic && !slow_timeout_ns_, is_peer_ready())) {
+    if (poll != detail::udp::ControlPoll::AlreadyPolled &&
+        control_due(now_ns, poll == detail::udp::ControlPoll::Automatic && !slow_timeout_ns_, is_peer_ready())) {
       if (auto dr = drain_control_packets(now_ns); !dr) return salias::unexpected(dr.error());
     }
     if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
@@ -398,8 +397,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
  public:
   Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
     const std::uint64_t start = now_monotonic_ns();
-    const std::uint64_t limit_ns =
-        (timeout.count() > 0) ? static_cast<std::uint64_t>(timeout.count()) * 1'000'000ull : 0ull;
+    const auto limit_ns = timeout_ns(timeout);
     send_initial_hello();
     for (;;) {
       if (auto s = step(false); !s) return s;
@@ -423,7 +421,9 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     std::uint64_t sent = 0;
     std::uint64_t committed = 0;
     read_cursors(acked, sent, committed);
-    if (sticky_error_ != Error::Ok || committed > sent) return std::chrono::nanoseconds::zero();
+    if (sticky_error_ != Error::Ok) return {};
+    if (!sink_.has_targets()) return idle_timeout();
+    if (committed > sent) return {};
     if (admission_.strict() && !is_peer_ready()) {
       return admission_.next_timeout(last_hello_ns_, rtt_.handshake_retry_ns());
     }
@@ -512,7 +512,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     PreparedPacket pkt{};
     pkt.header.magic = kSludMagic;
     pkt.header.ver_kind = make_ver_kind(PacketKind::Reset);
-    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : 0u;
+    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : kFlagNone;
     pkt.header.producer_id = producer_id_;
     pkt.header.payload_bytes = sizeof(ResetBody);
     pkt.header.channel_id = cfg_.channel_id;
@@ -536,7 +536,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     PreparedPacket pkt{};
     pkt.header.magic = kSludMagic;
     pkt.header.ver_kind = make_ver_kind(PacketKind::Gap);
-    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : 0u;
+    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : kFlagNone;
     pkt.header.producer_id = producer_id_;
     pkt.header.payload_bytes = sizeof(GapBody);
     pkt.header.channel_id = cfg_.channel_id;
@@ -658,10 +658,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
           sink_.add_or_update_peer(d.sender);
         }
         table_updated = true;
-        const std::uint32_t now_us = static_cast<std::uint32_t>((now_ns / 1000ull) & 0xFFFF'FFFFull);
-        if (rb.echo_ts_us != 0 && now_us >= rb.echo_ts_us) {
-          rtt_.observe_sample_ns(static_cast<std::uint64_t>(now_us - rb.echo_ts_us) * 1000ull);
-        }
+        observe_echo(now_ns, rb.echo_ts_us);
       } else if (kind == PacketKind::Sm && hdr.payload_bytes >= sizeof(SmBody)) {
         SmBody sm{};
         std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));

@@ -4,6 +4,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -113,6 +114,88 @@ void check_bad_producer_isolation() {
   ASSERT_FALSE(rejected);
   EXPECT_EQ(rejected.error(), salias::Error::BadConfig);
   check_delivery(43);
+}
+
+TEST(UdpMpscMpmcTest, MulticastPrebindingRespectsDirectionAndWriterIndex) {
+  using Raw = salias::Channel<salias::Mode::FifoMpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Mpmc, Msg16Schema, 64, 2, 2,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 4050, .num_producers = 2, .num_consumers = 2};
+  cfg.fanout = salias::UdpFanout::Multicast;
+  cfg.multicast_interface = "127.0.0.1";
+  const auto base = pick_unused_port_pair(2);
+  cfg.peer = {"239.255.14.33", base};
+  cfg.control_local = {"127.0.0.1", static_cast<std::uint16_t>(base + 1)};
+  auto port = [](int fd) {
+    sockaddr_in addr{};
+    socklen_t length = sizeof(addr);
+    EXPECT_EQ(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &length), 0);
+    return ntohs(addr.sin_port);
+  };
+  auto check = [&]<class Channel>() {
+    {
+      auto channel = Channel::connect(cfg).value();
+      auto second = channel.publisher(1).value();
+      auto first = channel.publisher(0).value();
+      EXPECT_EQ(port(first.native_handle()), cfg.control_local.port);
+      EXPECT_NE(port(second.native_handle()), cfg.control_local.port);
+    }
+    {
+      auto channel = Channel::connect(cfg).value();
+      auto reader = channel.subscriber(0).value();
+      EXPECT_EQ(port(reader.native_handle()), cfg.peer.port);
+      auto writer = channel.publisher(0).value();
+      EXPECT_EQ(port(writer.native_handle()), cfg.control_local.port);
+      ASSERT_TRUE(reader.wait_ready(1s));
+    }
+    auto channel = Channel::create(cfg).value();
+    auto writer = channel.publisher(0).value();
+    EXPECT_EQ(port(writer.native_handle()), cfg.control_local.port);
+    auto reader = channel.subscriber(0).value();
+    EXPECT_EQ(port(reader.native_handle()), cfg.peer.port);
+  };
+  check.template operator()<Raw>();
+  check.template operator()<Fixed>();
+}
+
+TEST(UdpMpscMpmcTest, NonzeroShardSignalsAndClearsReadiness) {
+  using Channel = salias::Channel<salias::Mode::FifoMpsc, Msg16Schema, salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 4051, .num_producers = 2, .mtu_bytes = 512};
+  cfg.port_sharding = true;
+  cfg.num_rx_queues = 2;
+  cfg.local.port = pick_unused_port_pair(2);
+  auto rx = Channel::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  cfg.local.port = 0;
+  auto tx = Channel::connect(cfg).value();
+  auto pub = tx.publisher(1).value();
+  pollfd event{sub.native_handle(), POLLIN, 0};
+  ASSERT_EQ(::poll(&event, 1, 1000), 1);
+  ASSERT_TRUE(event.revents & POLLIN);
+  ASSERT_TRUE(sub.progress());
+  // wait_ready 会再发一个 HELLO。直接处理首个 READY，确保下一次通知来自 DATA。
+  pollfd ready{pub.native_handle(), POLLIN, 0};
+  ASSERT_EQ(::poll(&ready, 1, 1000), 1);
+  ASSERT_TRUE(pub.progress());
+  ASSERT_EQ(tx.connected_consumer_count(), 1u);
+  EXPECT_EQ(::poll(&event, 1, 0), 0);
+  ASSERT_TRUE(pub.send(Msg16{.seq = 89}));
+  ASSERT_TRUE(pub.progress());
+  ASSERT_EQ(::poll(&event, 1, 1000), 1);
+  auto got = sub.try_recv_copy().value();
+  ASSERT_TRUE(got);
+  EXPECT_EQ(got->seq, 89u);
+  EXPECT_EQ(::poll(&event, 1, 0), 0);
+
+  // 只有截断包时完整报文数为零，聚合句柄也必须复位。
+  const std::array<std::byte, 4096> oversized{};
+  ASSERT_EQ(::send(pub.native_handle(), oversized.data(), oversized.size(), 0),
+            static_cast<ssize_t>(oversized.size()));
+  ASSERT_EQ(::poll(&event, 1, 1000), 1);
+  ASSERT_TRUE(sub.progress());
+  EXPECT_EQ(::poll(&event, 1, 0), 0);
 }
 
 TEST(UdpMpscMpmcTest, ANewLaneDoesNotClearAnotherLanesConsumers) {
@@ -628,7 +711,7 @@ TEST(UdpMpscMpmcTest, BothModeMultiProducerOrderedMpmcHostTrunkingPreservesGloba
   bcfg.shm.name = shm_name;
   bcfg.shm.capacity = 256u << 10;
   bcfg.shm.num_producers = 2;
-  bcfg.shm.num_consumers = 2;  // 槽 0 留给本机 Ipc，槽 1 留给 Egress 干线
+  bcfg.shm.num_consumers = 1;  // 本机 Ipc 使用一个槽，出站桥另有专用槽。
   bcfg.udp.channel_id = 4030;
   bcfg.udp.local = salias::EndpointAddress{"127.0.0.1", 0};
   bcfg.udp.peer = remote_ch->local_endpoint();

@@ -32,7 +32,6 @@ inline constexpr std::size_t kVarFrameAlign = 8;
 inline constexpr std::size_t kMinVarRingBytes = 4096;
 inline constexpr std::uint32_t kVarFlagBegin = 1u << 0;
 inline constexpr std::uint32_t kVarFlagEnd = 1u << 1;
-inline constexpr std::uint32_t kVarFlagPadding = 1u << 2;  // 兼容 v2 接收，双映射发送环无需填充帧。
 inline constexpr std::uint32_t kVarFlagCommitted = 1u << 3;
 inline constexpr std::uint32_t kVarFlagHasExpiry = 1u << 4;
 inline constexpr std::uint32_t kVarStandardFlags =
@@ -270,21 +269,34 @@ class UdpVarRxRing {
     }
   }
 
+  // 只借用同一长度且没有 TTL 的连续前缀。SHM 可能只接受其中一部分。
+  [[nodiscard]] std::size_t peek_plain_batch(std::span<std::span<const std::byte>> out) const noexcept {
+    auto pos = read_cursor_;
+    std::size_t count = 0;
+    while (count < out.size() && pos < scanned_tail_) {
+      const auto* frame = base_ + (static_cast<std::size_t>(pos) & mask_);
+      VarHeader header{};
+      std::memcpy(&header, frame, sizeof(header));
+      if ((header.meta & kVarFlagHasExpiry) || (count && header.len != out.front().size())) break;
+      out[count++] = {frame + kVarHeaderBytes, header.len};
+      pos += var_frame_bytes(header.len, false);
+    }
+    return count;
+  }
+
+  void consume_plain_batch(std::size_t payload_size, std::size_t count) noexcept {
+    read_cursor_ += count * var_frame_bytes(payload_size, false);
+    decoded_sequence_ += count;
+    release_to_read_cursor();
+  }
+
   /// 读取下一条完整且未过期的消息（零拷贝借用双映射环内 span）；无完整可读帧返回 std::nullopt。
   [[nodiscard]] std::optional<Message> try_read(std::uint64_t now_ns = 0) noexcept {
     while (read_cursor_ < scanned_tail_) {
       std::byte* frame_ptr = base_ + (static_cast<std::size_t>(read_cursor_) & mask_);
       VarHeader hdr{};
       std::memcpy(&hdr, frame_ptr, sizeof(hdr));
-      const std::uint32_t flags = hdr.meta & 0xFFu;
-      if ((flags & kVarFlagPadding) != 0) {
-        const std::size_t pad_total = kVarHeaderBytes + var_align_up(hdr.len);
-        read_cursor_ += pad_total;
-        if (consumed_head_ == read_cursor_ - pad_total) consumed_head_ = read_cursor_;
-        continue;
-      }
-
-      const bool has_expiry = (flags & kVarFlagHasExpiry) != 0;
+      const bool has_expiry = (hdr.meta & kVarFlagHasExpiry) != 0;
       const std::size_t total = var_frame_bytes(hdr.len, has_expiry);
       if (total == 0 || read_cursor_ + total > scanned_tail_) break;
 
@@ -342,11 +354,8 @@ class UdpVarRxRing {
       std::byte* frame_ptr = base_ + (static_cast<std::size_t>(scanned_tail_) & mask_);
       VarHeader hdr{};
       std::memcpy(&hdr, frame_ptr, sizeof(hdr));
-      const std::uint32_t flags = hdr.meta & 0xFFu;
-      const bool is_pad = (flags & kVarFlagPadding) != 0;
-      const bool has_expiry = !is_pad && ((flags & kVarFlagHasExpiry) != 0);
-      const std::size_t total =
-          is_pad ? (kVarHeaderBytes + var_align_up(hdr.len)) : var_frame_bytes(hdr.len, has_expiry);
+      const bool has_expiry = (hdr.meta & kVarFlagHasExpiry) != 0;
+      const std::size_t total = var_frame_bytes(hdr.len, has_expiry);
       if (total == 0 || total > capacity_) {
         // 防御非法帧头死循环：停止推进等待会话重置
         break;

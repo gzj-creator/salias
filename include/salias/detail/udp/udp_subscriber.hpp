@@ -33,6 +33,7 @@ namespace salias::detail::udp {
 struct VarRxBinding {
   std::shared_ptr<UdpVarRxImpl> handle{};
   std::span<UdpVarRxRing> lanes{};
+  std::size_t* rr_cursor = nullptr;
   std::uint64_t* last_sm_pos = nullptr;
   std::size_t sm_threshold_bytes = 0;
   Profile profile = Profile::Throughput;
@@ -129,9 +130,9 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     } else {
       const std::size_t n = lanes_.size();
       for (std::size_t step = 0; step < n; ++step) {
-        const std::size_t idx = (rr_cursor_ + step) % n;
+        const std::size_t idx = (*rr_cursor_ + step) % n;
         if (auto msg = read_lane(idx, now_ns)) {
-          rr_cursor_ = (idx + 1) % n;
+          *rr_cursor_ = (idx + 1) % n;
           return msg;
         }
       }
@@ -162,11 +163,11 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     } else {
       const std::size_t n = lanes_.size();
       for (std::size_t step = 0; step < n; ++step) {
-        const std::size_t idx = (rr_cursor_ + step) % n;
+        const std::size_t idx = (*rr_cursor_ + step) % n;
         msg = read_lane(idx, *pumped);
         if (msg) {
           lane_idx = idx;
-          rr_cursor_ = (idx + 1) % n;
+          *rr_cursor_ = (idx + 1) % n;
           break;
         }
       }
@@ -217,7 +218,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
       const std::size_t num_lanes = lanes_.size();
       std::size_t empty_lanes = 0;
       while (total < MaxMessages && empty_lanes < num_lanes) {
-        const std::size_t idx = rr_cursor_;
+        const std::size_t idx = *rr_cursor_;
         auto& ring = lanes_[idx];
         const std::uint32_t burst_limit =
             std::min<std::uint32_t>({Chunk, kLaneBatch, MaxMessages - total});
@@ -234,11 +235,11 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
           total += burst;
           empty_lanes = 0;
           if (burst == burst_limit) {
-            rr_cursor_ = (idx + 1) % num_lanes;
+            *rr_cursor_ = (idx + 1) % num_lanes;
           }
         } else {
           ++empty_lanes;
-          rr_cursor_ = (idx + 1) % num_lanes;
+          *rr_cursor_ = (idx + 1) % num_lanes;
         }
       }
     }
@@ -289,6 +290,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
         lanes_(binding.lanes),
         last_sm_pos_(binding.last_sm_pos),
         sm_threshold_bytes_(binding.sm_threshold_bytes),
+        rr_cursor_(binding.rr_cursor),
         profile_(binding.profile) {}
 
   std::optional<Message> read_lane(std::size_t idx, std::uint64_t now_ns) noexcept {
@@ -323,11 +325,11 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     } else {
       const std::size_t n = lanes_.size();
       for (std::size_t step = 0; step < n; ++step) {
-        const std::size_t idx = (rr_cursor_ + step) % n;
+        const std::size_t idx = (*rr_cursor_ + step) % n;
         msg = read_lane(idx, *pumped);
         if (msg) {
           lane_idx = idx;
-          rr_cursor_ = (idx + 1) % n;
+          *rr_cursor_ = (idx + 1) % n;
           break;
         }
       }
@@ -345,7 +347,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
   std::span<detail::udp::UdpVarRxRing> lanes_{};
   std::uint64_t* last_sm_pos_ = nullptr;
   std::size_t sm_threshold_bytes_ = 0;
-  std::size_t rr_cursor_ = 0;
+  std::size_t* rr_cursor_ = nullptr;
   Profile profile_ = Profile::Throughput;
 
   template <Mode, class, Transport>
@@ -368,12 +370,15 @@ class Subscriber<M, Schema, Transport::Udp> {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
       if (!handler) return 0;
     }
-    return subscriber_.template poll<Limits...>([&](const Message& msg) noexcept {
+    std::size_t delivered = 0;
+    subscriber_.template poll<Limits...>([&](const Message& msg) noexcept {
       if (msg.payload.size() == sizeof(T)) {
         const T value = detail::copy_from_bytes<T>(msg.payload);
         handler(value);
+        ++delivered;
       }
     });
+    return delivered;
   }
 
   Result<std::optional<T>> try_recv_copy() noexcept {
