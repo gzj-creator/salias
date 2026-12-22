@@ -43,6 +43,163 @@ static_assert(sizeof(Order24) == 24);
 using Order24Schema = salias::Schema<Order24, 0x5544503234ULL, 1>;
 using WrongOrderSchema = salias::Schema<Order24, 0x5544503234ULL, 2>;
 
+TEST(UdpSpscChannelTest, ExplicitPeerStillDetectsRestartOnNewPort) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1062};
+  cfg.peer = salias::udp::UdpSocket::open_unicast({}).value().local_endpoint();
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.local = cfg.peer;
+  cfg.peer = rx.local_endpoint();
+  auto original = Raw::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(original.wait_ready(1s));
+  cfg.local.port = 0;
+  auto restarted = Raw::connect(cfg).value().publisher().value();
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (sub.progress() && std::chrono::steady_clock::now() < deadline) {
+    (void)restarted.progress();
+  }
+  auto status = sub.progress();
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::SessionLost);
+}
+
+TEST(UdpSpscChannelTest, WildcardSenderAdvertisesSelectedRoute) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1066};
+  auto rx = Raw::create(cfg).value();
+  cfg.peer = rx.local_endpoint();
+  cfg.local = {"0.0.0.0", 0};
+  auto tx = Raw::connect(cfg).value();
+  const auto advertised = tx.local_endpoint();
+  auto pub = tx.publisher().value();
+  EXPECT_EQ(advertised.address, "127.0.0.1");
+  EXPECT_EQ(pub.local_endpoint(), advertised);
+}
+
+TEST(UdpSpscChannelTest, ReopeningFixedSubscriberEndsPreviousSession) {
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1063};
+  auto rx = Fixed::create(cfg).value();
+  cfg.peer = rx.local_endpoint();
+  auto pub = Fixed::connect(cfg).value().publisher().value();
+  {
+    auto sub = rx.subscriber().value();
+    ASSERT_TRUE(sub.wait_ready(1s));
+    ASSERT_TRUE(pub.wait_ready(1s));
+    for (unsigned i = 0; i < 8; ++i) ASSERT_TRUE(pub.send(Order24{.seq = i}));
+    ASSERT_TRUE(pub.progress());
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    unsigned received = 0;
+    while (received < 8 && std::chrono::steady_clock::now() < deadline) {
+      sub.poll([&](const Order24&) noexcept { ++received; });
+      ASSERT_TRUE(pub.progress());
+    }
+    ASSERT_EQ(received, 8u);
+  }
+  auto sub = rx.subscriber().value();
+  ASSERT_TRUE(pub.send(Order24{.seq = 8}));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (pub.progress() && std::chrono::steady_clock::now() < deadline) (void)sub.progress();
+  auto status = pub.progress();
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::SessionLost);
+  EXPECT_FALSE(pub.is_ready());
+  const auto reset_deadline = std::chrono::steady_clock::now() + 1s;
+  while (sub.progress() && std::chrono::steady_clock::now() < reset_deadline) {}
+  auto reset = sub.progress();
+  ASSERT_FALSE(reset);
+  EXPECT_EQ(reset.error(), salias::Error::SessionLost);
+}
+
+TEST(UdpSpscChannelTest, AutoMtuHonorsSmallerReceiverAndQueueTimeCountsAgainstTtl) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1064, .mtu_bytes = 512, .enable_crc32c = true};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  cfg.mtu_bytes = 0;
+  auto pub = Raw::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  EXPECT_EQ(pub.effective_mtu_bytes(), 512u);
+  ASSERT_TRUE(pub.send_for(1, 5ms));
+  std::this_thread::sleep_for(15ms);
+  const std::vector<std::byte> body(2048, std::byte{42});
+  ASSERT_TRUE(pub.send(body));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    ASSERT_TRUE(pub.progress());
+    if (auto msg = sub.try_recv()) {
+      EXPECT_TRUE(std::ranges::equal(msg->payload, body));
+      EXPECT_EQ(sub.expired_messages(), 1u);
+      sub.release(*msg);
+      return;
+    }
+  }
+  FAIL() << "missing fragmented message";
+}
+
+TEST(UdpSpscChannelTest, FirstBackpressuredBatchFlushesPriorTail) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1065, .ring_bytes = 16384};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  auto pub = Raw::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  ASSERT_TRUE(pub.send(42));
+  const std::vector<std::byte> body(rx.capacity() - 8);
+  const std::array<std::span<const std::byte>, 1> batch{body};
+  auto sent = pub.send_batch(batch);
+  ASSERT_FALSE(sent);
+  EXPECT_EQ(sent.error(), salias::Error::BackPressured);
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (auto first = sub.try_recv_copy<int>().value()) {
+      EXPECT_EQ(*first, 42);
+      return;
+    }
+  }
+  FAIL() << "previous tail was never flushed";
+}
+
+TEST(UdpRingsUnitTest, PaddingIsSkippedAndPartialFlushPreservesUnsentDeadlines) {
+  using namespace salias::detail::udp;
+  std::array<std::byte, 256> bytes{};
+  UdpVarTxRing tx({}, bytes.data(), 128);
+  ASSERT_TRUE(tx.try_push({}, 1100));
+  ASSERT_TRUE(tx.try_push({}, 1100));
+  tx.prepare_expiries(32, 1040);
+  tx.finish_expiries(24, 32, 1040);
+  tx.prepare_expiries(32, 1120);
+  tx.finish_expiries(32, 32, 1120);
+  std::uint64_t first, second;
+  std::memcpy(&first, bytes.data() + 8, sizeof(first));
+  std::memcpy(&second, bytes.data() + 24, sizeof(second));
+  EXPECT_EQ(first, 60u);
+  EXPECT_EQ(second, 0u);
+
+  UdpVarRxRing rx({}, bytes.data(), 128);
+  struct Frame { VarHeader header; std::uint64_t value; };
+  const Frame frames[] = {{{8, kVarFlagPadding | kVarFlagCommitted}, 999},
+                          {{8, kVarStandardFlags}, 42}};
+  ASSERT_TRUE(rx.ingest_bytes(0, std::as_bytes(std::span(frames)), 1));
+  std::array<std::span<const std::byte>, 2> batch{};
+  EXPECT_EQ(rx.peek_plain_batch(batch), 0u);
+  auto msg = rx.try_read();
+  ASSERT_TRUE(msg);
+  EXPECT_EQ(salias::detail::copy_from_bytes<std::uint64_t>(msg->payload), 42u);
+  EXPECT_EQ(msg->sequence, 0u);
+}
+
 TEST(UdpSpscChannelTest, NewHelloFromChangedSourcePortEndsOldSession) {
   using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
                               salias::Transport::Udp>;
@@ -170,6 +327,16 @@ TEST(UdpSpscChannelTest, BroadcastResetRequiresAnEstablishedSession) {
   ASSERT_TRUE(sub.progress());
   send(PacketKind::Hello, HelloBody{.ring_capacity = cfg.ring_bytes, .mtu_bytes = cfg.mtu_bytes});
   ASSERT_TRUE(sub.wait_ready(1s));
+  header.stream_pos = 48;
+  send(PacketKind::Data, std::uint64_t{});
+  ASSERT_TRUE(sub.progress());
+  EXPECT_LT(sub.next_timeout(), 10ms);
+  send(PacketKind::Gap, GapBody{});
+  ASSERT_TRUE(sub.progress());
+  EXPECT_LT(sub.next_timeout(), 10ms);
+  send(PacketKind::Gap, GapBody{.new_stream_pos = 16});
+  ASSERT_TRUE(sub.progress());
+  EXPECT_LT(sub.next_timeout(), 10ms);
   send(PacketKind::Reset, ResetBody{});
   auto result = sub.progress();
   ASSERT_FALSE(result);
@@ -186,6 +353,31 @@ TEST(UdpSpscChannelTest, PollGroupCanRetryAfterInvalidShard) {
   EXPECT_EQ(group.native_handle(), -1);
   EXPECT_TRUE(group.open(primary, {}));
   EXPECT_GE(group.native_handle(), 0);
+}
+
+TEST(UdpSpscChannelTest, PollGroupReportsFirstAndLastOf64Sockets) {
+  using namespace salias::udp;
+  auto primary = UdpSocket::open_unicast({}).value();
+  std::vector<UdpSocket> others;
+  others.reserve(63);
+  for (int i = 0; i < 63; ++i) others.push_back(UdpSocket::open_unicast({}).value());
+  RxPollGroup group;
+  ASSERT_TRUE(group.open(primary, others));
+  EXPECT_EQ(group.ready_mask().value(), 0u);
+  auto sender = UdpSocket::open_unicast({}).value();
+  std::byte data{};
+  OutgoingDatagram packet{};
+  packet.iov[0] = {&data, sizeof(data)};
+  packet.iov_count = 1;
+  for (auto* target : {&primary, &others.back()}) {
+    const auto ep = parse_ipv4_endpoint(target->local_endpoint()).value();
+    packet.peer = &ep;
+    ASSERT_TRUE(sender.send_one(packet).value());
+  }
+  constexpr auto expected = (std::uint64_t{1} << 63) | 1u;
+  const auto limit = std::chrono::steady_clock::now() + 1s;
+  while (group.ready_mask().value() != expected && std::chrono::steady_clock::now() < limit) {}
+  EXPECT_EQ(group.ready_mask().value(), expected);
 }
 
 TEST(UdpSpscChannelTest, BatchReceiveAfterSendAndMoveUsesCurrentBuffers) {

@@ -93,6 +93,163 @@ void check_local_reader() {
   EXPECT_EQ(received, 42);
 }
 
+TEST(BothTransportTest, TypedTtlSurvivesBothDirections) {
+  using Both = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Both>;
+  using Udp = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Udp>;
+  salias::BothConfig cfg;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.udp.channel_id = 2060;
+  cfg.shm.name = unique_shm_name("typed-ttl-out");
+  auto rx = Udp::create(cfg.udp).value();
+  auto remote = rx.subscriber().value();
+  cfg.udp.peer = rx.local_endpoint();
+  auto out = Both::create(cfg).value();
+  auto pub = out.publisher().value();
+  ASSERT_TRUE(remote.wait_ready(1s));
+  ASSERT_TRUE(drive_handshake(out).value());
+  ASSERT_TRUE(pub.send_for(Order24{.seq = 1}, 40ms));
+  auto claim = pub.try_claim_for(40ms).value();
+  const Order24 claimed{.seq = 3};
+  std::memcpy(claim.payload().data(), &claimed, sizeof(claimed));
+  ASSERT_TRUE(pub.commit(std::move(claim)));
+  ASSERT_TRUE(out.progress());
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (remote.next_timeout() != 0ns && std::chrono::steady_clock::now() < deadline) {
+    ASSERT_TRUE(remote.progress());
+  }
+  ASSERT_EQ(remote.next_timeout(), 0ns);
+  cfg.udp.peer = {};
+  cfg.shm.name = unique_shm_name("typed-ttl-in");
+  cfg.ingress = true;
+  auto in = Both::create(cfg).value();
+  auto local = in.subscriber().value();
+  cfg.udp.peer = in.local_endpoint();
+  auto writer = Udp::connect(cfg.udp).value().publisher().value();
+  ASSERT_TRUE(drive_handshake(in).value());
+  ASSERT_TRUE(writer.wait_ready(1s));
+  ASSERT_TRUE(writer.send_for(Order24{.seq = 2}, 40ms));
+  ASSERT_TRUE(writer.progress());
+  const auto ingress_deadline = std::chrono::steady_clock::now() + 1s;
+  while (!in.forwarded_messages() && std::chrono::steady_clock::now() < ingress_deadline) {
+    (void)in.progress();
+  }
+  ASSERT_EQ(in.forwarded_messages(), 1u);
+  std::this_thread::sleep_for(60ms);
+  EXPECT_FALSE(remote.try_recv_copy().value());
+  EXPECT_FALSE(local.try_recv_copy().value());
+  EXPECT_EQ(remote.expired_messages(), 2u);
+  EXPECT_EQ(local.expired_messages(), 1u);
+}
+
+TEST(BothTransportTest, StrictTypedBudgetIncludesDeadlineForBuiltInAndAttachedBridges) {
+  using Both = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Both>;
+  using Ipc = salias::Channel<salias::Mode::FifoSpsc, Order24Schema>;
+  using Out = salias::UdpEgressBridge<salias::Mode::FifoSpsc, Order24Schema>;
+  using In = salias::UdpIngressBridge<salias::Mode::FifoSpsc, Order24Schema>;
+  salias::BothConfig cfg;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.udp.channel_id = 2061;
+  cfg.shm.name = unique_shm_name("typed-budget");
+  cfg.shm.publication_window = sizeof(Order24) + 8;
+  for (bool ingress : {false, true}) {
+    cfg.ingress = ingress;
+    auto ch = Both::create(cfg);
+    ASSERT_FALSE(ch);
+    EXPECT_EQ(ch.error(), salias::Error::BadConfig);
+  }
+  auto ipc = Ipc::create(cfg.shm).value();
+  EXPECT_FALSE(Out::attach(cfg.shm.name, cfg.udp, cfg.drive_mode));
+  EXPECT_FALSE(In::attach(cfg.shm.name, cfg.udp, cfg.drive_mode));
+}
+
+TEST(BothTransportTest, DedicatedStopReleasesSocketAndShmWriterWhileReaderSurvives) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("reader-survives");
+  cfg.udp.channel_id = 2062;
+  cfg.ingress = true;
+  auto reader = [&] {
+    auto ch = RawBoth::create(cfg).value();
+    cfg.udp.local = ch.local_endpoint();
+    return ch.subscriber().value();
+  }();
+  auto stopped = reader.recv_copy<int>();
+  ASSERT_FALSE(stopped);
+  EXPECT_EQ(stopped.error(), salias::Error::SessionLost);
+  EXPECT_TRUE(salias::udp::UdpSocket::open_unicast(cfg.udp.local));
+  auto ipc = salias::Channel<salias::Mode::FifoSpsc>::connect(cfg.shm.name).value();
+  EXPECT_TRUE(ipc.publisher());
+}
+
+TEST(BothTransportTest, BufferedFramesRequestImmediateProgressUntilShmBackpressure) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("buffered-timeout");
+  cfg.udp.channel_id = 2063;
+  cfg.shm.publication_window_messages = 64;
+  cfg.ingress = true;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto ch = RawBoth::create(cfg).value();
+  auto sub = ch.subscriber().value();
+  cfg.udp.peer = ch.local_endpoint();
+  auto pub = RawUdp::connect(cfg.udp).value().publisher().value();
+  ASSERT_TRUE(drive_handshake(ch).value());
+  ASSERT_TRUE(pub.wait_ready(1s));
+  for (int i = 0; i < 128; ++i) ASSERT_TRUE(pub.send(i));
+  ASSERT_TRUE(pub.progress());
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (!ch.forwarded_messages() && std::chrono::steady_clock::now() < deadline) (void)ch.progress();
+  ASSERT_EQ(ch.forwarded_messages(), 64u);
+  EXPECT_EQ(ch.next_timeout(), 0ns);
+  EXPECT_FALSE(ch.progress());
+  EXPECT_GT(ch.next_timeout(), 0ns);
+  EXPECT_EQ(sub.poll<64>([](const salias::Message&) noexcept {}), 64u);
+  ASSERT_TRUE(ch.progress());
+  EXPECT_EQ(ch.forwarded_messages(), 128u);
+}
+
+TEST(BothTransportTest, MultipleEgressHostsKeepLaneIdsAndReportTerminalRestart) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("two-host-in");
+  cfg.udp.channel_id = 2064;
+  cfg.udp.num_producers = 2;
+  cfg.ingress = true;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto in = RawBoth::create(cfg).value();
+  auto sub = in.subscriber().value();
+  cfg.ingress = false;
+  cfg.udp.peer = in.local_endpoint();
+  auto host = [&](std::uint16_t lane) {
+    cfg.shm.name = unique_shm_name("two-host-out");
+    cfg.udp.producer_id = lane;
+    return RawBoth::create(cfg).value();
+  };
+  auto a = host(0);
+  auto b = host(1);
+  ASSERT_TRUE(a.publisher().value().send(1u));
+  ASSERT_TRUE(b.publisher().value().send(2u));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  unsigned mask = 0;
+  while (mask != 3 && std::chrono::steady_clock::now() < deadline) {
+    (void)a.progress();
+    (void)b.progress();
+    if (auto value = sub.try_recv_copy<unsigned>().value()) mask |= *value;
+  }
+  ASSERT_EQ(mask, 3u);
+  auto new_a = host(0);
+  auto new_b = host(1);
+  const auto limit = std::chrono::steady_clock::now() + 1s;
+  while (in.bridge_status() && std::chrono::steady_clock::now() < limit) {
+    (void)new_a.progress();
+    (void)new_b.progress();
+    (void)in.progress();
+  }
+  auto status = in.bridge_status();
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::SessionLost);
+  auto stopped = sub.recv_copy<int>();
+  ASSERT_FALSE(stopped);
+  EXPECT_EQ(stopped.error(), salias::Error::SessionLost);
+}
+
 TEST(BothTransportTest, SingleReaderModesKeepTheirLocalSlot) {
   check_local_reader<salias::Mode::FifoSpsc>();
   check_local_reader<salias::Mode::FifoMpsc>();
@@ -133,7 +290,7 @@ TEST(BothTransportTest, ConcurrentInlineReadersShareOneIngress) {
   std::jthread reader([&] { receive(first); });
   receive(second);
   reader.join();
-  EXPECT_EQ(ch.forwarded_messages(), count);
+  EXPECT_EQ(ch.forwarded_messages(), static_cast<std::uint64_t>(count));
 }
 
 TEST(BothTransportTest, DedicatedFailureEndsBlockingReceives) {
@@ -205,6 +362,37 @@ TEST(BothTransportTest, EgressIsAdditionalToAllLocalReaderSlots) {
     EXPECT_EQ(local.try_recv_copy<int>().value(), 55);
     for (auto& reader : others) EXPECT_EQ(reader.try_recv_copy<int>().value(), 55);
   }
+}
+
+TEST(BothTransportTest, FixedEgressUsesConfiguredProducerId) {
+  using Host = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                    salias::Transport::Both>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("fixed-host-in");
+  cfg.udp.channel_id = 2065;
+  cfg.udp.num_producers = 2;
+  cfg.ingress = true;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto in = Host::create(cfg).value();
+  auto sub = in.subscriber().value();
+  cfg.udp.peer = in.local_endpoint();
+  cfg.ingress = false;
+  cfg.shm.name = unique_shm_name("fixed-host-a");
+  auto a = Host::create(cfg).value();
+  cfg.shm.name = unique_shm_name("fixed-host-b");
+  cfg.udp.producer_id = 1;
+  auto b = Host::create(cfg).value();
+  ASSERT_TRUE(a.publisher().value().send(Order24{.seq = 1}));
+  ASSERT_TRUE(b.publisher().value().send(Order24{.seq = 2}));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  std::uint64_t mask = 0;
+  while (mask != 3 && std::chrono::steady_clock::now() < deadline) {
+    (void)a.progress();
+    (void)b.progress();
+    (void)in.progress();
+    if (auto value = sub.try_recv_copy().value()) mask |= value->seq;
+  }
+  EXPECT_EQ(mask, 3u);
 }
 
 TEST(BothTransportTest, FixedIngressDrainsBothLanesAndRetriesFullShm) {

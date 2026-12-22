@@ -64,6 +64,7 @@ enum class PacketKind : std::uint8_t {
 
 enum SludFlags : std::uint8_t {
   kFlagNone = 0,
+  kFlagAutoMtu = 1u << 1,      ///< 自动探测的 HELLO 允许 READY 返回更小的包长上限
   kFlagFixedSlots = 1u << 0,   ///< 载荷为定长紧密 K * sizeof(T)
   kFlagEndOfBatch = 1u << 2,   ///< 当前批次尾包（或 PTO 尾位置探测包）
   kFlagRetransmit = 1u << 3,   ///< NAK 触发的选择性重传包（不参与 RTT 采样）
@@ -122,6 +123,13 @@ struct alignas(8) ReadyBody {
   std::uint32_t echo_ts_us = 0;
 };
 static_assert(sizeof(ReadyBody) == 24);
+
+struct MtuReady {
+  ReadyBody base{};
+  std::uint16_t mtu_bytes = 0;
+  std::uint16_t reserved[3]{};
+};
+static_assert(sizeof(MtuReady) == 32);
 
 struct alignas(8) SmBody {
   std::uint64_t consumed_pos = 0;

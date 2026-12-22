@@ -1719,6 +1719,16 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
     return published;
   }
 
+  return send_uniform_batch(payloads, deadline);
+}
+
+// 调用方已验证非空、等长且长度可用 uint32_t 表示。
+template <Mode M>
+Result<std::size_t> Publisher<M, RawPayloadSchema>::send_uniform_batch(
+    std::span<const std::span<const std::byte>> payloads,
+    std::optional<std::uint64_t> deadline) noexcept {
+  auto& tx = endpoint_->tx;
+  const auto size = payloads.front().size();
   const auto limit = std::min<std::size_t>(payloads.size(), std::numeric_limits<std::uint32_t>::max());
   auto batch = tx.claim_batch(static_cast<std::uint32_t>(size), static_cast<std::uint32_t>(limit),
                               deadline.value_or(0), deadline.has_value());

@@ -41,9 +41,11 @@ UDP 接收端用 `create(UdpConfig)`，发送端用 `connect(UdpConfig)`，两�
 相同且非零。发布端持有发送引擎需要的通道状态，可在创建它的 UDP 通道句柄销毁后继续使用。
 同一 UDP 端点及其副本须串行驱动。变长发布端副本共享刷新策略，订阅端副本共享轮询游标。
 最后一个副本销毁后可重新申请该槽。重开发布端会建立新会话，接收方检测到同一 IP 上
-来自新端口的有效新会话 HELLO 时也会报告 `SessionLost`。`wait_ready(timeout)` 使用调用方传入的超时。
+来自新端口的有效新会话 HELLO 时也会报告 `SessionLost`。同一单播地址重新打开订阅者会生成新 token，
+发送端发现身份变化后报告 `SessionLost`。双方应重建会话。`wait_ready(timeout)` 使用调用方传入的超时。
 开启 `port_sharding` 且有多个接收队列时，接收端 `native_handle()` 聚合全部分片的可读事件。
-用 `poll` 等待该句柄，再调用 `progress()` 或接收接口处理数据。
+用 `poll` 等待该句柄，再调用 `progress()` 或接收接口处理数据。接收环中还有可读消息时
+`next_timeout()` 返回 `0ns`。`Inline` 桥因目标环背压暂停时，`next_timeout()` 给出的重试间隔最多为 50 µs。
 纯 UDP 的 `OrderedMpsc` 和 `OrderedMpmc` 配置多个写者时返回 `BadConfig`。
 需要本机多个写者共享全局顺序时，可在具名 SHM 中排序，再通过一个 Both 出站桥转发。
 
@@ -54,23 +56,32 @@ UDP 的变长和定长发布者在 `Profile::Throughput` 下默认合包。`send
 多生产者的 `connected_consumer_count()` 返回各发送流活跃计数的最大值，静态预注册目标
 也计入其中。它不能表示所有生产者均已完成握手，需分别确认发布端就绪。
 
-UDP 变长帧通过双映射连续跨越环尾，收发端只处理数据帧和可选的 TTL。
+UDP 变长帧通过双映射连续跨越环尾，接收端兼容并跳过旧版 SLUD v2 的 Padding 帧。
+`num_consumers` 在 1 到 64 之间。仅 `MultiUnicast` 使用 `unicast_peers`，目标须唯一且数量不超过容量。
+开启慢消费者驱逐时，预注册端在握手前也可能被驱逐。该会话拒绝其迟到的 READY。
 纯 UDP 和 `LocalPriority` 的变长发送环在握手前最多允许 4 KiB 在途数据，包含帧头、TTL 和对齐。
 纯 UDP 超过该预算时返回 `BackPressured`，收到 READY 后可重试。单帧超过本地环或已确认的
 远端窗口时返回 `MessageTooLarge`。静态多单播收到所有目标的 READY 后按最小窗口发布。
 `LocalPriority` 会跳过当前无法入环的消息并计入 `dropped_remote_messages()`。
 多生产者接收端按 `producer_id` 隔离协议错误。配置不兼容的发布者收到 RESET，其他生产者可继续交付。
+所有生产者均已建立过会话且全部终止时，接收端向调用方报告终止错误。
 
-`UdpConfig::mtu_bytes` 默认 `0`。创建 UDP 发布端或订阅端时检测一次，后续发送、
-合包和重传使用同一预算。系统 MTU 调整后重建端点或桥接器。IPv4 出口 MTU 为
+`UdpConfig::mtu_bytes` 默认 `0`。端点启动时探测本机预算，自动模式发送端在 HELLO 中声明上限。
+接收端上限较小时，通过扩展 READY 返回接收预算。发送端只向下调整，合包、发送和重传使用同一预算。
+握手前超出接收预算的数据包依靠 NAK 或超时探测补发。显式设置发送端上限时，接收端仍会拒绝超出其预算的 HELLO。
+系统 MTU 调整后重建端点或桥接器。IPv4 出口 MTU 为
 1,500 B 时，UDP 载荷预算为 1,472 B，其中含 24 B SLUD 头及可选的 4 B CRC。
 指定 `96..9216` 可进一步限制包长。定长对象须能整条放入一个数据包，否则返回 `BadConfig`。
 UDP 端点、Both 通道及独立桥提供 `effective_mtu_bytes()`，单位为 UDP 载荷字节。
 
 多单播取各配置目标的最小预算。`multicast_interface` 为空时，组播加组和发送使用系统默认接口，
 发送端按路由探测包长，默认回环绑定地址自动换为通配地址。本机组播可显式设为 `127.0.0.1`。
-组播发布者 0 使用 `control_local` 指定的控制口，省略时使用 `local`，其余发布者使用临时端口。
-`local_endpoint()` 返回 `create` 的主接收地址或 `connect` 的主发送地址。
+通道的 `local_endpoint()` 返回预绑定的主地址。首个订阅者可以使用任意合法索引，
+默认发布者由 `producer_id` 指定。主端口已被占用时，其他单播端点使用临时端口。
+发布者、订阅者各自的 `local_endpoint()` 返回实际绑定地址，分片时返回首个接收端口。
+组播 `connect` 为 `producer_id` 预留 `control_local` 指定的发送控制口，省略时使用 `local`。
+组播 `create` 默认加入组播组。省略 `control_local` 且 `local.port` 非零并与组端口不同时，
+`create` 将该端口预留给发布者，订阅者使用组端口。
 组播发送端在空闲时也需要驱动 `progress()`，以便定期发送 HELLO。
 新订阅者从 HELLO 指定的整帧边界加入，已有订阅者保留各自的读取位置。
 通配监听且无法确定入接口时，自动接收预算为 9,216 B。自动发送需要可确定的出口，
@@ -83,7 +94,12 @@ UDP 端点、Both 通道及独立桥提供 `effective_mtu_bytes()`，单位为 U
 `DedicatedThread` 由后台线程推进，此时通道及独立桥的 `progress()` 返回 `false`，
 `next_timeout()` 返回 `0ns`。`ExternalBridge` 的业务进程只创建 SHM，桥接进程调用
 `UdpEgressBridge::attach` 或 `UdpIngressBridge::attach`。使用专用线程时，业务端须持有
-Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停止。
+Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停止。通用入站订阅者仍可读完本机缓存，
+随后 `recv_copy()` 返回已有终止错误或 `SessionLost`。
+
+每个出站桥将本机 SHM 合并为一条 UDP 流。多个出站桥向同一个接收端汇聚时，所有端设置相同的
+`udp.num_producers`，各桥使用不同的 `udp.producer_id`。变长和定长桥均保持每条流内部的顺序，
+跨主机的流之间按接收端轮询顺序交付。
 
 `bridge_status()` 返回 `Result<bool>`。先检查结果是否有错误，再读取布尔值。
 `false` 表示等待握手，`true` 表示已就绪。`Inline` 需要持续调用 `progress()` 推进握手。
@@ -111,6 +127,8 @@ Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停
 READY，超时后收到的 READY 无法恢复会话。终止错误会保留至重建。
 业务要求远端就绪时，请在开始写入前检查状态。此前提交的消息可能已经进入本地 SHM。
 
+类型化 `Channel` 的严格桥在创建或挂载时校验带 TTL 的最大整帧，即 8 B 帧头、8 B 到期字段和
+按 8 B 对齐的正文。SHM 窗口和 UDP 环都必须容纳这一整帧。
 在 `RawPayloadSchema` 的 `StrictReliable` 模式下，源端允许的整帧必须能放入本机目标窗口。
 UDP 环取按系统页大小归一化后的 `ring_bytes`。
 
@@ -130,8 +148,10 @@ UDP 环取按系统页大小归一化后的 `ring_bytes`。
 握手后同一已接纳成员修改窗口会导致 `BadConfig`。临时满窗仍按序重试。
 本地优先出站在远端拒绝后继续释放本地消息并累计丢弃数，`bridge_status()` 保留错误。
 
-原始字节桥转发剩余 TTL，UDP 接收端在完整帧连续可读时换算本地截止时间。
-等待期间已经过期的帧会被跳过。类型化桥跨桥后只保留值。
+原始字节和类型化 `Channel` 都保留 TTL。发送端从预留时开始计时，首次发出到期字段时扣除本机排队时间，
+重传沿用原字节。UDP 接收端在整帧连续可读时将剩余 TTL 换算为本机截止时间，入站桥写 SHM 时沿用该时间。
+两端各自使用单调时钟，网络传输和重传等待时间不计入 TTL。读取时跳过已经过期的帧。
+
 以下共享内存发布与排序规则适用于 IPC 和 Both 的本机侧。
 
 ## 排序、窗口与发布协议

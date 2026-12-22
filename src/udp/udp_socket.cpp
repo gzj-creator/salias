@@ -58,7 +58,8 @@ void tune_socket_buffers(int fd, bool busy_poll) noexcept {
 #endif
 }
 
-Result<int> create_nonblocking_udp_fd(bool reuse_addr, bool reuse_port, bool busy_poll) noexcept {
+Result<int> create_nonblocking_udp_fd(bool reuse_addr, bool reuse_port, bool busy_poll,
+                                       bool tune = true) noexcept {
 #if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
   const int fd = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
   if (fd < 0) return salias::unexpected(Error::PlatformFail);
@@ -92,7 +93,7 @@ Result<int> create_nonblocking_udp_fd(bool reuse_addr, bool reuse_port, bool bus
   }
 #endif
 
-  tune_socket_buffers(fd, busy_poll);
+  if (tune) tune_socket_buffers(fd, busy_poll);
   return fd;
 }
 
@@ -138,13 +139,14 @@ RxPollGroup::~RxPollGroup() noexcept {
 
 Result<void> RxPollGroup::open(const UdpSocket& first, std::span<const UdpSocket> extra) noexcept {
   if (fd_ >= 0) ::close(std::exchange(fd_, -1));
+  if (extra.size() >= 64) return unexpected(Error::BadConfig);
   RxPollGroup candidate;
 #if defined(__linux__)
   candidate.fd_ = ::epoll_create1(EPOLL_CLOEXEC);
-  auto watch = [&candidate](int fd) {
+  auto watch = [&candidate](int fd, std::size_t index) {
     epoll_event event{};
     event.events = EPOLLIN;
-    event.data.fd = fd;
+    event.data.u64 = index;
     return ::epoll_ctl(candidate.fd_, EPOLL_CTL_ADD, fd, &event);
   };
 #else
@@ -152,32 +154,39 @@ Result<void> RxPollGroup::open(const UdpSocket& first, std::span<const UdpSocket
   if (candidate.fd_ >= 0 && ::fcntl(candidate.fd_, F_SETFD, FD_CLOEXEC) < 0) {
     return salias::unexpected(Error::PlatformFail);
   }
-  auto watch = [&candidate](int fd) {
-    struct kevent event{};
-    EV_SET(&event, fd, EVFILT_READ, EV_ADD, 0, 0, nullptr);
-    return ::kevent(candidate.fd_, &event, 1, nullptr, 0, nullptr);
+  auto watch = [&candidate](int fd, std::size_t index) {
+    kevent64_s event{};
+    EV_SET64(&event, fd, EVFILT_READ, EV_ADD, 0, 0, index, 0, 0);
+    return ::kevent64(candidate.fd_, &event, 1, nullptr, 0, 0, nullptr);
   };
 #endif
-  if (candidate.fd_ < 0 || watch(first.native_handle()) < 0) {
+  if (candidate.fd_ < 0 || watch(first.native_handle(), 0) < 0) {
     return salias::unexpected(Error::PlatformFail);
   }
-  for (const auto& sock : extra) {
-    if (watch(sock.native_handle()) < 0) return salias::unexpected(Error::PlatformFail);
+  for (std::size_t i = 0; i < extra.size(); ++i) {
+    if (watch(extra[i].native_handle(), i + 1) < 0) return salias::unexpected(Error::PlatformFail);
   }
   fd_ = std::exchange(candidate.fd_, -1);
   return {};
 }
 
-// 外层 poll 只观察事件队列。清掉已排空的通知，仍有数据的分片由水平触发重新入队。
-void RxPollGroup::refresh() const noexcept {
+// 一次收集所有就绪分片，水平触发保证未读完的队列会再次出现。
+Result<std::uint64_t> RxPollGroup::ready_mask() const noexcept {
+  std::uint64_t mask = 0;
 #if defined(__linux__)
   epoll_event events[64];
-  (void)::epoll_wait(fd_, events, 64, 0);
+  const int count = ::epoll_wait(fd_, events, 64, 0);
+  for (int i = 0; i < count; ++i) mask |= std::uint64_t{1} << events[i].data.u64;
 #else
-  struct kevent events[64];
-  const timespec now{};
-  (void)::kevent(fd_, nullptr, 0, events, 64, &now);
+  // 显式立即返回，避免空轮询进入 Darwin 的定时等待路径。
+  kevent64_s events[64];
+  const int count = ::kevent64(fd_, nullptr, 0, events, 64, KEVENT_FLAG_IMMEDIATE, nullptr);
+  for (int i = 0; i < count; ++i) {
+    mask |= std::uint64_t{1} << events[i].udata;
+  }
 #endif
+  if (count < 0 && errno != EINTR) return unexpected(Error::PlatformFail);
+  return mask;
 }
 
 UdpSocket::UdpSocket() noexcept {
@@ -345,12 +354,20 @@ int interface_mtu(int fd, in_addr address) noexcept {
   return mtu;
 }
 
-int route_mtu(int fd) noexcept {
+struct InterfaceMtu {
+  in_addr address{};
+  int mtu = 0;
+};
+
+int route_mtu(int fd, InterfaceMtu& cache) noexcept {
   sockaddr_in local{};
   socklen_t length = sizeof(local);
   int mtu = 0;
   if (::getsockname(fd, reinterpret_cast<sockaddr*>(&local), &length) == 0) {
-    mtu = interface_mtu(fd, local.sin_addr);
+    if (!cache.mtu || cache.address.s_addr != local.sin_addr.s_addr) {
+      cache = {local.sin_addr, interface_mtu(fd, local.sin_addr)};
+    }
+    mtu = cache.mtu;
   }
 #if defined(__linux__)
   int path_mtu = 0;
@@ -381,20 +398,31 @@ Result<std::uint16_t> UdpSocket::startup_mtu(const UdpConfig& cfg, bool sending,
   auto local = parse_ipv4_addr(multicast ? cfg.multicast_interface : bound);
   if (!local) return salias::unexpected(local.error());
   const bool wildcard = local->s_addr == htonl(INADDR_ANY);
+  InterfaceMtu cache;
   if (!sending || (multicast && !wildcard) || (!peer.valid_port() && peers.empty())) {
     if (wildcard && sending && cfg.mtu_bytes == 0) return salias::unexpected(Error::BadConfig);
     if (!wildcard && !limit(interface_mtu(fd_, *local))) {
       return salias::unexpected(Error::PlatformFail);
     }
   } else if (connected_ && peers.empty()) {
-    if (!limit(route_mtu(fd_))) return salias::unexpected(Error::PlatformFail);
+    if (!limit(route_mtu(fd_, cache))) return salias::unexpected(Error::PlatformFail);
   } else {
     // 临时 UDP connect 只做路由选择，保留实际扇出 socket 的未连接状态。
     const auto targets = peers.empty() ? std::span(&peer, 1) : peers;
+    auto source = parse_ipv4_endpoint({multicast ? "0.0.0.0" : bound, 0});
+    if (!source) return unexpected(source.error());
     for (const auto& target : targets) {
-      auto probe = open_unicast({multicast ? "0.0.0.0" : bound, 0});
+      // 每个目标独立选路，探测套接字无需分配大缓冲或批收发描述符。
+      auto probe = create_nonblocking_udp_fd(/*reuse_addr=*/false, /*reuse_port=*/false,
+                                              /*busy_poll=*/false, /*tune=*/false);
       int mtu = 0;
-      if (probe && probe->connect_peer(target)) mtu = route_mtu(probe->native_handle());
+      if (probe) {
+        if (::bind(*probe, reinterpret_cast<const sockaddr*>(&source->addr), sizeof(sockaddr_in)) == 0 &&
+            ::connect(*probe, reinterpret_cast<const sockaddr*>(&target.addr), sizeof(sockaddr_in)) == 0) {
+          mtu = route_mtu(*probe, cache);
+        }
+        ::close(*probe);
+      }
       if (!limit(mtu)) return salias::unexpected(Error::PlatformFail);
     }
   }
@@ -493,8 +521,7 @@ Result<std::size_t> UdpSocket::send_batch(std::span<OutgoingDatagram> specs) noe
 #endif
 }
 
-Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets,
-                                          bool* drained) noexcept {
+Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets) noexcept {
   if (fd_ < 0) return salias::unexpected(Error::BadConfig);
   if (packets.empty()) return std::size_t{0};
 
@@ -513,7 +540,6 @@ Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets,
     const int rc = ::recvmmsg(fd_, msgs.data(), static_cast<unsigned int>(chunk), MSG_DONTWAIT,
                               nullptr);
     if (rc >= 0) {
-      if (drained && rc > 0) *drained = true;
       std::size_t count = 0;
       for (std::size_t i = 0; i < static_cast<std::size_t>(rc); ++i) {
         if (msgs[i].msg_hdr.msg_flags & MSG_TRUNC) continue;
@@ -542,7 +568,6 @@ Result<std::size_t> UdpSocket::recv_batch(std::span<IncomingDatagram> packets,
 
     const ssize_t n = ::recvmsg(fd_, &msg, MSG_DONTWAIT);
     if (n >= 0) {
-      if (drained) *drained = true;
       if (msg.msg_flags & MSG_TRUNC) continue;
       pkt.size = static_cast<std::size_t>(n);
       ++count;

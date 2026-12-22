@@ -123,10 +123,10 @@ class UdpFixedPublishClaim {
   }
 
  private:
-  UdpFixedPublishClaim(const UdpFixedTxImpl* owner, std::span<std::byte> payload) noexcept
+  UdpFixedPublishClaim(const UdpTxImpl* owner, std::span<std::byte> payload) noexcept
       : owner_(owner), payload_(payload) {}
 
-  const UdpFixedTxImpl* owner_ = nullptr;
+  const UdpTxImpl* owner_ = nullptr;
   std::span<std::byte> payload_{};
 
   template <class, WireSchema>
@@ -156,18 +156,18 @@ class UdpFixedPublisher {
     requires std::same_as<std::remove_cvref_t<U>, T>
   Result<void> send(U&& value) noexcept {
     if (!state_ || !state_->tx) return unexpected(Error::BadConfig);
-    const Error sticky = fixed_udp_tx_sticky_error(state_->tx.get());
+    const Error sticky = udp_tx_sticky_error(state_->tx.get());
     if (sticky != Error::Ok) return unexpected(sticky);
 
     auto pushed = state_->ring.try_push(detail::as_bytes(value));
     if (!pushed && pushed.error() == ring::FastRingError::BackPressured) {
-      auto stepped = step_fixed_udp_tx(state_->tx.get(), true);
+      auto stepped = step_udp_tx(state_->tx.get(), true);
       if (!stepped) return unexpected(stepped.error());
       pushed = state_->ring.try_push(detail::as_bytes(value));
     }
     if (!pushed) return unexpected(map_udp_ring_error(pushed.error()));
-    if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= state_->max_payload_bytes) {
-      return step_fixed_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
+    if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= *state_->max_payload_bytes) {
+      return step_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
     }
     return {};
   }
@@ -189,12 +189,12 @@ class UdpFixedPublisher {
 
   [[nodiscard]] Result<Claim> try_claim() noexcept {
     if (!state_ || !state_->tx) return unexpected(Error::BadConfig);
-    const Error sticky = fixed_udp_tx_sticky_error(state_->tx.get());
+    const Error sticky = udp_tx_sticky_error(state_->tx.get());
     if (sticky != Error::Ok) return unexpected(sticky);
 
     auto claimed = state_->ring.try_claim();
     if (!claimed && claimed.error() == ring::FastRingError::BackPressured) {
-      auto stepped = step_fixed_udp_tx(state_->tx.get(), true);
+      auto stepped = step_udp_tx(state_->tx.get(), true);
       if (!stepped) return unexpected(stepped.error());
       claimed = state_->ring.try_claim();
     }
@@ -211,42 +211,45 @@ class UdpFixedPublisher {
     claim.owner_ = nullptr;
     claim.payload_ = {};
 
-    if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= state_->max_payload_bytes) {
-      return step_fixed_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
+    if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= *state_->max_payload_bytes) {
+      return step_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
     }
     return {};
   }
 
   Result<void> progress() noexcept {
     if (!state_ || !state_->tx) return unexpected(Error::BadConfig);
-    return step_fixed_udp_tx(state_->tx.get(), true);
+    return step_udp_tx(state_->tx.get(), true);
   }
 
   [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
-    return state_ ? fixed_udp_tx_mtu(state_->tx.get()) : 0;
+    return state_ ? udp_tx_mtu(state_->tx.get()) : 0;
   }
   [[nodiscard]] bool is_ready() const noexcept {
-    return state_ && fixed_udp_tx_ready(state_->tx.get());
+    return state_ && udp_tx_ready(state_->tx.get());
   }
   void set_auto_flush(bool enabled) noexcept { auto_flush_ = enabled; }
   [[nodiscard]] bool auto_flush() const noexcept { return auto_flush_; }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+    return state_ ? udp_local_endpoint(state_->tx.get()) : EndpointAddress{};
+  }
   [[nodiscard]] int native_handle() const noexcept {
-    return (state_ && state_->tx) ? fixed_udp_tx_native_handle(state_->tx.get()) : -1;
+    return (state_ && state_->tx) ? udp_tx_native_handle(state_->tx.get()) : -1;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return (state_ && state_->tx) ? fixed_udp_tx_next_timeout(state_->tx.get())
+    return (state_ && state_->tx) ? udp_tx_next_timeout(state_->tx.get())
                                   : std::chrono::nanoseconds::zero();
   }
   Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
     if (!state_ || !state_->tx) return unexpected(Error::BadConfig);
-    return fixed_udp_tx_wait_ready(state_->tx.get(), timeout);
+    return udp_tx_wait_ready(state_->tx.get(), timeout);
   }
 
  private:
   struct State {
     TxRingType ring{};
-    std::shared_ptr<UdpFixedTxImpl> tx{};
-    std::size_t max_payload_bytes = 1448;
+    std::shared_ptr<UdpTxImpl> tx{};
+    const std::size_t* max_payload_bytes = nullptr;
   };
 
   UdpFixedPublisher(std::unique_ptr<State> state, Profile profile) noexcept
@@ -275,10 +278,10 @@ class UdpFixedSubscriber {
 
   Result<std::optional<T>> try_recv_copy() noexcept {
     if (!state_ || !state_->rx) return unexpected(Error::BadConfig);
-    if (auto pumped = pump_fixed_udp_rx(state_->rx.get()); !pumped) {
+    if (auto pumped = pump_udp_rx(state_->rx.get()); !pumped) {
       return unexpected(pumped.error());
     }
-    const Error sticky = fixed_udp_rx_sticky_error(state_->rx.get());
+    const Error sticky = udp_rx_sticky_error(state_->rx.get());
     if (sticky != Error::Ok) return unexpected(sticky);
 
     if constexpr (kSingleProducer) {
@@ -315,7 +318,7 @@ class UdpFixedSubscriber {
       if (!handler) return 0;
     }
 
-    if (!pump_fixed_udp_rx(state_->rx.get())) return 0;
+    if (!pump_udp_rx(state_->rx.get())) return 0;
 
     std::uint32_t received = 0;
     if constexpr (kSingleProducer) {
@@ -366,35 +369,38 @@ class UdpFixedSubscriber {
 
   Result<void> progress() noexcept {
     if (!state_ || !state_->rx) return unexpected(Error::BadConfig);
-    if (auto r = pump_fixed_udp_rx(state_->rx.get()); !r) return unexpected(r.error());
-    const Error sticky = fixed_udp_rx_sticky_error(state_->rx.get());
+    if (auto r = pump_udp_rx(state_->rx.get()); !r) return unexpected(r.error());
+    const Error sticky = udp_rx_sticky_error(state_->rx.get());
     if (sticky != Error::Ok) return unexpected(sticky);
     return {};
   }
 
   [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
-    return state_ ? fixed_udp_rx_mtu(state_->rx.get()) : 0;
+    return state_ ? udp_rx_mtu(state_->rx.get()) : 0;
   }
   [[nodiscard]] bool is_ready() const noexcept {
-    return state_ && fixed_udp_rx_ready(state_->rx.get());
+    return state_ && udp_rx_ready(state_->rx.get());
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+    return state_ ? udp_local_endpoint(state_->rx.get()) : EndpointAddress{};
   }
   [[nodiscard]] int native_handle() const noexcept {
-    return (state_ && state_->rx) ? fixed_udp_rx_native_handle(state_->rx.get()) : -1;
+    return (state_ && state_->rx) ? udp_rx_native_handle(state_->rx.get()) : -1;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return (state_ && state_->rx) ? fixed_udp_rx_next_timeout(state_->rx.get())
+    return (state_ && state_->rx) ? udp_rx_next_timeout(state_->rx.get())
                                   : std::chrono::nanoseconds::zero();
   }
   Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
     if (!state_ || !state_->rx) return unexpected(Error::BadConfig);
-    return fixed_udp_rx_wait_ready(state_->rx.get(), timeout);
+    return udp_rx_wait_ready(state_->rx.get(), timeout);
   }
 
  private:
   struct State {
     std::array<RxRingType, ProducerCount> lanes{};
     std::array<std::uint64_t, ProducerCount> last_sm_slot{};
-    std::shared_ptr<UdpFixedRxImpl> rx{};
+    std::shared_ptr<UdpRxImpl> rx{};
     std::size_t sm_threshold_slots = 1;
   };
 
@@ -404,7 +410,7 @@ class UdpFixedSubscriber {
     const std::uint64_t consumed = state_->lanes[idx].consumed_head();
     if (consumed - state_->last_sm_slot[idx] >= state_->sm_threshold_slots) {
       state_->last_sm_slot[idx] = consumed;
-      notify_fixed_udp_rx_consumed(state_->rx.get(), idx, consumed);
+      notify_udp_rx_consumed(state_->rx.get(), idx, consumed);
     }
   }
 
@@ -500,7 +506,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
       auto tx = detail::udp::open_fixed_udp_publisher(
           state_, index, detail::udp::make_fixed_tx_ops(&pub_state->ring), false);
       if (!tx) return unexpected(tx.error());
-      pub_state->max_payload_bytes = detail::udp::fixed_udp_tx_payload(tx->get());
+      pub_state->max_payload_bytes = detail::udp::udp_tx_payload(tx->get());
       pub_state->tx = std::move(*tx);
       return Publisher(std::move(pub_state), detail::udp::fixed_udp_profile(state_.get()));
     } catch (const std::bad_alloc&) {

@@ -157,6 +157,154 @@ std::string unique_shm_name(const char* tag) {
          std::to_string(seq.fetch_add(1, std::memory_order_relaxed));
 }
 
+TEST(UdpRingsUnitTest, LateReadyCannotReviveEvictedPreRegistration) {
+  using namespace salias::udp;
+  static_assert(subscriber_token(0x8000'0000u) != 0);
+  static_assert(subscriber_token(0xffff'ffffu) == 0x7fff'ffffu);
+  using Status = RemoteConsumerTable::UpsertStatus;
+  RemoteConsumerTable table(2);
+  const auto ep = parse_ipv4_endpoint({"127.0.0.1", 9090}).value();
+  table.pre_register_peer(ep);
+  EXPECT_EQ(table.evict_slow_consumers(1, 16, 2, {}), 0u);
+  ASSERT_EQ(table.evict_slow_consumers(4, 16, 2, {}), 1u);
+  EXPECT_EQ(table.upsert(42, ep, 0, 4096, 16, 5), Status::AlreadyEvicted);
+  EXPECT_EQ(table.upsert(42, ep, 0, 4096, 16, 5, false), Status::AlreadyEvicted);
+  EXPECT_TRUE(table.is_evicted(42, ep));
+  EXPECT_EQ(table.active_count(), 0u);
+}
+
+TEST(UdpSpmcTest, LateReadyAfterPreHandshakeEvictionLeavesOnlyHealthyPeer) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 3047, .num_consumers = 2,
+                        .fanout = salias::UdpFanout::MultiUnicast, .ring_bytes = 16384,
+                        .slow_consumer_timeout = 50ms};
+  auto fast = Raw::create(cfg).value().subscriber(0).value();
+  auto slow = Raw::create(cfg).value().subscriber(1).value();
+  cfg.unicast_peers = {fast.local_endpoint(), slow.local_endpoint()};
+  auto tx = Raw::connect(cfg).value();
+  auto pub = tx.publisher().value();
+  ASSERT_TRUE(fast.wait_ready(1s));
+  ASSERT_TRUE(pub.progress());
+  ASSERT_FALSE(pub.wait_ready(0ms));
+  ASSERT_EQ(tx.connected_consumer_count(), 2u);
+  const std::vector<std::byte> payload(4088);
+  ASSERT_TRUE(pub.send(payload));
+  ASSERT_TRUE(pub.progress());
+  const auto limit = std::chrono::steady_clock::now() + 1s;
+  while (tx.connected_consumer_count() == 2 && std::chrono::steady_clock::now() < limit) {
+    if (auto msg = fast.try_recv()) fast.release(*msg);
+    ASSERT_TRUE(pub.progress());
+    std::this_thread::sleep_for(100us);
+  }
+  ASSERT_EQ(tx.connected_consumer_count(), 1u);
+  // 现在才让慢端处理积压的 HELLO 和 RESET，确认其 READY 不会重新占用窗口。
+  auto status = slow.progress();
+  while (status && std::chrono::steady_clock::now() < limit) status = slow.progress();
+  ASSERT_FALSE(status);
+  EXPECT_EQ(status.error(), salias::Error::SessionLost);
+  ASSERT_TRUE(pub.progress());
+  EXPECT_EQ(tx.connected_consumer_count(), 1u);
+  EXPECT_TRUE(pub.wait_ready(0ms));
+}
+
+TEST(UdpSpmcTest, NonzeroReaderUsesAdvertisedPortAndReopenCannotDuplicatePeer) {
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spmc, Tick24Schema, 64, 1, 2,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 3044, .fanout = salias::UdpFanout::MultiUnicast};
+  auto rx = Fixed::create(cfg).value();
+  cfg.unicast_peers = {rx.local_endpoint()};
+  auto tx = Fixed::connect(cfg).value();
+  auto pub = tx.publisher().value();
+  {
+    auto sub = rx.subscriber(1).value();
+    EXPECT_EQ(sub.local_endpoint(), rx.local_endpoint());
+    ASSERT_TRUE(sub.wait_ready(1s));
+    ASSERT_TRUE(pub.wait_ready(1s));
+    ASSERT_TRUE(pub.send(Tick24{.seq = 1}));
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    std::optional<Tick24> msg;
+    while (!msg && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress());
+      msg = sub.try_recv_copy().value();
+    }
+    ASSERT_TRUE(msg);
+    EXPECT_EQ(msg->seq, 1u);
+  }
+  auto next = rx.subscriber(1).value();
+  ASSERT_TRUE(pub.wait_ready(1s));
+  ASSERT_TRUE(next.wait_ready(1s));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (pub.progress() && std::chrono::steady_clock::now() < deadline) (void)next.progress();
+  auto error = pub.progress();
+  ASSERT_FALSE(error);
+  EXPECT_EQ(error.error(), salias::Error::SessionLost);
+  EXPECT_EQ(tx.connected_consumer_count(), 0u);
+}
+
+TEST(UdpSpmcTest, RejectsUntrackedAndDuplicateTargets) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 3045, .fanout = salias::UdpFanout::MultiUnicast};
+  cfg.unicast_peers = {{"127.0.0.1", 12345}, {"127.0.0.1", 12346}};
+  EXPECT_FALSE(Raw::connect(cfg));
+  cfg.num_consumers = 2;
+  EXPECT_TRUE(Raw::connect(cfg));
+  cfg.unicast_peers.back() = cfg.unicast_peers.front();
+  EXPECT_FALSE(Raw::connect(cfg));
+  cfg.unicast_peers.clear();
+  cfg.num_consumers = 65;
+  EXPECT_FALSE(Raw::connect(cfg));
+}
+
+TEST(UdpSpmcTest, LastEvictionDuringPartialSendUsesFrameBoundary) {
+  using namespace salias::udp;
+  using namespace salias::detail::udp;
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 3046, .num_consumers = 2,
+                        .fanout = salias::UdpFanout::Multicast, .ring_bytes = 16384,
+                        .mtu_bytes = 512, .slow_consumer_timeout = 20ms};
+  cfg.peer = {"239.255.10.31", pick_unused_port()};
+  cfg.multicast_interface = "127.0.0.1";
+  auto rx = Raw::create(cfg).value();
+  auto first = rx.subscriber(0).value();
+  auto socket = UdpSocket::open_multicast_tx(cfg.local, cfg.multicast_interface, 1, true).value();
+  const auto group = parse_ipv4_endpoint(cfg.peer).value();
+  std::array<std::byte, 32768> storage{};
+  UdpVarTxRing ring({}, storage.data(), 16384);
+  std::atomic<std::uint32_t> members{0};
+  UdpSpmcTxCore core(cfg, salias::detail::kRawPayloadSchema, 6, false, 1, 16384,
+                     std::move(socket), group, {}, 0, &members, 0);
+  core.bind_var_ring(&ring);
+  core.send_initial_hello();
+  ASSERT_TRUE(first.wait_ready(1s));
+  ASSERT_TRUE(core.wait_ready(1s));
+  ASSERT_TRUE(ring.try_push(std::vector<std::byte>(1200, std::byte{0x7f})));
+  ring.advance_sent(core.max_payload_bytes());  // 模拟内核只接收第一个分片。
+  ASSERT_TRUE(core.step(false));
+  std::this_thread::sleep_for(30ms);
+  ASSERT_TRUE(core.step(false));
+  ASSERT_EQ(members.load(), 0u);
+  ASSERT_EQ(ring.acked_head(), ring.committed_tail());
+  ASSERT_EQ(ring.sent_cursor(), ring.committed_tail());
+  auto late = rx.subscriber(1).value();
+  core.send_initial_hello();
+  ASSERT_TRUE(late.wait_ready(1s));
+  ASSERT_TRUE(core.wait_ready(1s));
+  const int value = 42;
+  ASSERT_TRUE(ring.try_push(salias::detail::as_bytes(value)));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < deadline) {
+    ASSERT_TRUE(core.step(true));
+    if (auto got = late.try_recv_copy<int>().value()) {
+      EXPECT_EQ(*got, value);
+      return;
+    }
+  }
+  FAIL() << "late member could not decode the first complete frame";
+}
+
 TEST(UdpRingsUnitTest, EvictedMembersDoNotUseActiveSlots) {
   using Table = salias::udp::RemoteConsumerTable;
   using Status = Table::UpsertStatus;
@@ -191,6 +339,7 @@ TEST(UdpSpmcTest, MulticastPublisherReportsItsBoundSocket) {
     socklen_t length = sizeof(actual);
     ASSERT_EQ(::getsockname(pub.native_handle(), reinterpret_cast<sockaddr*>(&actual), &length), 0);
     EXPECT_EQ(endpoint, ch.local_endpoint());
+    EXPECT_EQ(pub.local_endpoint(), endpoint);
     EXPECT_EQ(endpoint.address, expected.address);
     EXPECT_EQ(endpoint.address, ::inet_ntoa(actual.sin_addr));
     EXPECT_EQ(endpoint.port, ntohs(actual.sin_port));
@@ -261,14 +410,17 @@ TEST(UdpSpmcTest, PartialMultiUnicastHandshakeKeepsConservativeWindow) {
                                   salias::Transport::Udp>;
   const auto window = std::max<std::size_t>(16384, ::getpagesize());
   salias::UdpConfig cfg{.channel_id = 3043, .ring_bytes = 4 * window};
+  cfg.mtu_bytes = 1200;
   auto large = Channel::create(cfg).value();
   auto first = large.subscriber().value();
   cfg.ring_bytes = window;
+  cfg.mtu_bytes = 512;
   auto small = Channel::create(cfg).value();
   auto second = small.subscriber().value();
   cfg.ring_bytes = 4 * window;
   cfg.num_consumers = 2;
   cfg.fanout = salias::UdpFanout::MultiUnicast;
+  cfg.mtu_bytes = 0;
   cfg.unicast_peers = {large.local_endpoint(), small.local_endpoint()};
   auto pub = Channel::connect(cfg).value().publisher().value();
   ASSERT_TRUE(first.wait_ready(1s));
@@ -279,6 +431,7 @@ TEST(UdpSpmcTest, PartialMultiUnicastHandshakeKeepsConservativeWindow) {
   EXPECT_EQ(pending.error(), salias::Error::BackPressured);
   ASSERT_TRUE(second.wait_ready(1s));
   ASSERT_TRUE(pub.wait_ready(1s));
+  EXPECT_EQ(pub.effective_mtu_bytes(), 512u);
   auto rejected = pub.send(payload);
   ASSERT_FALSE(rejected);
   EXPECT_EQ(rejected.error(), salias::Error::MessageTooLarge);

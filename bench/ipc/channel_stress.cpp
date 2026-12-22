@@ -267,17 +267,27 @@ bool latest_raw(const std::string& name, int round) {
   }
   report("latest_raw_wrap", round, kMessages, Clock::now() - start);
   auto lag = reader.try_recv_copy(buffer);
-  if (lag || lag.error() != salias::Error::Lagged) return false;
-  auto next = reader.lagged_messages();
+  if (lag || lag.error() != salias::Error::Lagged || reader.lagged_messages() != kMessages - 1) {
+    return false;
+  }
+  auto latest = reader.try_recv_copy(buffer);
+  if (!latest || *latest != sizeof(Payload) ||
+      std::bit_cast<Payload>(buffer).sequence != kMessages - 1) return false;
+
+  // 追到最新位置只剩一条可读消息，单次读取可能短于时钟分辨率。另备一批再计时。
+  constexpr unsigned window = 64;
+  for (unsigned i = 0; i < window; ++i) {
+    const Payload value{1, i};
+    if (!pub.send(std::as_bytes(std::span{&value, 1}))) return false;
+  }
   start = Clock::now();
-  while (next < kMessages) {
+  for (unsigned i = 0; i < window; ++i) {
     auto msg = reader.try_recv_copy(buffer);
-    if (!msg || *msg != sizeof(Payload) || std::bit_cast<Payload>(buffer).sequence != next++) {
+    if (!msg || *msg != sizeof(Payload) || std::bit_cast<Payload>(buffer).sequence != i) {
       return false;
     }
   }
-  report("latest_checked", round, kMessages - reader.lagged_messages(), Clock::now() - start);
-  constexpr unsigned window = 64;
+  report("latest_checked", round, window, Clock::now() - start);
   start = Clock::now();
   for (std::uint32_t i = 0; i < kMessages; i += window) {
     for (std::uint32_t j = 0; j < window; ++j) {

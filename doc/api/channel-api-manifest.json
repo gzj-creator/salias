@@ -329,7 +329,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/publisher.hpp",
-        "line": 99,
+        "line": 102,
         "declaration": "class Publisher<M, RawPayloadSchema> {"
       },
       "replacement": "salias::Publisher<Mode, Schema> (self)",
@@ -365,7 +365,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/publisher.hpp",
-        "line": 52,
+        "line": 55,
         "declaration": "class PublishClaim<M, RawPayloadSchema> {"
       },
       "replacement": "salias::PublishClaim<Mode, Schema> (self)",
@@ -1344,7 +1344,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "UDP endpoints resolve mtu_bytes=0 at startup and expose effective_mtu_bytes()."
+      "notes": "UDP endpoints expose local_endpoint() and effective_mtu_bytes(). Automatic MTU starts with the local route budget and can shrink on READY."
     },
     {
       "name": "salias::BothConfig",
@@ -1362,7 +1362,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "Generic Both egress reserves an additional slot. Blocking ingress receives observe terminal bridge errors. Fixed ingress accepts one lane per UDP producer."
+      "notes": "Generic Both egress reserves an additional slot. Raw and typed bridges preserve TTL. Egress uses udp.producer_id and ingress accepts one lane per UDP producer. Blocking ingress receives observe terminal bridge errors."
     },
     {
       "name": "salias::BadExpectedAccess",
@@ -1424,7 +1424,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 584,
+        "line": 572,
         "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpEgressBridge (self)",
@@ -1442,7 +1442,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 621,
+        "line": 606,
         "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpIngressBridge (self)",

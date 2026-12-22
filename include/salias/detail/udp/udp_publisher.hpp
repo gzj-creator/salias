@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <concepts>
@@ -33,12 +34,10 @@
 namespace salias::detail::udp {
 
 struct UdpVarChannelImpl;
-struct UdpVarTxImpl;
-struct UdpVarRxImpl;
 
 struct UdpFixedChannelImpl;
-struct UdpFixedTxImpl;
-struct UdpFixedRxImpl;
+struct UdpTxImpl;
+struct UdpRxImpl;
 
 inline constexpr Error map_udp_publish_error(channel::PublishError err) noexcept {
   switch (err) {
@@ -70,12 +69,18 @@ inline constexpr Error map_udp_ring_error(ring::FastRingError err) noexcept {
 // 由 src/udp/udp_channel.cpp 实现的底层非阻塞钩子（严禁暴露 OS Socket 类型）
 std::uint64_t udp_monotonic_now_ns() noexcept;
 
+inline std::uint64_t udp_deadline(std::chrono::nanoseconds ttl) noexcept {
+  const auto now = udp_monotonic_now_ns();
+  const auto available = std::numeric_limits<std::uint64_t>::max() - now;
+  return now + std::min(available, static_cast<std::uint64_t>(ttl.count()));
+}
+
 enum class ControlPoll { Always, Automatic, AlreadyPolled };
 
 struct VarTxBinding {
-  std::shared_ptr<UdpVarTxImpl> handle{};
+  std::shared_ptr<UdpTxImpl> handle{};
   UdpVarTxRing* ring = nullptr;
-  std::size_t max_payload_bytes = 1448;
+  const std::size_t* max_payload_bytes = nullptr;
   bool* auto_flush = nullptr;
 };
 
@@ -91,14 +96,15 @@ std::uint32_t var_udp_connected_consumers(const UdpVarChannelImpl* ch) noexcept;
 Result<VarTxBinding> open_var_udp_publisher(const std::shared_ptr<UdpVarChannelImpl>& ch,
                                             std::size_t producer_index,
                                             std::size_t required_frame_bytes = 0) noexcept;
-Result<void> step_var_udp_tx(UdpVarTxImpl* tx, bool flush_now,
+EndpointAddress udp_local_endpoint(const UdpTxImpl* tx) noexcept;
+Result<void> step_udp_tx(UdpTxImpl* tx, bool flush_now,
                               ControlPoll poll = ControlPoll::Always) noexcept;
-bool var_udp_tx_ready(const UdpVarTxImpl* tx) noexcept;
-std::uint16_t var_udp_tx_mtu(const UdpVarTxImpl* tx) noexcept;
-Error var_udp_tx_sticky_error(const UdpVarTxImpl* tx) noexcept;
-int var_udp_tx_native_handle(const UdpVarTxImpl* tx) noexcept;
-std::chrono::nanoseconds var_udp_tx_next_timeout(const UdpVarTxImpl* tx) noexcept;
-Result<void> var_udp_tx_wait_ready(UdpVarTxImpl* tx, std::chrono::milliseconds timeout) noexcept;
+bool udp_tx_ready(const UdpTxImpl* tx) noexcept;
+std::uint16_t udp_tx_mtu(const UdpTxImpl* tx) noexcept;
+Error udp_tx_sticky_error(const UdpTxImpl* tx) noexcept;
+int udp_tx_native_handle(const UdpTxImpl* tx) noexcept;
+std::chrono::nanoseconds udp_tx_next_timeout(const UdpTxImpl* tx) noexcept;
+Result<void> udp_tx_wait_ready(UdpTxImpl* tx, std::chrono::milliseconds timeout) noexcept;
 
 // 定长环无虚函数类型擦除回调表（使任意用户 sizeof(T)/CapacitySlots 在用户 TU 内联操作环，同时复用 libsalias.a 网络栈）
 struct FixedSlicePair {
@@ -109,8 +115,6 @@ struct FixedSlicePair {
 
 struct FixedTxRingOps {
   void* ctx = nullptr;
-  std::size_t payload_size = 0;
-  std::size_t capacity_slots = 0;
   FixedSlicePair (*slice_slots)(const void* ctx, std::uint64_t start_seq,
                                 std::size_t max_slots) noexcept = nullptr;
   void (*advance_sent)(void* ctx, std::uint64_t new_sent) noexcept = nullptr;
@@ -124,8 +128,6 @@ template <class FixedTxRingType>
 FixedTxRingOps make_fixed_tx_ops(FixedTxRingType* ring) noexcept {
   FixedTxRingOps ops{};
   ops.ctx = ring;
-  ops.payload_size = FixedTxRingType::payload_size();
-  ops.capacity_slots = FixedTxRingType::capacity_slots();
   ops.slice_slots = [](const void* c, std::uint64_t start, std::size_t max_s) noexcept {
     const auto s = static_cast<const FixedTxRingType*>(c)->slice_slots(start, max_s);
     return FixedSlicePair{s.first, s.second, s.slot_count};
@@ -156,20 +158,11 @@ Result<std::shared_ptr<UdpFixedChannelImpl>> open_fixed_udp_channel(
 EndpointAddress fixed_udp_local_endpoint(const UdpFixedChannelImpl* ch) noexcept;
 std::uint32_t fixed_udp_connected_consumers(const UdpFixedChannelImpl* ch) noexcept;
 
-Result<std::shared_ptr<UdpFixedTxImpl>> open_fixed_udp_publisher(
+Result<std::shared_ptr<UdpTxImpl>> open_fixed_udp_publisher(
     const std::shared_ptr<UdpFixedChannelImpl>& ch, std::size_t producer_index,
     FixedTxRingOps ring_ops, bool strict_bridge) noexcept;
 Profile fixed_udp_profile(const UdpFixedChannelImpl* ch) noexcept;
-std::size_t fixed_udp_tx_payload(const UdpFixedTxImpl* tx) noexcept;
-Result<void> step_fixed_udp_tx(UdpFixedTxImpl* tx, bool flush_now,
-                              ControlPoll poll = ControlPoll::Always) noexcept;
-bool fixed_udp_tx_ready(const UdpFixedTxImpl* tx) noexcept;
-std::uint16_t fixed_udp_tx_mtu(const UdpFixedTxImpl* tx) noexcept;
-Error fixed_udp_tx_sticky_error(const UdpFixedTxImpl* tx) noexcept;
-int fixed_udp_tx_native_handle(const UdpFixedTxImpl* tx) noexcept;
-std::chrono::nanoseconds fixed_udp_tx_next_timeout(const UdpFixedTxImpl* tx) noexcept;
-Result<void> fixed_udp_tx_wait_ready(UdpFixedTxImpl* tx, std::chrono::milliseconds timeout) noexcept;
-
+const std::size_t* udp_tx_payload(const UdpTxImpl* tx) noexcept;
 }  // namespace salias::detail::udp
 
 namespace salias {
@@ -202,7 +195,7 @@ class PublishClaim<M, RawPayloadSchema, Transport::Udp> {
   [[nodiscard]] std::span<std::byte> payload() noexcept { return claim_.payload; }
 
  private:
-  PublishClaim(const detail::udp::UdpVarTxImpl* owner, channel::Claim claim) noexcept
+  PublishClaim(const detail::udp::UdpTxImpl* owner, channel::Claim claim) noexcept
       : owner_(owner), claim_(claim), committed_(false) {}
 
   void mark_committed() noexcept {
@@ -211,7 +204,7 @@ class PublishClaim<M, RawPayloadSchema, Transport::Udp> {
     committed_ = true;
   }
 
-  const detail::udp::UdpVarTxImpl* owner_ = nullptr;
+  const detail::udp::UdpTxImpl* owner_ = nullptr;
   channel::Claim claim_{};
   bool committed_ = true;
 
@@ -248,13 +241,13 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     if (payload_len > std::numeric_limits<std::uint32_t>::max()) {
       return unexpected(Error::MessageTooLarge);
     }
-    const Error sticky = detail::udp::var_udp_tx_sticky_error(tx_.get());
+    const Error sticky = detail::udp::udp_tx_sticky_error(tx_.get());
     if (sticky != Error::Ok) return unexpected(sticky);
 
     auto claimed = ring_->try_claim(static_cast<std::uint32_t>(payload_len));
     if (!claimed && claimed.error() == channel::PublishError::BackPressured) {
       // 尝试非阻塞吸收对端 SM 推进窗口后重试一次
-      auto stepped = detail::udp::step_var_udp_tx(tx_.get(), true);
+      auto stepped = detail::udp::step_udp_tx(tx_.get(), true);
       if (!stepped) return unexpected(stepped.error());
       claimed = ring_->try_claim(static_cast<std::uint32_t>(payload_len));
     }
@@ -268,16 +261,15 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     if (payload_len > std::numeric_limits<std::uint32_t>::max()) {
       return unexpected(Error::MessageTooLarge);
     }
-    const Error sticky = detail::udp::var_udp_tx_sticky_error(tx_.get());
+    const Error sticky = detail::udp::udp_tx_sticky_error(tx_.get());
     if (sticky != Error::Ok) return unexpected(sticky);
 
-    const std::uint64_t now_ns = detail::udp::udp_monotonic_now_ns();
-    const std::uint64_t rel_ttl = static_cast<std::uint64_t>(ttl.count());
-    auto claimed = ring_->try_claim(static_cast<std::uint32_t>(payload_len), rel_ttl, now_ns);
+    const auto deadline = detail::udp::udp_deadline(ttl);
+    auto claimed = ring_->try_claim(static_cast<std::uint32_t>(payload_len), deadline);
     if (!claimed && claimed.error() == channel::PublishError::BackPressured) {
-      auto stepped = detail::udp::step_var_udp_tx(tx_.get(), true);
+      auto stepped = detail::udp::step_udp_tx(tx_.get(), true);
       if (!stepped) return unexpected(stepped.error());
-      claimed = ring_->try_claim(static_cast<std::uint32_t>(payload_len), rel_ttl, now_ns);
+      claimed = ring_->try_claim(static_cast<std::uint32_t>(payload_len), deadline);
     }
     if (!claimed) return unexpected(detail::udp::map_udp_publish_error(claimed.error()));
     return ClaimType(tx_.get(), *claimed);
@@ -287,15 +279,13 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     if (claim.committed_ || !tx_ || !ring_ || claim.owner_ != tx_.get()) {
       return unexpected(Error::BadConfig);
     }
-    const bool has_ttl = (claim.claim_.meta & detail::udp::kVarFlagHasExpiry) != 0;
-    const std::uint64_t now_ns = has_ttl ? detail::udp::udp_monotonic_now_ns() : 0u;
-    if (!ring_->commit(claim.claim_, now_ns)) {
+    if (!ring_->commit(claim.claim_)) {
       return unexpected(Error::BadConfig);
     }
     claim.mark_committed();
 
-    if (*auto_flush_ || ring_->unsent_bytes() >= max_payload_bytes_) {
-      return detail::udp::step_var_udp_tx(tx_.get(), true, detail::udp::ControlPoll::Automatic);
+    if (*auto_flush_ || ring_->unsent_bytes() >= *max_payload_bytes_) {
+      return detail::udp::step_udp_tx(tx_.get(), true, detail::udp::ControlPoll::Automatic);
     }
     return {};
   }
@@ -339,17 +329,17 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   Result<std::size_t> send_batch_for(std::span<const std::span<const std::byte>> payloads,
                                      std::chrono::nanoseconds ttl) noexcept {
     if (ttl.count() < 0) return unexpected(Error::BadConfig);
-    return send_batch_impl(payloads, static_cast<std::uint64_t>(ttl.count()));
+    return send_batch_impl(payloads, detail::udp::udp_deadline(ttl));
   }
 
   /// 推进控制面（SM/NAK 重传/心跳）并冲刷所有待发环切片。
   Result<void> progress() noexcept {
     if (!tx_) return unexpected(Error::BadConfig);
-    return detail::udp::step_var_udp_tx(tx_.get(), true);
+    return detail::udp::step_udp_tx(tx_.get(), true);
   }
 
   [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
-    return detail::udp::var_udp_tx_mtu(tx_.get());
+    return detail::udp::udp_tx_mtu(tx_.get());
   }
 
   /// Throughput 默认合包，批末须调用 progress()。LowLatency 默认逐条刷新。
@@ -358,17 +348,20 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   }
   [[nodiscard]] bool auto_flush() const noexcept { return tx_ && *auto_flush_; }
 
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+    return detail::udp::udp_local_endpoint(tx_.get());
+  }
   [[nodiscard]] int native_handle() const noexcept {
-    return tx_ ? detail::udp::var_udp_tx_native_handle(tx_.get()) : -1;
+    return tx_ ? detail::udp::udp_tx_native_handle(tx_.get()) : -1;
   }
 
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    return tx_ ? detail::udp::var_udp_tx_next_timeout(tx_.get()) : std::chrono::nanoseconds::zero();
+    return tx_ ? detail::udp::udp_tx_next_timeout(tx_.get()) : std::chrono::nanoseconds::zero();
   }
 
   Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
     if (!tx_) return unexpected(Error::BadConfig);
-    return detail::udp::var_udp_tx_wait_ready(tx_.get(), timeout);
+    return detail::udp::udp_tx_wait_ready(tx_.get(), timeout);
   }
 
  private:
@@ -379,9 +372,9 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
         auto_flush_(binding.auto_flush) {}
 
   Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
-                                      std::optional<std::uint64_t> rel_ttl_ns) noexcept {
+                                      std::optional<std::uint64_t> deadline) noexcept {
     if (!tx_ || !ring_) return unexpected(Error::BadConfig);
-    const Error sticky = detail::udp::var_udp_tx_sticky_error(tx_.get());
+    const Error sticky = detail::udp::udp_tx_sticky_error(tx_.get());
     if (sticky != Error::Ok) return unexpected(sticky);
     if (payloads.empty()) return std::size_t{0};
 
@@ -392,13 +385,18 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     }
 
     // 先吸收一次网络返回的控制包，腾出最大滑窗
-    if (auto stepped = detail::udp::step_var_udp_tx(tx_.get(), false); !stepped) {
+    if (auto stepped = detail::udp::step_udp_tx(tx_.get(), false); !stepped) {
       return unexpected(stepped.error());
     }
 
     std::size_t count = 0;
     for (const auto p : payloads) {
-      auto pushed = ring_->try_push(p, rel_ttl_ns);
+      auto pushed = ring_->try_push(p, deadline);
+      if (!pushed && !count && pushed.error() == channel::PublishError::BackPressured) {
+        auto retry = detail::udp::step_udp_tx(tx_.get(), true);
+        if (!retry) return unexpected(retry.error());
+        pushed = ring_->try_push(p, deadline);
+      }
       if (!pushed) {
         if (count == 0) {
           return unexpected(detail::udp::map_udp_publish_error(pushed.error()));
@@ -408,16 +406,14 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
       ++count;
     }
 
-    auto flushed = detail::udp::step_var_udp_tx(tx_.get(), true, detail::udp::ControlPoll::AlreadyPolled);
-    if (!flushed && count == 0) {
-      return unexpected(flushed.error());
-    }
+    // 已提交的前缀不能由调用方重发，终止错误由下一次 progress 或发布报告。
+    (void)detail::udp::step_udp_tx(tx_.get(), true, detail::udp::ControlPoll::AlreadyPolled);
     return count;
   }
 
-  std::shared_ptr<detail::udp::UdpVarTxImpl> tx_{};
+  std::shared_ptr<detail::udp::UdpTxImpl> tx_{};
   detail::udp::UdpVarTxRing* ring_ = nullptr;
-  std::size_t max_payload_bytes_ = 1448;
+  const std::size_t* max_payload_bytes_ = nullptr;
   bool* auto_flush_ = nullptr;
 
   template <Mode, class, Transport>
@@ -496,6 +492,7 @@ class Publisher<M, Schema, Transport::Udp> {
   Result<void> progress() noexcept { return publisher_.progress(); }
   void set_auto_flush(bool enabled) noexcept { publisher_.set_auto_flush(enabled); }
   [[nodiscard]] bool auto_flush() const noexcept { return publisher_.auto_flush(); }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return publisher_.local_endpoint(); }
   [[nodiscard]] int native_handle() const noexcept { return publisher_.native_handle(); }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
     return publisher_.next_timeout();

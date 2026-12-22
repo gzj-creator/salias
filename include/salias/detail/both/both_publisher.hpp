@@ -25,18 +25,34 @@ class BridgeState {
  public:
   virtual ~BridgeState() = default;
   bool step() noexcept {
-    if (busy_.test_and_set(std::memory_order_acquire)) return false;
-    const bool work = drive();
+    if (busy_.test(std::memory_order_relaxed) || busy_.test_and_set(std::memory_order_acquire)) return false;
+    const bool work = drive_once();
     busy_.clear(std::memory_order_release);
     return work;
   }
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    if (busy_.test_and_set(std::memory_order_acquire)) return {};
-    const auto timeout = timeout_impl();
+    if (busy_.test(std::memory_order_relaxed) || busy_.test_and_set(std::memory_order_acquire)) return {};
+    auto timeout = timeout_impl();
+    constexpr auto retry = std::chrono::microseconds{50};
+    if (backpressured_ && (timeout == std::chrono::nanoseconds::zero() || timeout > retry)) {
+      timeout = retry;
+    }
     busy_.clear(std::memory_order_release);
     return timeout;
   }
-  const std::atomic<Error>& terminal_error() const noexcept { return error_; }
+  // 仅在启动专用线程之前调用。业务订阅者只持有终止通知，避免延长 socket 的生命周期。
+  std::shared_ptr<const std::atomic<Error>> share_terminal_error() {
+    terminal_ = std::make_shared<std::atomic<Error>>(Error::Ok);
+    return terminal_;
+  }
+  // DedicatedThread 的执行权由 BridgePump 独占。
+  bool drive_once() noexcept {
+    backpressured_ = false;
+    const bool work = drive();
+    if (batch_forwarded_) forwarded_.fetch_add(std::exchange(batch_forwarded_, 0), std::memory_order_relaxed);
+    if (batch_dropped_) dropped_remote_.fetch_add(std::exchange(batch_dropped_, 0), std::memory_order_relaxed);
+    return work;
+  }
   // 后台线程已经退出。仍持有订阅端的调用方可以排空 SHM 并结束等待。
   void finish_ingress() noexcept {
     if (!failed()) fail(Error::SessionLost);
@@ -69,6 +85,7 @@ class BridgeState {
   bool failed() const noexcept { return error_.load(std::memory_order_relaxed) != Error::Ok; }
   bool fail(Error error) noexcept {
     error_.store(error, std::memory_order_release);
+    if (terminal_) terminal_->store(error, std::memory_order_release);
     return false;
   }
   bool can_read_local(Result<void> control, bool ready) noexcept {
@@ -77,18 +94,19 @@ class BridgeState {
     return admitted(ready);
   }
   bool admitted(bool ready) noexcept {
-    if (ready && !ready_.load(std::memory_order_relaxed)) {
-      ready_.store(true, std::memory_order_release);
+    if (ready != ready_.load(std::memory_order_relaxed)) {
+      ready_.store(ready, std::memory_order_release);
     }
     return ready || !strict_;
   }
   // 返回 true 才能释放源消息。严格模式只有临时背压可在下一轮重试。
   bool finish_frame(Error error, std::size_t count = 1) noexcept {
     if (error == Error::Ok) {
-      forwarded_.fetch_add(count, std::memory_order_relaxed);
+      batch_forwarded_ += count;
     } else if (!strict_) {
-      dropped_remote_.fetch_add(count, std::memory_order_relaxed);
+      batch_dropped_ += count;
     } else if (error == Error::BackPressured) {
+      backpressured_ = true;
       return false;
     } else {
       return fail(error);
@@ -100,6 +118,10 @@ class BridgeState {
   virtual bool drive() noexcept = 0;
   virtual std::chrono::nanoseconds timeout_impl() const noexcept = 0;
   mutable std::atomic_flag busy_{};
+  std::shared_ptr<std::atomic<Error>> terminal_;
+  std::size_t batch_forwarded_ = 0;
+  std::size_t batch_dropped_ = 0;
+  bool backpressured_ = false;
   bool strict_;
   bool drain_local_;
   std::atomic<bool> ready_{false};

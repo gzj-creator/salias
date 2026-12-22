@@ -50,6 +50,9 @@ class RemoteConsumerTable {
     Added = 1,
     AlreadyEvicted = 2,
     Full = 3,
+    IdentityChanged,
+    InvalidWindow,
+    Unknown,
   };
 
   struct EvictedPeer {
@@ -57,9 +60,11 @@ class RemoteConsumerTable {
     std::uint32_t token = 0;
   };
 
-  explicit RemoteConsumerTable(std::uint16_t max_consumers = kMaxRemoteConsumers) noexcept
+  explicit RemoteConsumerTable(std::uint16_t max_consumers = kMaxRemoteConsumers,
+                               bool shared_endpoint = true) noexcept
       : max_consumers_(static_cast<std::uint16_t>(
-            std::clamp<std::size_t>(max_consumers, 1u, kMaxRemoteConsumers))) {
+            std::clamp<std::size_t>(max_consumers, 1u, kMaxRemoteConsumers))),
+        shared_endpoint_(shared_endpoint) {
     consumed_.fill(kInactiveCursor);
     window_cap_.fill(kInactiveCursor);
     stall_since_ns_.fill(0);
@@ -106,88 +111,62 @@ class RemoteConsumerTable {
     return 0;
   }
 
-  bool identity_conflict(std::uint32_t token, const Ipv4Endpoint& ep) const noexcept {
-    for (std::size_t i = 0; i < kMaxRemoteConsumers; ++i) {
-      if (!handshake_ready_[i]) continue;
-      if (tokens_[i] == token) return endpoints_[i] != ep;
-      if (i < pre_registered_count_ && endpoints_[i] == ep) return true;
-    }
-    return false;
-  }
-
   UpsertStatus upsert(std::uint32_t token, const Ipv4Endpoint& ep, std::uint64_t consumed_pos,
                       std::uint64_t window_cap, std::uint64_t sent_pos,
-                      std::uint64_t now_ns) noexcept {
+                      std::uint64_t now_ns, bool ready = true) noexcept {
+    if (!token || !ep.valid_port() || consumed_pos > sent_pos) return UpsertStatus::Unknown;
     if (is_evicted(token, ep)) return UpsertStatus::AlreadyEvicted;
-    // 1. 优先按 token 精确匹配（兼容同机 SO_REUSEPORT 多组播订阅者共享源端口或 NAT 漂移）
-    std::size_t match = kMaxRemoteConsumers;
-    if (token != 0) {
-      for (std::size_t i = 0; i < kMaxRemoteConsumers; ++i) {
-        if (state_[i] != State::Free && tokens_[i] == token) {
-          match = i;
-          break;
+    std::size_t free_slot = max_consumers_;
+    for (std::size_t i = 0; i < max_consumers_; ++i) {
+      if (state_[i] == State::Free) {
+        if (free_slot == max_consumers_) free_slot = i;
+        continue;
+      }
+      if (endpoints_[i] != ep) {
+        if (tokens_[i] == token) return UpsertStatus::Unknown;
+        continue;
+      }
+      if (tokens_[i] && tokens_[i] != token) {
+        // 组播允许多个 token 共用一个端口。静态单播换 token 代表接收者重启。
+        if (!shared_endpoint_ || i < pre_registered_count_) {
+          return ready ? UpsertStatus::IdentityChanged : UpsertStatus::Unknown;
         }
+        continue;
       }
-    }
-    // 2. 其次按 endpoint 匹配预注册的静态 MultiUnicast 对端（尚未绑定 token）或无 token 报文
-    if (match == kMaxRemoteConsumers && ep.valid_port()) {
-      for (std::size_t i = 0; i < kMaxRemoteConsumers; ++i) {
-        if (state_[i] != State::Free && endpoints_[i] == ep &&
-            (tokens_[i] == 0 || token == 0)) {
-          match = i;
-          break;
-        }
-      }
-    }
-
-    if (match != kMaxRemoteConsumers) {
-      if (tokens_[match] == 0 && token != 0) {
-        tokens_[match] = token;
-      }
-      if (ep.valid_port()) {
-        endpoints_[match] = ep;
-      }
-      if (!handshake_ready_[match]) {
-        handshake_ready_[match] = true;
+      if (!handshake_ready_[i]) {
+        if (!ready) return UpsertStatus::Unknown;
+        tokens_[i] = token;
+        window_cap_[i] = window_cap;
+        handshake_ready_[i] = true;
         ++ready_count_;
+      } else if (window_cap_[i] != window_cap) {
+        return UpsertStatus::InvalidWindow;
       }
-      if (consumed_pos > consumed_[match]) {
-        consumed_[match] = consumed_pos;
-        stall_since_ns_[match] = (sent_pos > consumed_[match]) ? now_ns : 0u;
-      } else if (consumed_[match] >= sent_pos) {
-        stall_since_ns_[match] = 0u;
-      }
-      if (window_cap > 0) {
-        window_cap_[match] = window_cap;
+      if (consumed_pos > consumed_[i]) {
+        consumed_[i] = consumed_pos;
+        stall_since_ns_[i] = sent_pos > consumed_pos ? now_ns : 0;
       }
       return UpsertStatus::Ok;
     }
-
-    if (active_count_ >= max_consumers_) {
-      return UpsertStatus::Full;
-    }
-    for (std::size_t i = 0; i < kMaxRemoteConsumers; ++i) {
-      if (state_[i] == State::Free) {
-        state_[i] = State::Active;
-        tokens_[i] = token;
-        endpoints_[i] = ep;
-        consumed_[i] = consumed_pos;
-        window_cap_[i] = (window_cap > 0) ? window_cap : kInactiveCursor;
-        stall_since_ns_[i] = (sent_pos > consumed_pos) ? now_ns : 0u;
-        handshake_ready_[i] = true;
-        ++active_count_;
-        ++ready_count_;
-        return UpsertStatus::Added;
-      }
-    }
-    return UpsertStatus::Full;
+    if (!ready) return UpsertStatus::Unknown;
+    if (free_slot == max_consumers_) return UpsertStatus::Full;
+    state_[free_slot] = State::Active;
+    tokens_[free_slot] = token;
+    endpoints_[free_slot] = ep;
+    consumed_[free_slot] = consumed_pos;
+    window_cap_[free_slot] = window_cap;
+    stall_since_ns_[free_slot] = sent_pos > consumed_pos ? now_ns : 0;
+    handshake_ready_[free_slot] = true;
+    ++active_count_;
+    ++ready_count_;
+    return UpsertStatus::Added;
   }
 
   [[nodiscard]] bool is_evicted(std::uint32_t token, const Ipv4Endpoint& ep) const noexcept {
     for (std::size_t i = 0; i < std::min(next_eviction_, kMaxRemoteConsumers); ++i) {
       const auto& old = evicted_[i];
       if (token != 0 && old.token == token) return true;
-      if (!token && !old.token && ep.valid_port() && old.endpoint == ep) return true;
+      if ((!old.token || !shared_endpoint_) && ep.valid_port() && old.endpoint == ep) return true;
     }
     return false;
   }
@@ -266,6 +245,7 @@ class RemoteConsumerTable {
   std::size_t next_eviction_ = 0;
   std::array<bool, kMaxRemoteConsumers> handshake_ready_{};
   std::uint16_t max_consumers_ = kMaxRemoteConsumers;
+  bool shared_endpoint_;
   std::size_t active_count_ = 0;
   std::size_t ready_count_ = 0;
   std::size_t pre_registered_count_ = 0;
@@ -283,11 +263,11 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
                 std::uint64_t ring_capacity_units, UdpSocket sock, Ipv4Endpoint group_or_peer_ep,
                 std::span<const Ipv4Endpoint> unicast_peers, std::uint16_t producer_id,
                 std::atomic<std::uint32_t>* active_consumer_counter,
-                std::uint64_t required_units)
+                std::uint64_t required_units, bool auto_mtu = false)
       : UdpTxDataPlane(cfg, schema, wire_family_mode, is_fixed, unit_bytes, ring_capacity_units,
-                       std::move(sock), producer_id, active_consumer_counter, required_units),
+                       std::move(sock), producer_id, active_consumer_counter, required_units, auto_mtu),
         slow_timeout_ns_(timeout_ns(cfg.slow_consumer_timeout)),
-        consumers_(cfg.num_consumers) {
+        consumers_(cfg.num_consumers, cfg.fanout == UdpFanout::Multicast) {
     if (cfg.fanout == UdpFanout::Multicast) {
       sink_.configure_multicast(group_or_peer_ep);
     } else if (cfg.fanout == UdpFanout::MultiUnicast || !unicast_peers.empty()) {
@@ -308,24 +288,14 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     sync_active_counter();
   }
 
-  void send_initial_hello() noexcept {
+  void send_initial_hello() noexcept override {
     if (sink_.has_targets()) {
       (void)send_hello_broadcast(now_monotonic_ns());
     }
   }
 
-  Result<void> step(bool flush_data,
-                    detail::udp::ControlPoll poll = detail::udp::ControlPoll::Always) noexcept {
-    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
-    auto result = drive(flush_data, poll);
-    // 批量发送可在完整前缀之后失败，先推进该前缀，再报告错误。重传也走同一个 socket。
-    if (sock_.send_errno()) sticky_error_ = Error::PlatformFail;
-    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
-    return result;
-  }
-
  private:
-  Result<void> drive(bool flush_data, detail::udp::ControlPoll poll) noexcept {
+  Result<void> drive(bool flush_data, detail::udp::ControlPoll poll) noexcept override {
     const std::uint64_t now_ns = now_monotonic_ns();
     if (admission_.expired(now_ns, is_peer_ready())) {
       sticky_error_ = admission_.timeout_error;
@@ -350,7 +320,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       if (n_evicted > 0) {
         const std::size_t report_n = std::min(n_evicted, evicted.size());
         for (std::size_t i = 0; i < report_n; ++i) {
-          send_reset_to_peer(evicted[i]);
+          reset_subscriber(evicted[i].endpoint, evicted[i].token, Error::SessionLost);
           if (sink_.fanout() == UdpFanout::MultiUnicast && evicted[i].endpoint.valid_port()) {
             sink_.remove_peer(evicted[i].endpoint);
           }
@@ -361,7 +331,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
           sticky_error_ = Error::SessionLost;
           return salias::unexpected(sticky_error_);
         }
-        recompute_window_and_acked(sent);
+        recompute_window_and_acked(committed);
         read_cursors(acked, sent, committed);
       }
     }
@@ -395,28 +365,10 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
   }
 
  public:
-  Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
-    const std::uint64_t start = now_monotonic_ns();
-    const auto limit_ns = timeout_ns(timeout);
-    send_initial_hello();
-    for (;;) {
-      if (auto s = step(false); !s) return s;
-      if (is_peer_ready()) return {};
-      if (now_monotonic_ns() - start >= limit_ns) {
-        return salias::unexpected(Error::TimedOut);
-      }
-      std::this_thread::sleep_for(std::chrono::microseconds{50});
-    }
+  [[nodiscard]] bool is_peer_ready() const noexcept override {
+    return sticky_error_ == Error::Ok && !waiting_for_members();
   }
-
-  [[nodiscard]] bool is_peer_ready() const noexcept {
-    const auto required = std::min(consumers_.active_count(), consumers_.pre_registered_count());
-    return consumers_.ready_count() >= std::max(1u, required);
-  }
-  [[nodiscard]] std::uint32_t active_consumer_count() const noexcept {
-    return consumers_.active_count();
-  }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
     std::uint64_t acked = 0;
     std::uint64_t sent = 0;
     std::uint64_t committed = 0;
@@ -454,10 +406,10 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     }
   }
 
-  void recompute_window_and_acked(std::uint64_t sent_pos) noexcept {
+  void recompute_window_and_acked(std::uint64_t committed) noexcept {
     if (consumers_.active_count() == 0) {
-      // 所有订阅者均已退出/驱逐：允许推进 acked 至 sent 避免阻塞
-      advance_acked(sent_pos);
+      // 最后一个成员退出后丢弃无人接收的尾批。短发送的 sent 可能位于变长帧内部。
+      advance_acked(committed);
       if (!is_fixed_) var_ring_->set_remote_window_bytes(0);
       return;
     }
@@ -485,7 +437,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     }
     CapacityHello hello{};
     auto pkt = build_hello_packet(hello, cfg_, schema_, wire_family_mode_, ring_capacity_units_,
-                                  producer_id_, session_epoch_, admission_, now_ns, start_pos);
+                                  producer_id_, session_epoch_, admission_, now_ns, start_pos, auto_mtu_);
     last_hello_ns_ = now_ns;
     auto sent = sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
     if (!sent) return salias::unexpected(sent.error());
@@ -499,34 +451,8 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     }
     CapacityHello hello{};
     auto pkt = build_hello_packet(hello, cfg_, schema_, wire_family_mode_, ring_capacity_units_,
-                                  producer_id_, session_epoch_, admission_, now_ns);
+                                  producer_id_, session_epoch_, admission_, now_ns, 0, auto_mtu_);
     (void)sink_.send_targeted(sock_, target, pkt);
-  }
-
-  void send_reset_to_peer(const RemoteConsumerTable::EvictedPeer& peer,
-                          Error reason = Error::SessionLost) noexcept {
-    ResetBody rb{};
-    rb.error_code = static_cast<std::uint32_t>(reason);
-    rb.target_subscriber_token = peer.token;
-
-    PreparedPacket pkt{};
-    pkt.header.magic = kSludMagic;
-    pkt.header.ver_kind = make_ver_kind(PacketKind::Reset);
-    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : kFlagNone;
-    pkt.header.producer_id = producer_id_;
-    pkt.header.payload_bytes = sizeof(ResetBody);
-    pkt.header.channel_id = cfg_.channel_id;
-    pkt.header.session_epoch = session_epoch_;
-    pkt.header.stream_pos = 0;
-    pkt.slice1 = std::span<const std::byte>(reinterpret_cast<const std::byte*>(&rb), sizeof(rb));
-    finalize_packet_crc(pkt, cfg_.enable_crc32c);
-
-    if (sink_.fanout() == UdpFanout::Multicast) {
-      // 组播下携 target_subscriber_token 发至组播组，确保同机 SO_REUSEPORT 场景准确命中被驱逐节点
-      (void)sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
-    } else if (peer.endpoint.valid_port()) {
-      (void)sink_.send_targeted(sock_, peer.endpoint, pkt);
-    }
   }
 
   void send_gap_targeted(const Ipv4Endpoint& target, std::uint64_t new_pos) noexcept {
@@ -555,8 +481,9 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
   void handle_retransmit_nak(const NakBody& nak, const Ipv4Endpoint& requester,
                              std::uint64_t now_ns) noexcept {
     const std::uint32_t token = nak.token_and_flags & ~kNakFlagNeedHello;
+    if (!token) return;
     if (consumers_.is_evicted(token, requester)) {
-      send_reset_to_peer(RemoteConsumerTable::EvictedPeer{requester, token});
+      reset_subscriber(requester, token, Error::SessionLost);
       return;
     }
 
@@ -607,11 +534,13 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       const PacketKind kind = unpack_kind(hdr.ver_kind);
       const bool strict = admission_.strict();
       const bool open_group = consumers_.pre_registered_count() == 0;
-      if (strict && !open_group && !consumers_.required_endpoint(d.sender)) continue;
+      if (!open_group && (strict || sink_.fanout() == UdpFanout::Unicast) &&
+          !consumers_.required_endpoint(d.sender)) continue;
       if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
         if (hdr.session_epoch == 0 || hdr.session_epoch == session_epoch_) {
           ResetBody rb{};
           std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
+          if (consumers_.is_evicted(rb.target_subscriber_token, d.sender)) continue;
           if (open_group && (strict || consumers_.ready_count() != 0) &&
               !consumers_.admitted_window(rb.target_subscriber_token, d.sender)) {
             admission_.timeout_error = Error::BadConfig;
@@ -626,72 +555,64 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
 
       if (hdr.session_epoch != session_epoch_) continue;
 
-      if (kind == PacketKind::Ready && hdr.payload_bytes >= sizeof(ReadyBody)) {
-        ReadyBody rb{};
-        std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
-        if (strict || !is_fixed_) {
-          if (strict && consumers_.identity_conflict(rb.subscriber_token, d.sender)) continue;
-          const auto previous = consumers_.admitted_window(rb.subscriber_token, d.sender);
-          auto error = admission_.check_ready(hdr, rb.window_capacity, is_fixed_);
-          if (previous && previous != rb.window_capacity) error = Error::BadConfig;
-          if (error != Error::Ok) {
-            if (previous || !open_group) {
-              sticky_error_ = error;
-              return salias::unexpected(error);
-            }
-            admission_.timeout_error = error;
-            if (rb.subscriber_token != 0) {
-              send_reset_to_peer({d.sender, rb.subscriber_token}, error);
-            }
-            continue;
-          }
-        }
-        const auto st = consumers_.upsert(rb.subscriber_token, d.sender, rb.consumed_pos,
-                                          rb.window_capacity, sent, now_ns);
-        if (st == RemoteConsumerTable::UpsertStatus::Full) continue;
-        if (st == RemoteConsumerTable::UpsertStatus::AlreadyEvicted) {
-          send_reset_to_peer(RemoteConsumerTable::EvictedPeer{d.sender, rb.subscriber_token});
-          continue;
-        }
-        if (st == RemoteConsumerTable::UpsertStatus::Added &&
-            sink_.fanout() == UdpFanout::MultiUnicast) {
-          sink_.add_or_update_peer(d.sender);
-        }
-        table_updated = true;
-        observe_echo(now_ns, rb.echo_ts_us);
-      } else if (kind == PacketKind::Sm && hdr.payload_bytes >= sizeof(SmBody)) {
-        SmBody sm{};
-        std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
-        if (strict || !is_fixed_) {
-          const auto previous = consumers_.admitted_window(sm.subscriber_token, d.sender);
-          if (!previous) continue;
-          if (previous != sm.window_capacity || bool(hdr.flags & kFlagFixedSlots) != is_fixed_) {
-            sticky_error_ = Error::BadConfig;
-            return salias::unexpected(sticky_error_);
-          }
-        }
-        const auto st = consumers_.upsert(sm.subscriber_token, d.sender, sm.consumed_pos,
-                                          sm.window_capacity, sent, now_ns);
-        if (st == RemoteConsumerTable::UpsertStatus::Full) continue;
-        if (st == RemoteConsumerTable::UpsertStatus::AlreadyEvicted) {
-          send_reset_to_peer(RemoteConsumerTable::EvictedPeer{d.sender, sm.subscriber_token});
-          continue;
-        }
-        if (st == RemoteConsumerTable::UpsertStatus::Added &&
-            sink_.fanout() == UdpFanout::MultiUnicast) {
-          sink_.add_or_update_peer(d.sender);
-        }
-        table_updated = true;
-      } else if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
+      if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
         NakBody nak{};
         std::memcpy(&nak, d.buffer + kSludHeaderBytes, sizeof(nak));
         handle_retransmit_nak(nak, d.sender, now_ns);
+        continue;
       }
+
+      MtuReady ready{};
+      auto& member = ready.base;
+      const bool handshake = kind == PacketKind::Ready;
+      if (handshake && hdr.payload_bytes >= sizeof(ReadyBody)) {
+        const auto error = decode_ready(hdr, d.buffer + kSludHeaderBytes, ready);
+        if (error != Error::Ok) {
+          if (consumers_.is_evicted(member.subscriber_token, d.sender)) continue;
+          if (consumers_.required_endpoint(d.sender) ||
+              consumers_.admitted_window(member.subscriber_token, d.sender)) {
+            sticky_error_ = error;
+            return unexpected(error);
+          }
+          admission_.timeout_error = error;
+          if (member.subscriber_token) reset_subscriber(d.sender, member.subscriber_token, error);
+          continue;
+        }
+      } else if (kind == PacketKind::Sm && hdr.payload_bytes == sizeof(SmBody)) {
+        SmBody sm{};
+        std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
+        member.subscriber_token = sm.subscriber_token;
+        member.consumed_pos = sm.consumed_pos;
+        member.window_capacity = bool(hdr.flags & kFlagFixedSlots) == is_fixed_ ? sm.window_capacity : 0;
+      } else {
+        continue;
+      }
+      using Status = RemoteConsumerTable::UpsertStatus;
+      const auto status = consumers_.upsert(member.subscriber_token, d.sender, member.consumed_pos,
+                                            member.window_capacity, sent, now_ns, handshake);
+      if (status == Status::Unknown || status == Status::Full) continue;
+      if (status == Status::AlreadyEvicted) {
+        reset_subscriber(d.sender, member.subscriber_token, Error::SessionLost);
+        continue;
+      }
+      if (status == Status::IdentityChanged || status == Status::InvalidWindow) {
+        sticky_error_ = status == Status::IdentityChanged ? Error::SessionLost : Error::BadConfig;
+        reset_subscriber(d.sender, member.subscriber_token, sticky_error_);
+        return unexpected(sticky_error_);
+      }
+      if (status == Status::Added && sink_.fanout() == UdpFanout::MultiUnicast) {
+        sink_.add_or_update_peer(d.sender);
+      }
+      if (handshake) {
+        limit_mtu(ready.mtu_bytes);
+        observe_echo(now_ns, member.echo_ts_us);
+      }
+      table_updated = true;
     }
 
     if (table_updated) {
       sync_active_counter();
-      recompute_window_and_acked(sent);
+      recompute_window_and_acked(committed);
     }
     return {};
   }

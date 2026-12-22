@@ -89,9 +89,8 @@ class UdpSocket {
   /// 批量发送最多 specs.size() 个报文，返回成功送入内核套接字缓冲区的报文个数。
   Result<std::size_t> send_batch(std::span<OutgoingDatagram> specs) noexcept;
 
-  /// 返回完整报文数。只要取走过报文（含截断包），就将跨分片累计标志 drained 置为 true。
-  Result<std::size_t> recv_batch(std::span<IncomingDatagram> packets,
-                                 bool* drained = nullptr) noexcept;
+  /// 返回完整报文数，丢弃截断包。
+  Result<std::size_t> recv_batch(std::span<IncomingDatagram> packets) noexcept;
 
   [[nodiscard]] int native_handle() const noexcept { return fd_; }
   [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
@@ -128,7 +127,7 @@ class RxPollGroup {
   RxPollGroup(const RxPollGroup&) = delete;
   RxPollGroup& operator=(const RxPollGroup&) = delete;
   Result<void> open(const UdpSocket& first, std::span<const UdpSocket> extra) noexcept;
-  void refresh() const noexcept;
+  Result<std::uint64_t> ready_mask() const noexcept;
   [[nodiscard]] int native_handle() const noexcept { return fd_; }
 
  private:

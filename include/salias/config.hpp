@@ -105,9 +105,9 @@ struct Config {
 /// 创建或连接跨机 UDP 通道所需的参数。
 struct UdpConfig {
   std::uint32_t channel_id = 0;                ///< 非零通道标识，收发两端须一致。
-  std::uint16_t producer_id = 0;               ///< MPSC/MPMC 发送者 lane 索引 [0, num_producers)。
+  std::uint16_t producer_id = 0;               ///< UDP 发布者或 Both 出站桥的流索引 [0, num_producers)。
   std::uint16_t num_producers = 1;             ///< MPSC/MPMC 生产者总数。
-  std::uint16_t num_consumers = 1;             ///< SPMC/MPMC 远端消费者容量上限。
+  std::uint16_t num_consumers = 1;             ///< SPMC/MPMC 远端消费者容量上限（1..64）。
   UdpFanout fanout = UdpFanout::Unicast;       ///< 单播、硬件组播或共享 iovec 多单播。
   EndpointAddress local{};                     ///< 本端绑定地址与端口。
   EndpointAddress peer{};                      ///< 对端单播地址，或 SPMC/MPMC 组播组地址。
@@ -118,7 +118,7 @@ struct UdpConfig {
   std::vector<EndpointAddress> unicast_peers{};  ///< MultiUnicast 模式下的静态或初始远端订阅者列表。
 
   std::size_t ring_bytes = 1u << 20;           ///< 变长环滑窗字节数（2 的幂，会自动向上页对齐）。
-  std::uint16_t mtu_bytes = 0;                 ///< 0 在端点启动时检测，96..9216 限制 UDP 载荷（含 SLUD 头和 CRC）。
+  std::uint16_t mtu_bytes = 0;                 ///< 0 启动时探测并允许握手调低，96..9216 显式限制 UDP 载荷（含头和 CRC）。
   Profile profile = Profile::Throughput;       ///< Throughput 合包，批末调 progress()。LowLatency 逐条刷网。
   bool busy_poll = false;                      ///< Linux SO_BUSY_POLL 忙轮询开关。
   bool enable_crc32c = false;                  ///< 是否附加并校验 32 位硬件 CRC32C 尾校验码。

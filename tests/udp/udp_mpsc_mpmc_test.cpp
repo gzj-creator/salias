@@ -157,6 +157,40 @@ TEST(UdpMpscMpmcTest, MulticastPrebindingRespectsDirectionAndWriterIndex) {
   };
   check.template operator()<Raw>();
   check.template operator()<Fixed>();
+  cfg.local = cfg.control_local;
+  cfg.control_local = {"", 0};
+  auto channel = Raw::create(cfg).value();
+  auto writer = channel.publisher(0).value();
+  EXPECT_EQ(port(writer.native_handle()), cfg.local.port);
+  EXPECT_EQ(channel.local_endpoint().port, cfg.local.port);
+  EXPECT_EQ(writer.local_endpoint(), channel.local_endpoint());
+  auto reader = channel.subscriber(0).value();
+  EXPECT_EQ(port(reader.native_handle()), cfg.peer.port);
+}
+
+TEST(UdpMpscMpmcTest, DefaultPublisherUsesConfiguredSourceAndShiftedPeer) {
+  using Channel = salias::Channel<salias::Mode::FifoMpsc, Msg16Schema, salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 4052, .producer_id = 1, .num_producers = 2};
+  cfg.port_sharding = true;
+  cfg.num_rx_queues = 2;
+  cfg.local.port = pick_unused_port_pair(3);
+  auto rx = Channel::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  cfg.local.port += 2;
+  auto tx = Channel::connect(cfg).value();
+  auto pub = tx.publisher().value();
+  sockaddr_in addr{};
+  socklen_t len = sizeof(addr);
+  ASSERT_EQ(::getsockname(pub.native_handle(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  EXPECT_EQ(ntohs(addr.sin_port), cfg.local.port);
+  EXPECT_EQ(tx.local_endpoint().port, cfg.local.port);
+  EXPECT_EQ(pub.local_endpoint(), tx.local_endpoint());
+  EXPECT_EQ(sub.local_endpoint(), rx.local_endpoint());
+  ASSERT_EQ(::getpeername(pub.native_handle(), reinterpret_cast<sockaddr*>(&addr), &len), 0);
+  EXPECT_EQ(ntohs(addr.sin_port), static_cast<std::uint16_t>(cfg.peer.port + 1));
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
 }
 
 TEST(UdpMpscMpmcTest, NonzeroShardSignalsAndClearsReadiness) {

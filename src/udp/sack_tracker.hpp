@@ -61,7 +61,6 @@ class NakController {
     missing_pos_ = 0;
     missing_len_ = 0;
     deadline_ns_ = 0;
-    last_sent_ns_ = 0;
   }
 
   /// 更新当前观测到的首个缺口；当缺口已消除（missing_len == 0）时立即取消定时器。
@@ -75,7 +74,6 @@ class NakController {
       active_ = true;
       missing_pos_ = missing_pos;
       missing_len_ = missing_len;
-      last_sent_ns_ = 0;
       deadline_ns_ = now_ns + compute_delay(base_delay_ns, randomize_backoff);
       return;
     }
@@ -98,7 +96,6 @@ class NakController {
   [[nodiscard]] bool should_fire(std::uint64_t now_ns, std::uint64_t retry_cooldown_ns,
                                  bool randomize_backoff) noexcept {
     if (!active_ || missing_len_ == 0 || now_ns < deadline_ns_) return false;
-    last_sent_ns_ = now_ns;
     const std::uint64_t backoff =
         std::max<std::uint64_t>(retry_cooldown_ns, 400'000ull) +
         (randomize_backoff ? compute_delay(retry_cooldown_ns / 2u, true) : 0ull);
@@ -130,7 +127,6 @@ class NakController {
   std::uint64_t rng_state_;
   std::uint64_t missing_pos_ = 0;
   std::uint64_t deadline_ns_ = 0;
-  std::uint64_t last_sent_ns_ = 0;
   std::uint32_t missing_len_ = 0;
   bool active_ = false;
 };

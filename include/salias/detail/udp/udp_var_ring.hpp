@@ -32,6 +32,7 @@ inline constexpr std::size_t kVarFrameAlign = 8;
 inline constexpr std::size_t kMinVarRingBytes = 4096;
 inline constexpr std::uint32_t kVarFlagBegin = 1u << 0;
 inline constexpr std::uint32_t kVarFlagEnd = 1u << 1;
+inline constexpr std::uint32_t kVarFlagPadding = 1u << 2;  // 旧 SLUD v2 发送端的环尾填充。
 inline constexpr std::uint32_t kVarFlagCommitted = 1u << 3;
 inline constexpr std::uint32_t kVarFlagHasExpiry = 1u << 4;
 inline constexpr std::uint32_t kVarStandardFlags =
@@ -64,12 +65,11 @@ class UdpVarTxRing {
         producer_id_(producer_id) {}
 
   [[nodiscard]] channel::ClaimResult try_claim(
-      std::uint32_t payload_len, std::optional<std::uint64_t> relative_ttl_ns = std::nullopt,
-      std::uint64_t claim_now_ns = 0) noexcept {
+      std::uint32_t payload_len, std::optional<std::uint64_t> deadline_ns = std::nullopt) noexcept {
     if (base_ == nullptr || capacity_ == 0 || claimed_) {
       return unexpected(channel::PublishError::BackPressured);
     }
-    const bool has_expiry = relative_ttl_ns.has_value();
+    const bool has_expiry = deadline_ns.has_value();
     const std::size_t total = var_frame_bytes(payload_len, has_expiry);
     if (total > capacity_) {
       return unexpected(channel::PublishError::MessageTooLarge);
@@ -85,9 +85,6 @@ class UdpVarTxRing {
     const std::size_t meta_offset = kVarHeaderBytes + (has_expiry ? sizeof(std::uint64_t) : 0u);
     std::byte* frame_ptr = base_ + (static_cast<std::size_t>(committed_tail_) & mask_);
     claimed_ = true;
-    pending_has_expiry_ = has_expiry;
-    pending_ttl_ns_ = relative_ttl_ns.value_or(0);
-    pending_claim_now_ns_ = claim_now_ns;
 
     channel::Claim claim{};
     claim.payload = std::span<std::byte>(frame_ptr + meta_offset, payload_len);
@@ -98,11 +95,11 @@ class UdpVarTxRing {
     claim.meta = (flags & 0xFFu) | (seq_low << 8u);
     claim.sequence = next_sequence_;
     claim.producer_id = producer_id_;
-    claim.expires_at_monotonic_ns = relative_ttl_ns.value_or(0);
+    claim.expires_at_monotonic_ns = deadline_ns.value_or(0);
     return claim;
   }
 
-  bool commit(const channel::Claim& claim, std::uint64_t commit_now_ns = 0) noexcept {
+  bool commit(const channel::Claim& claim) noexcept {
     if (!claimed_ || claim.start_pos != committed_tail_ || base_ == nullptr) return false;
 
     std::byte* frame_ptr = base_ + (static_cast<std::size_t>(claim.start_pos) & mask_);
@@ -112,26 +109,23 @@ class UdpVarTxRing {
     };
     std::memcpy(frame_ptr, &hdr, sizeof(hdr));
 
-    if (pending_has_expiry_) {
-      std::uint64_t rem_ns = pending_ttl_ns_;
-      if (commit_now_ns > pending_claim_now_ns_ && pending_claim_now_ns_ != 0) {
-        const std::uint64_t elapsed = commit_now_ns - pending_claim_now_ns_;
-        rem_ns = (rem_ns > elapsed) ? (rem_ns - elapsed) : 0u;
-      }
-      std::memcpy(frame_ptr + kVarHeaderBytes, &rem_ns, sizeof(rem_ns));
+    const bool has_expiry = (claim.meta & kVarFlagHasExpiry) != 0;
+    if (has_expiry) {
+      std::memcpy(frame_ptr + kVarHeaderBytes, &claim.expires_at_monotonic_ns, sizeof(std::uint64_t));
+      if (!first_expiry_) first_expiry_ = claim.start_pos;
+      last_expiry_ = claim.start_pos;
     }
 
     // 清零对齐尾字节，确保线上报文确定性且开启 CRC32C 时无未初始化填充字节
-    const std::size_t total = var_frame_bytes(claim.payload_len, pending_has_expiry_);
+    const std::size_t total = var_frame_bytes(claim.payload_len, has_expiry);
     const std::size_t meta_offset =
-        kVarHeaderBytes + (pending_has_expiry_ ? sizeof(std::uint64_t) : 0u);
+        kVarHeaderBytes + (has_expiry ? sizeof(std::uint64_t) : 0u);
     const std::size_t pad_bytes = total - meta_offset - claim.payload_len;
     if (pad_bytes > 0) {
       std::memset(frame_ptr + meta_offset + claim.payload_len, 0, pad_bytes);
     }
 
     claimed_ = false;
-    pending_has_expiry_ = false;
     committed_tail_ += total;
     ++next_sequence_;
     return true;
@@ -139,17 +133,40 @@ class UdpVarTxRing {
 
   Expected<void, channel::PublishError> try_push(
       std::span<const std::byte> payload,
-      std::optional<std::uint64_t> relative_ttl_ns = std::nullopt) noexcept {
+      std::optional<std::uint64_t> deadline_ns = std::nullopt) noexcept {
     if (payload.size() > 0xFFFF'FFFFull) {
       return unexpected(channel::PublishError::MessageTooLarge);
     }
-    auto claim = try_claim(static_cast<std::uint32_t>(payload.size()), relative_ttl_ns, 0);
+    auto claim = try_claim(static_cast<std::uint32_t>(payload.size()), deadline_ns);
     if (!claim) return unexpected(claim.error());
     if (!payload.empty()) {
       std::memcpy(claim->payload.data(), payload.data(), payload.size());
     }
-    (void)commit(*claim, 0);
+    (void)commit(*claim);
     return {};
+  }
+
+  // 未发出的 TTL 存本机截止时间。按包边界转换，已发出的字节在重传时保持一致。
+  // 若内核只接受前缀，恢复后缀的绝对截止时间，以便下次发送继续扣除等待时间。
+  bool has_unsent_expiry() const noexcept { return first_expiry_.has_value(); }
+
+  void prepare_expiries(std::uint64_t end, std::uint64_t now) noexcept {
+    if (!first_expiry_) return;
+    visit_expiries(end, [&](std::uint64_t, std::uint64_t deadline) {
+      return deadline > now ? deadline - now : 0;
+    });
+  }
+
+  void finish_expiries(std::uint64_t sent, std::uint64_t end, std::uint64_t now) noexcept {
+    if (!first_expiry_) return;
+    if (sent > last_expiry_ + kVarHeaderBytes) {
+      first_expiry_.reset();
+      return;
+    }
+    const auto next = visit_expiries(end, [&](std::uint64_t field, std::uint64_t remaining) {
+      return field < sent ? remaining : now + remaining;
+    }, sent);
+    first_expiry_ = next;
   }
 
   /// 双映射连续虚拟内存切片：任意跨回绕区间 [pos, pos + len) 均为单段连续 span！
@@ -168,6 +185,7 @@ class UdpVarTxRing {
     if (new_acked > acked_head_) {
       acked_head_ = std::min(new_acked, committed_tail_);
       if (sent_cursor_ < acked_head_) sent_cursor_ = acked_head_;
+      if (acked_head_ == committed_tail_) first_expiry_.reset();
     }
   }
 
@@ -199,11 +217,34 @@ class UdpVarTxRing {
   std::uint64_t committed_tail_ = 0;
   std::uint64_t next_sequence_ = 0;
 
-  std::uint64_t pending_ttl_ns_ = 0;
-  std::uint64_t pending_claim_now_ns_ = 0;
+  template <class Convert>
+  std::optional<std::uint64_t> visit_expiries(std::uint64_t end, Convert convert,
+                                               std::uint64_t sent = 0) noexcept {
+    std::optional<std::uint64_t> next;
+    auto pos = *first_expiry_;
+    while (pos <= last_expiry_) {
+      auto* frame = base_ + (static_cast<std::size_t>(pos) & mask_);
+      VarHeader header{};
+      std::memcpy(&header, frame, sizeof(header));
+      const bool expires = (header.meta & kVarFlagHasExpiry) != 0;
+      if (expires) {
+        const auto field = pos + kVarHeaderBytes;
+        if (!next && field >= sent) next = pos;
+        if (field >= end) break;
+        std::uint64_t value;
+        std::memcpy(&value, frame + kVarHeaderBytes, sizeof(value));
+        value = convert(field, value);
+        std::memcpy(frame + kVarHeaderBytes, &value, sizeof(value));
+      }
+      pos += var_frame_bytes(header.len, expires);
+    }
+    return next;
+  }
+
+  std::optional<std::uint64_t> first_expiry_;
+  std::uint64_t last_expiry_ = 0;
   std::uint16_t producer_id_ = 0;
   bool claimed_ = false;
-  bool pending_has_expiry_ = false;
 };
 
 class UdpVarRxRing {
@@ -277,7 +318,7 @@ class UdpVarRxRing {
       const auto* frame = base_ + (static_cast<std::size_t>(pos) & mask_);
       VarHeader header{};
       std::memcpy(&header, frame, sizeof(header));
-      if ((header.meta & kVarFlagHasExpiry) || (count && header.len != out.front().size())) break;
+      if ((header.meta & (kVarFlagHasExpiry | kVarFlagPadding)) || (count && header.len != out.front().size())) break;
       out[count++] = {frame + kVarHeaderBytes, header.len};
       pos += var_frame_bytes(header.len, false);
     }
@@ -296,13 +337,18 @@ class UdpVarRxRing {
       std::byte* frame_ptr = base_ + (static_cast<std::size_t>(read_cursor_) & mask_);
       VarHeader hdr{};
       std::memcpy(&hdr, frame_ptr, sizeof(hdr));
-      const bool has_expiry = (hdr.meta & kVarFlagHasExpiry) != 0;
+      const bool padding = (hdr.meta & kVarFlagPadding) != 0;
+      const bool has_expiry = !padding && (hdr.meta & kVarFlagHasExpiry) != 0;
       const std::size_t total = var_frame_bytes(hdr.len, has_expiry);
       if (total == 0 || read_cursor_ + total > scanned_tail_) break;
 
       const std::uint64_t frame_pos = read_cursor_;
-      const std::uint64_t seq = decoded_sequence_++;
       read_cursor_ += total;
+      if (padding) {
+        if (consumed_head_ == frame_pos) consumed_head_ = read_cursor_;
+        continue;
+      }
+      const std::uint64_t seq = decoded_sequence_++;
 
       std::uint64_t deadline_ns = 0;
       if (has_expiry) {
@@ -354,7 +400,8 @@ class UdpVarRxRing {
       std::byte* frame_ptr = base_ + (static_cast<std::size_t>(scanned_tail_) & mask_);
       VarHeader hdr{};
       std::memcpy(&hdr, frame_ptr, sizeof(hdr));
-      const bool has_expiry = (hdr.meta & kVarFlagHasExpiry) != 0;
+      const bool padding = (hdr.meta & kVarFlagPadding) != 0;
+      const bool has_expiry = !padding && (hdr.meta & kVarFlagHasExpiry) != 0;
       const std::size_t total = var_frame_bytes(hdr.len, has_expiry);
       if (total == 0 || total > capacity_) {
         // 防御非法帧头死循环：停止推进等待会话重置

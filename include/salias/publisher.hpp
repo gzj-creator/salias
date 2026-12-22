@@ -24,6 +24,9 @@
 
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
+namespace detail::both {
+template <Mode, class> class VarIngressEngine;
+}
 
 // 前向声明：避免循环包含，实现细节定义于 L5 channel / L3 flow 实现层。
 template <Mode M, class Schema = RawPayloadSchema, Transport Backend = Transport::Ipc>
@@ -204,6 +207,9 @@ class Publisher<M, RawPayloadSchema> {
                                       std::chrono::nanoseconds ttl) noexcept;
 
  private:
+  template <Mode, class> friend class detail::both::VarIngressEngine;
+  Result<std::size_t> send_uniform_batch(std::span<const std::span<const std::byte>> payloads,
+                                         std::optional<std::uint64_t> deadline) noexcept;
   Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
                                       std::optional<std::uint64_t> deadline) noexcept;
   /// 创建绑定到共享通道状态的发布端。
@@ -290,6 +296,7 @@ class Publisher<M, Schema> {
   }
 
  private:
+  template <Mode, class> friend class detail::both::VarIngressEngine;
   explicit Publisher(Publisher<M, RawPayloadSchema> publisher) noexcept
       : publisher_(std::move(publisher)) {}
 

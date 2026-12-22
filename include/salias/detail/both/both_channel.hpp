@@ -28,57 +28,105 @@ namespace salias {
 
 namespace detail::both {
 
-template <Mode M, class Schema>
-struct BothVarChannelState {
-  Channel<M, Schema, Transport::Ipc> shm_channel;
+template <class ShmChannel>
+struct BothChannelState {
+  ShmChannel shm_channel;
   std::string shm_name;
   BothDriveMode drive_mode = BothDriveMode::DedicatedThread;
   bool ingress = false;
+  std::shared_ptr<const std::atomic<Error>> terminal;
   std::shared_ptr<BridgeState> engine{};
   std::shared_ptr<BridgeState> inline_engine() const noexcept {
     return drive_mode == BothDriveMode::Inline ? engine : nullptr;
   }
   BridgePump pump{};
 
-  BothVarChannelState(Channel<M, Schema, Transport::Ipc> ch, std::string name,
-                      BothDriveMode mode, bool is_ingress) noexcept
+  BothChannelState(ShmChannel ch, std::string name,
+                   BothDriveMode mode, bool is_ingress) noexcept
       : shm_channel(std::move(ch)),
         shm_name(std::move(name)),
         drive_mode(mode),
         ingress(is_ingress) {}
 
-  ~BothVarChannelState() noexcept {
+  ~BothChannelState() noexcept {
     pump.stop();
-    if (ingress && drive_mode == BothDriveMode::DedicatedThread && engine) {
+    if (terminal && engine) {
       engine->finish_ingress();
     }
   }
 };
 
+template <class ShmChannel>
+class BothChannelBase {
+ protected:
+  using State = BothChannelState<ShmChannel>;
+  explicit BothChannelBase(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
+  std::shared_ptr<State> state_;
+
+ public:
+  [[nodiscard]] Result<bool> bridge_status() const noexcept {
+    if (!state_ || !state_->engine) return unexpected(Error::BadConfig);
+    return state_->engine->bridge_status();
+  }
+  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
+    return state_ && state_->engine ? state_->engine->effective_mtu_bytes() : 0;
+  }
+  bool progress() noexcept {
+    return state_ && state_->drive_mode == BothDriveMode::Inline && state_->engine->step();
+  }
+
+  [[nodiscard]] std::string_view shm_name() const noexcept {
+    return state_ ? std::string_view(state_->shm_name) : std::string_view{};
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
+    if (!state_ || !state_->engine) return {};
+    return state_->engine->local_endpoint();
+  }
+  [[nodiscard]] int native_handle() const noexcept {
+    if (!state_ || !state_->engine) return -1;
+    return state_->engine->native_handle();
+  }
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    if (!state_ || state_->drive_mode != BothDriveMode::Inline) return {};
+    return state_->engine->next_timeout();
+  }
+  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
+    if (!state_ || !state_->engine) return 0;
+    return state_->engine->forwarded_messages();
+  }
+  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
+    if (!state_ || !state_->engine) return 0;
+    return state_->engine->dropped_remote_messages();
+  }
+};
+
 template <Mode M, class Schema>
-Result<std::shared_ptr<BothVarChannelState<M, Schema>>> create_both_var_channel(
+using VarChannelState = BothChannelState<Channel<M, Schema, Transport::Ipc>>;
+
+template <Mode M, class Schema>
+Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
     const BothConfig& config) {
   Config shm_cfg = config.shm;
   // 让所有具名 SHM 写者在预留时就拒绝无法放入 UDP 环的帧，包括直接连接的 IPC 写者。
-  if (std::same_as<Schema, RawPayloadSchema> &&
-      config.drive_mode != BothDriveMode::ExternalBridge &&
+  if (config.drive_mode != BothDriveMode::ExternalBridge &&
       config.backpressure == BothBackpressurePolicy::StrictReliable) {
-    auto ring_bytes = udp::normalize_ring_bytes(config.udp.ring_bytes);
-    if (!ring_bytes) return unexpected(ring_bytes.error());
-    const auto window = ipc_publication_window(shm_cfg);
-    if (config.ingress) {
-      if (*ring_bytes > window) return unexpected(Error::BadConfig);
-    } else {
-      if (shm_cfg.publication_window > *ring_bytes) return unexpected(Error::BadConfig);
-      shm_cfg.publication_window = std::min(window, *ring_bytes);
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) {
+      if (!config.ingress && !shm_cfg.publication_window) {
+        auto bytes = udp::normalize_ring_bytes(config.udp.ring_bytes);
+        if (!bytes) return unexpected(bytes.error());
+        shm_cfg.publication_window = std::min(ipc_publication_window(shm_cfg), *bytes);
+      }
     }
+    auto valid = validate_bridge_window<Schema>(ipc_publication_window(shm_cfg), config.udp.ring_bytes,
+                                                config.ingress);
+    if (!valid) return unexpected(valid.error());
   }
   auto shm_ch = config.ingress ? Channel<M, Schema, Transport::Ipc>::create(shm_cfg)
                                : EgressAccess::create<M, Schema>(shm_cfg);
   if (!shm_ch) return unexpected(shm_ch.error());
 
   try {
-    auto state = std::make_shared<BothVarChannelState<M, Schema>>(
+    auto state = std::make_shared<VarChannelState<M, Schema>>(
         std::move(*shm_ch), shm_cfg.name, config.drive_mode, config.ingress);
 
     if (config.drive_mode == BothDriveMode::ExternalBridge) {
@@ -102,6 +150,7 @@ Result<std::shared_ptr<BothVarChannelState<M, Schema>>> create_both_var_channel(
       state->engine = std::move(*eng);
     }
     if (config.drive_mode == BothDriveMode::DedicatedThread) {
+      if (config.ingress) state->terminal = state->engine->share_terminal_error();
       auto started = BridgePump::start(state->engine, config.io_wait, config.io_thread_cpu);
       if (!started) return unexpected(started.error());
       state->pump = std::move(*started);
@@ -119,7 +168,13 @@ Result<std::shared_ptr<BothVarChannelState<M, Schema>>> create_both_var_channel(
 // ─────────────────────────────────────────────────────────────────────────────
 template <Mode M, class Schema>
   requires (std::same_as<Schema, RawPayloadSchema> || detail::WireSchema<Schema>)
-class Channel<M, Schema, Transport::Both> : public detail::ChannelTypes<Schema> {
+class Channel<M, Schema, Transport::Both>
+    : public detail::ChannelTypes<Schema>,
+      public detail::both::BothChannelBase<Channel<M, Schema, Transport::Ipc>> {
+  using Base = detail::both::BothChannelBase<Channel<M, Schema, Transport::Ipc>>;
+  using Base::state_;
+  using Base::Base;
+
  public:
   static Result<Channel> create(const BothConfig& config) {
     auto st = detail::both::create_both_var_channel<M, Schema>(config);
@@ -143,54 +198,10 @@ class Channel<M, Schema, Transport::Both> : public detail::ChannelTypes<Schema> 
     if (!state_) return unexpected(Error::BadConfig);
     auto s = state_->shm_channel.subscriber();
     if (!s) return unexpected(s.error());
-    const bool background = state_->ingress && state_->drive_mode == BothDriveMode::DedicatedThread;
     return Subscriber<M, Schema, Transport::Both>(
-        std::move(*s), state_->inline_engine(), state_->ingress, background ? state_->engine : nullptr);
+        std::move(*s), state_->inline_engine(), state_->ingress, state_->terminal);
   }
 
-  [[nodiscard]] Result<bool> bridge_status() const noexcept {
-    if (!state_) return unexpected(Error::BadConfig);
-    if (state_->engine) return state_->engine->bridge_status();
-    return unexpected(Error::BadConfig);
-  }
-  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
-    if (!state_) return 0;
-    return state_->engine ? state_->engine->effective_mtu_bytes() : 0;
-  }
-  bool progress() noexcept {
-    if (!state_ || state_->drive_mode != BothDriveMode::Inline) return false;
-    if (state_->engine) return state_->engine->step();
-    return false;
-  }
-
-  [[nodiscard]] std::string_view shm_name() const noexcept {
-    return state_ ? std::string_view(state_->shm_name) : std::string_view{};
-  }
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
-    if (!state_) return {};
-    if (state_->engine) return state_->engine->local_endpoint();
-    return {};
-  }
-  [[nodiscard]] int native_handle() const noexcept {
-    if (!state_) return -1;
-    if (state_->engine) return state_->engine->native_handle();
-    return -1;
-  }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    if (!state_ || state_->drive_mode != BothDriveMode::Inline) return {};
-    if (state_->engine) return state_->engine->next_timeout();
-    return std::chrono::nanoseconds::zero();
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    if (!state_) return 0;
-    if (state_->engine) return state_->engine->forwarded_messages();
-    return 0;
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    if (!state_) return 0;
-    if (state_->engine) return state_->engine->dropped_remote_messages();
-    return 0;
-  }
   [[nodiscard]] std::uint32_t connected_consumer_count() const noexcept {
     return state_ ? state_->shm_channel.connected_consumer_count() : 0u;
   }
@@ -203,12 +214,6 @@ class Channel<M, Schema, Transport::Both> : public detail::ChannelTypes<Schema> 
   [[nodiscard]] std::size_t publication_window() const noexcept {
     return state_ ? state_->shm_channel.publication_window() : 0u;
   }
-
- private:
-  explicit Channel(std::shared_ptr<detail::both::BothVarChannelState<M, Schema>> state) noexcept
-      : state_(std::move(state)) {}
-
-  std::shared_ptr<detail::both::BothVarChannelState<M, Schema>> state_{};
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -218,9 +223,15 @@ class Channel<M, Schema, Transport::Both> : public detail::ChannelTypes<Schema> 
 template <FixedTopology Topology, detail::WireSchema Schema, std::size_t CapacitySlotCount,
           std::size_t ProducerCount, std::size_t ConsumerCount>
 class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerCount,
-                   Transport::Both> {
+                   Transport::Both>
+    : public detail::both::BothChannelBase<FixedChannel<Topology, Schema, CapacitySlotCount,
+                                                       ProducerCount, ConsumerCount, Transport::Ipc>> {
   using ShmChan = FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerCount,
                                Transport::Ipc>;
+  using Base = detail::both::BothChannelBase<ShmChan>;
+  using typename Base::State;
+  using Base::state_;
+  using Base::Base;
 
  public:
   using SchemaType = Schema;
@@ -237,7 +248,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
     if (!shm_ch) return unexpected(shm_ch.error());
 
     try {
-      auto st = std::make_shared<State>(std::move(*shm_ch), config.shm.name, config.drive_mode);
+      auto st = std::make_shared<State>(std::move(*shm_ch), config.shm.name, config.drive_mode, config.ingress);
       if (!config.ingress) {
         // Egress：占用最后一个 SHM consumer 索引（C >= 2 时 0..C-2 全部留给本机 Ipc::connect 进程）
         auto shm_sub = st->shm_channel.open_subscriber(ConsumerCount - 1, true);
@@ -291,74 +302,11 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
     return state_->shm_channel.subscriber(index);
   }
 
-  [[nodiscard]] Result<bool> bridge_status() const noexcept {
-    if (!state_) return unexpected(Error::BadConfig);
-    if (state_->engine) return state_->engine->bridge_status();
-    return unexpected(Error::BadConfig);
-  }
-  [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
-    if (!state_) return 0;
-    return state_->engine ? state_->engine->effective_mtu_bytes() : 0;
-  }
-  bool progress() noexcept {
-    if (!state_ || state_->drive_mode != BothDriveMode::Inline) return false;
-    if (state_->engine) return state_->engine->step();
-    return false;
-  }
-
-  [[nodiscard]] std::string_view shm_name() const noexcept {
-    return state_ ? std::string_view(state_->shm_name) : std::string_view{};
-  }
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
-    if (!state_) return {};
-    if (state_->engine) return state_->engine->local_endpoint();
-    return {};
-  }
-  [[nodiscard]] int native_handle() const noexcept {
-    if (!state_) return -1;
-    if (state_->engine) return state_->engine->native_handle();
-    return -1;
-  }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
-    if (!state_ || state_->drive_mode != BothDriveMode::Inline) return {};
-    if (state_->engine) return state_->engine->next_timeout();
-    return std::chrono::nanoseconds::zero();
-  }
-  [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
-    if (!state_) return 0;
-    if (state_->engine) return state_->engine->forwarded_messages();
-    return 0;
-  }
-  [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
-    if (!state_) return 0;
-    if (state_->engine) return state_->engine->dropped_remote_messages();
-    return 0;
-  }
 
   static constexpr std::size_t payload_size() noexcept { return sizeof(T); }
   static constexpr std::size_t capacity_slots() noexcept { return CapacitySlotCount; }
   static constexpr std::size_t producer_count() noexcept { return ProducerCount; }
   static constexpr std::size_t consumer_count() noexcept { return ConsumerCount; }
-
- private:
-  struct State {
-    ShmChan shm_channel;
-    std::string shm_name;
-    BothDriveMode drive_mode;
-    std::shared_ptr<detail::both::BridgeState> engine{};
-    detail::both::BridgePump pump{};
-
-    State(ShmChan ch, std::string name, BothDriveMode mode) noexcept
-        : shm_channel(std::move(ch)),
-          shm_name(std::move(name)),
-          drive_mode(mode) {}
-
-    ~State() noexcept { pump.stop(); }
-  };
-
-  explicit FixedChannel(std::shared_ptr<State> state) noexcept : state_(std::move(state)) {}
-
-  std::shared_ptr<State> state_{};
 };
 
 }  // namespace salias

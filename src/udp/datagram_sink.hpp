@@ -73,6 +73,7 @@ class DatagramSink {
   void configure_multi_unicast(std::span<const Ipv4Endpoint> initial_peers) {
     fanout_ = UdpFanout::MultiUnicast;
     socket_connected_ = false;
+    peers_.reserve(kMaxBatchPackets);
     peers_.assign(initial_peers.begin(), initial_peers.end());
   }
 
@@ -120,48 +121,29 @@ class DatagramSink {
     auto& fanout_batch = batch_;
     std::size_t logical_sent = 0;
 
-    if (num_peers <= kMaxBatchPackets) {
-      const std::size_t pkts_per_call = std::max<std::size_t>(1u, kMaxBatchPackets / num_peers);
-      while (logical_sent < packets.size()) {
-        const std::size_t group = std::min(pkts_per_call, packets.size() - logical_sent);
-        std::size_t m = 0;
-        for (std::size_t i = 0; i < group; ++i) {
-          OutgoingDatagram proto{};
-          fill_outgoing_iov(proto, packets[logical_sent + i]);
-          for (std::size_t p = 0; p < num_peers; ++p) {
-            fanout_batch[m] = proto;  // 共享同一 iovec 数组（零 payload 拷贝）
-            fanout_batch[m].peer = &peers_[p];
-            ++m;
-          }
+    if (num_peers > kMaxBatchPackets) return unexpected(Error::BadConfig);
+    const std::size_t pkts_per_call = kMaxBatchPackets / num_peers;
+    while (logical_sent < packets.size()) {
+      const std::size_t group = std::min(pkts_per_call, packets.size() - logical_sent);
+      std::size_t m = 0;
+      for (std::size_t i = 0; i < group; ++i) {
+        OutgoingDatagram proto{};
+        fill_outgoing_iov(proto, packets[logical_sent + i]);
+        for (std::size_t p = 0; p < num_peers; ++p) {
+          fanout_batch[m] = proto;  // 共享同一 iovec 数组（零 payload 拷贝）
+          fanout_batch[m].peer = &peers_[p];
+          ++m;
         }
-        auto sent_dgrams = sock.send_batch(std::span<OutgoingDatagram>(fanout_batch.data(), m));
-        if (!sent_dgrams) {
-          if (logical_sent > 0) break;
-          return salias::unexpected(sent_dgrams.error());
-        }
-        const std::size_t completed_pkts = *sent_dgrams / num_peers;
-        // 只确认全部目标都已发出的前缀。下一轮重发部分完成的包，接收环按流位置去重。
-        logical_sent += completed_pkts;
-        if (completed_pkts < group) break;
       }
-      return logical_sent;
-    }
-
-    // 超大订阅群（num_peers > 64）分段共享 iovec 扇出
-    for (const auto& pkt : packets) {
-      OutgoingDatagram proto{};
-      fill_outgoing_iov(proto, pkt);
-      for (std::size_t base = 0; base < num_peers; base += kMaxBatchPackets) {
-        const std::size_t chunk = std::min(kMaxBatchPackets, num_peers - base);
-        for (std::size_t i = 0; i < chunk; ++i) {
-          fanout_batch[i] = proto;
-          fanout_batch[i].peer = &peers_[base + i];
-        }
-        auto r = sock.send_batch(std::span<OutgoingDatagram>(fanout_batch.data(), chunk));
-        if (!r && logical_sent == 0) return salias::unexpected(r.error());
-        if (!r || *r != chunk) return logical_sent;
+      auto sent_dgrams = sock.send_batch(std::span<OutgoingDatagram>(fanout_batch.data(), m));
+      if (!sent_dgrams) {
+        if (logical_sent > 0) break;
+        return salias::unexpected(sent_dgrams.error());
       }
-      ++logical_sent;
+      const std::size_t completed_pkts = *sent_dgrams / num_peers;
+      // 只确认全部目标都已发出的前缀。下一轮重发部分完成的包，接收环按流位置去重。
+      logical_sent += completed_pkts;
+      if (completed_pkts < group) break;
     }
     return logical_sent;
   }
