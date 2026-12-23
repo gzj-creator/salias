@@ -2,7 +2,7 @@
   "schema_version": 1,
   "api": "salias-channel",
   "baseline_date": "2026-12-23",
-  "baseline_version": "8.0.0",
+  "baseline_version": "8.0.1",
   "current_api_state": "latest_ring_split",
   "removal_metadata": {
     "approved_by": "repository owner",

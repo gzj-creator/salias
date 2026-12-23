@@ -4,7 +4,7 @@ salias 是一个 C++23 消息库，支持同机共享内存、跨机 UDP 和连�
 同机进程通过名称连接，无需单独运行消息服务。
 只用 **mcpp** 构建和管理依赖，支持头文件和 `import salias;` 两种写法。
 
-**从 v7.0.0 升级到 v8.0.0**　原 `LatestMpmcChannel` 迁移到 `LatestChannel`。
+**从 v7.0.0 升级到 v8.0.1**　原 `LatestMpmcChannel` 迁移到 `LatestChannel`。
 三种共享内存通道的布局均已变化。请先排空消息并停止旧进程，统一重编并重建通道。
 详见[迁移表](doc/migration/channel-api-convergence.md)。
 

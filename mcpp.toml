@@ -1,7 +1,7 @@
 [package]
 name = "salias"
 namespace = "gzj-creator"
-version = "8.0.0"
+version = "8.0.1"
 description = "C++23 messaging with shared-memory IPC, UDP and local-to-remote bridges"
 standard = "c++23"
 platforms = ["linux", "macos"]

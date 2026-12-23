@@ -16,6 +16,12 @@ are released.
 
 ## [Unreleased]
 
+## [v8.0.1] - 2026-12-23
+
+### Fixed
+
+- `src/ipc/channel.cpp` 改用 C++20 兼容的显式空值检查，解决 EL9 GCC 11.4 的 libstdc++ 缺少 `std::optional::transform` 导致的编译问题。公共接口和共享内存协议保持不变。
+
 ## [v8.0.0] - 2026-12-23
 
 ### Breaking changes

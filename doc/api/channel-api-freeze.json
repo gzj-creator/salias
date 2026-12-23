@@ -1,5 +1,5 @@
 {
-  "aggregate_sha256": "15514725c56e6a12f6ff051c38ef95f52867f6853bf45eb094c92561a891bb4d",
+  "aggregate_sha256": "13f76601904a4fa438560a701cdc3f1d96e581311ff8a83cfda6b35ff3c98be0",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
@@ -7,7 +7,7 @@
     "extras": 0,
     "removed": 36
   },
-  "basis_commit": "983b425cc2b9912c161624bc1a28ee9d6bdbf5d7",
+  "basis_commit": "14b808929d938490ec295a9f79b7313c1a085af7",
   "files": [
     {
       "path": "build.mcpp",
@@ -15,7 +15,7 @@
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "26371d7673ed995eb094b2bc692d328f791daf7aa8cb8de015b77a61468ee01a"
+      "sha256": "52d5d7fc1a6c20390171f8d3fa2ffdaeb5342fcac1aa1ca2420ea005bc6bdcf9"
     },
     {
       "path": "include/salias/channel.hpp",
@@ -151,7 +151,7 @@
     },
     {
       "path": "mcpp.toml",
-      "sha256": "696958a7a9a679c9aa0e17daeb0a49dc1f2df6065cfec1ee93332b46fd3a6f6c"
+      "sha256": "b0f5cb1d9bcbcb1d463721ab4906e4950022cd02d6513fe14cabd62fad1839d8"
     },
     {
       "path": "src/both/bridge_runner.hpp",
@@ -279,7 +279,7 @@
     "core": 40,
     "extras": 0
   },
-  "release_tag": "v8.0.0",
+  "release_tag": "v8.0.1",
   "schema_version": 1,
   "state": "latest_ring_split",
   "wire_protocol_version": 18

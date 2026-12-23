@@ -335,7 +335,9 @@ NamedRingSpec named_ring_spec_for(HugePage huge) noexcept {
 /// @retval NamedRingSpec 解析成功。
 /// @note 拒绝任何未知位，保证未来扩展时旧端点不会误用新标志。
 std::optional<NamedRingSpec> named_ring_spec_from_flags(std::uint32_t flags) noexcept {
-  return shm_detail::decode_huge_flags(flags).transform(named_ring_spec_for);
+  const auto huge = shm_detail::decode_huge_flags(flags);
+  if (!huge) return std::nullopt;
+  return named_ring_spec_for(*huge);
 }
 
 /// @brief 将 通道层错误映射为公共 API 层 Error。
