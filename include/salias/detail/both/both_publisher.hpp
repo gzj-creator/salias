@@ -108,10 +108,12 @@ class BridgeState {
     return admitted(ready);
   }
   bool admitted(bool ready) noexcept {
-    if (ready != ready_.load(std::memory_order_relaxed)) {
-      ready_.store(ready, std::memory_order_release);
+    bool latched = ready_.load(std::memory_order_relaxed);
+    if (ready && !latched) {
+      ready_.store(true, std::memory_order_release);
+      latched = true;
     }
-    return ready || !strict_;
+    return latched || !strict_;
   }
   // 返回 true 才能释放源消息。严格模式只有临时背压可在下一轮重试。
   bool finish_frame(Error error, std::size_t count = 1) noexcept {

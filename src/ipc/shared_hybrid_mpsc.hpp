@@ -282,13 +282,18 @@ class SharedHybridMpscChannel {
         }
 
         const bool claims_idle = try_quiesce_claims();
+        bool post_activate_fenced = true;
         if (claims_idle) {
           static_cast<void>(wait_.activate());
+          if (control_.claim_fence_protocol ==
+              platform::fence::ClaimFenceProtocol::kMembarrier) {
+            post_activate_fenced = platform::fence::heavy_fence();
+          }
         }
         auto owned_gate = gate_token;
         static_cast<void>(gate.compare_exchange_strong(owned_gate, 0, std::memory_order_seq_cst,
                                                        std::memory_order_relaxed));
-        if (!claims_idle || !wait_.needs_wake()) {
+        if (!claims_idle || !post_activate_fenced || !wait_.needs_wake()) {
           return false;
         }
       } else {
@@ -992,7 +997,14 @@ class SharedHybridMpscChannel {
 
     /// @brief 发布水位后推进 epoch；仅成功消费注册票据时执行第二次 epoch 更新和 wake。
     void wake_consumer(ProducerRing& producer) noexcept {
-      if (channel_->control_.wait_word == nullptr || !channel_->wait_.needs_wake()) {
+      if (channel_->control_.wait_word == nullptr) {
+        return;
+      }
+      if (channel_->control_.claim_fence_protocol !=
+          platform::fence::ClaimFenceProtocol::kMembarrier) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+      }
+      if (!channel_->wait_.needs_wake()) {
         return;
       }
       auto epoch = std::atomic_ref<std::uint32_t>(*channel_->control_.wait_word);
@@ -1444,6 +1456,10 @@ class SharedHybridMpscChannel {
           message.producer_id >= channel_->producer_rings_.size()) {
         return;
       }
+      if (message.position != read_positions_[message.producer_id] ||
+          message.next_position <= message.position) {
+        return;
+      }
 
       auto& producer = channel_->producer_rings_[message.producer_id];
       if (consumer_id_ >= producer.shared.consumers.size()) {
@@ -1486,6 +1502,10 @@ class SharedHybridMpscChannel {
     void consume(const salias::Message& message) noexcept {
       if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
           message.producer_id >= channel_->producer_rings_.size()) {
+        return;
+      }
+      if (message.position != read_positions_[message.producer_id] ||
+          message.next_position <= message.position) {
         return;
       }
       read_positions_[message.producer_id] = message.next_position;

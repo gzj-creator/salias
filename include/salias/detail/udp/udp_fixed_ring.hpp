@@ -263,11 +263,15 @@ class UdpFixedRxRing {
     return true;
   }
 
-  void skip_to_gap(std::uint64_t new_seq) noexcept {
+  bool skip_to_gap(std::uint64_t new_seq) noexcept {
     if (new_seq > contiguous_tail_) {
+      if (reading_ && new_seq > consumed_head_) {
+        return false;
+      }
       contiguous_tail_ = sack_.skip_to(contiguous_tail_, new_seq);
       if (consumed_head_ < new_seq) consumed_head_ = new_seq;
     }
+    return true;
   }
 
   /// 原位零拷贝读取下一就绪槽指针；无可读槽返回 nullptr。

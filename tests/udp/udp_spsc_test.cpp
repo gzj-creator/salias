@@ -1153,4 +1153,296 @@ TEST(UdpSpscChannelTest, TtlExpirationSchemaMismatchAndCrc32cCorruptionDetection
   }
 }
 
+TEST(UdpSpscChannelTest, MovedFromSubscriberAndPublisherDoNotDangle) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Typed = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1080};
+
+  salias::Subscriber<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Udp>
+      moved_from_sub;
+  salias::Publisher<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Udp>
+      moved_from_pub;
+  {
+    auto rx = Raw::create(cfg).value();
+    auto sub1 = rx.subscriber().value();
+    auto tx_cfg = cfg;
+    tx_cfg.peer = rx.local_endpoint();
+    auto tx = Raw::connect(tx_cfg).value();
+    auto pub1 = tx.publisher().value();
+
+    auto sub2 = std::move(sub1);
+    moved_from_sub = std::move(sub2);
+    auto sub3 = std::move(moved_from_sub);
+    auto pub2 = std::move(pub1);
+    moved_from_pub = std::move(pub2);
+    auto pub3 = std::move(moved_from_pub);
+    (void)sub3;
+    (void)pub3;
+  }
+  // UdpVarRxImpl / UdpVarTxImpl 均已析构释放，对 moved-from 对象调用观测接口不得触发 UAF。
+  EXPECT_EQ(moved_from_sub.expired_messages(), 0u);
+  EXPECT_FALSE(moved_from_sub.try_recv().has_value());
+  EXPECT_EQ(moved_from_sub.poll([](const salias::Message&) noexcept {}), 0u);
+  EXPECT_FALSE(moved_from_sub.progress().has_value());
+  EXPECT_FALSE(moved_from_pub.auto_flush());
+  moved_from_pub.set_auto_flush(true);
+  EXPECT_FALSE(moved_from_pub.progress().has_value());
+
+  salias::Subscriber<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Udp>
+      moved_from_typed;
+  {
+    auto rx = Typed::create(cfg).value();
+    moved_from_typed = rx.subscriber().value();
+    auto live = std::move(moved_from_typed);
+    (void)live;
+  }
+  EXPECT_EQ(moved_from_typed.expired_messages(), 0u);
+}
+
+TEST(UdpSpscChannelTest, TrailingExpiredFrameWhileBorrowingReclaimsWindowOnRelease) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1081, .ring_bytes = 16384};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  auto pub = Raw::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+
+  const std::vector<std::byte> m1_body(64, std::byte{0x11});
+  const std::vector<std::byte> m2_expired(rx.capacity() - 128, std::byte{0x22});
+  ASSERT_TRUE(pub.send(m1_body));
+  ASSERT_TRUE(pub.send_for(m2_expired, 2ms));
+  ASSERT_TRUE(pub.progress());
+
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  // 先在接收端借用首帧 m1 并确保 m2 已入环转换为本机绝对截止时间，再等待 m2 的 2ms TTL 到期。
+  std::optional<salias::Message> borrowed;
+  while (!borrowed && std::chrono::steady_clock::now() < deadline) {
+    (void)pub.progress();
+    borrowed = sub.try_recv();
+  }
+  ASSERT_TRUE(borrowed.has_value());
+  EXPECT_EQ(borrowed->payload.size(), m1_body.size());
+  for (int i = 0; i < 4; ++i) {
+    (void)pub.progress();
+    ASSERT_TRUE(sub.progress());
+  }
+  std::this_thread::sleep_for(15ms);
+
+  // 在释放 m1 前再次 try_recv() 扫描并跳过占满剩余窗口的尾部过期大帧 m2。
+  while (sub.expired_messages() == 0 && std::chrono::steady_clock::now() < deadline) {
+    (void)pub.progress();
+    EXPECT_FALSE(sub.try_recv().has_value());
+    std::this_thread::sleep_for(200us);
+  }
+  EXPECT_EQ(sub.expired_messages(), 1u);
+
+  // 释放 m1 必须一并回收尾部已跳过过期帧区间并触发稀疏 SM 更新发送端窗口。
+  sub.release(*borrowed);
+
+  const std::vector<std::byte> m3_large(rx.capacity() / 2, std::byte{0x33});
+  bool sent_m3 = false;
+  while (!sent_m3 && std::chrono::steady_clock::now() < deadline) {
+    (void)pub.progress();
+    if (pub.send(m3_large)) {
+      sent_m3 = true;
+      break;
+    }
+    std::this_thread::sleep_for(50us);
+  }
+  ASSERT_TRUE(sent_m3);
+  ASSERT_TRUE(pub.progress());
+
+  std::optional<salias::Message> got_m3;
+  while (!got_m3 && std::chrono::steady_clock::now() < deadline) {
+    (void)pub.progress();
+    got_m3 = sub.try_recv();
+  }
+  ASSERT_TRUE(got_m3.has_value());
+  EXPECT_EQ(got_m3->payload.size(), m3_large.size());
+  sub.release(*got_m3);
+}
+
+TEST(UdpSpscChannelTest, OversizedCorruptedVarHeaderFailsSessionInsteadOfStalling) {
+  using namespace salias::udp;
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1082, .ring_bytes = 16384, .mtu_bytes = 512};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  auto peer = UdpSocket::open_unicast({}).value();
+  const auto dest = parse_ipv4_endpoint(rx.local_endpoint()).value();
+
+  SludHeader header{};
+  header.channel_id = cfg.channel_id;
+  header.session_epoch = 777;
+  auto send_pkt = [&](PacketKind kind, std::uint64_t pos, auto body) {
+    header.ver_kind = make_ver_kind(kind);
+    header.stream_pos = pos;
+    header.payload_bytes = sizeof(body);
+    OutgoingDatagram out{};
+    out.peer = &dest;
+    out.iov[0] = {&header, sizeof(header)};
+    out.iov[1] = {&body, sizeof(body)};
+    out.iov_count = 2;
+    ASSERT_TRUE(peer.send_one(out).value());
+  };
+
+  send_pkt(PacketKind::Hello, 0,
+           HelloBody{.ring_capacity = rx.capacity(), .mtu_bytes = cfg.mtu_bytes});
+  ASSERT_TRUE(sub.wait_ready(1s));
+
+  // 注入 VarHeader.len 超过接收环总容量的畸形帧头，必须立即报错并向对端发送 RESET。
+  struct BadFrame {
+    salias::detail::udp::VarHeader hdr;
+    std::uint64_t body;
+  } bad{{static_cast<std::uint32_t>(rx.capacity() * 2), salias::detail::udp::kVarStandardFlags},
+        0};
+  send_pkt(PacketKind::Data, 0, bad);
+
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  salias::Error rx_err = salias::Error::Ok;
+  while (rx_err == salias::Error::Ok && std::chrono::steady_clock::now() < deadline) {
+    auto st = sub.try_recv_copy<std::uint64_t>();
+    if (!st) rx_err = st.error();
+    std::this_thread::sleep_for(50us);
+  }
+  EXPECT_EQ(rx_err, salias::Error::MessageTooLarge);
+}
+
+TEST(UdpSpscChannelTest, TailFramesDrainBeforeReportingSessionReset) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 64, 1, 1,
+                                     salias::Transport::Udp>;
+  // 1) 变长通道：同一套接字队列同时积压 DATA 与新会话 HELLO（触发 SessionLost），尾帧仍可完整读出
+  {
+    salias::UdpConfig cfg{.channel_id = 1083};
+    auto rx = Raw::create(cfg).value();
+    auto sub = rx.subscriber().value();
+    cfg.peer = rx.local_endpoint();
+    auto first = Raw::connect(cfg).value();
+    auto pub = first.publisher().value();
+    ASSERT_TRUE(sub.wait_ready(1s));
+    ASSERT_TRUE(pub.wait_ready(1s));
+
+    ASSERT_TRUE(pub.send(777));
+    ASSERT_TRUE(pub.send(888));
+    ASSERT_TRUE(pub.progress());
+
+    auto second = Raw::connect(cfg).value();
+    auto restarted = second.publisher().value();
+    (void)restarted.progress();
+    std::this_thread::sleep_for(5ms);
+
+    auto v1 = sub.try_recv_copy<int>();
+    ASSERT_TRUE(v1.has_value() && v1->has_value());
+    EXPECT_EQ(**v1, 777);
+    auto v2 = sub.try_recv_copy<int>();
+    ASSERT_TRUE(v2.has_value() && v2->has_value());
+    EXPECT_EQ(**v2, 888);
+
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    salias::Error term = salias::Error::Ok;
+    while (term == salias::Error::Ok && std::chrono::steady_clock::now() < deadline) {
+      (void)restarted.progress();
+      auto v3 = sub.try_recv_copy<int>();
+      if (!v3) term = v3.error();
+      std::this_thread::sleep_for(50us);
+    }
+    EXPECT_EQ(term, salias::Error::SessionLost);
+  }
+
+  // 2) 定长通道：同样先排空已入环槽位再暴露 SessionLost
+  {
+    salias::UdpConfig cfg{.channel_id = 1084};
+    auto rx = Fixed::create(cfg).value();
+    auto sub = rx.subscriber().value();
+    cfg.peer = rx.local_endpoint();
+    auto first = Fixed::connect(cfg).value();
+    auto pub = first.publisher().value();
+    ASSERT_TRUE(sub.wait_ready(1s));
+    ASSERT_TRUE(pub.wait_ready(1s));
+
+    ASSERT_TRUE(pub.send(Order24{.seq = 91}));
+    ASSERT_TRUE(pub.progress());
+
+    auto second = Fixed::connect(cfg).value();
+    auto restarted = second.publisher().value();
+    (void)restarted.progress();
+    std::this_thread::sleep_for(5ms);
+
+    auto got = sub.try_recv_copy();
+    ASSERT_TRUE(got.has_value() && got->has_value());
+    EXPECT_EQ((*got)->seq, 91u);
+  }
+}
+
+TEST(UdpSpscChannelTest, AsymmetricCrcConfigFailsHandshakeOnBothDirectionsAndSecondClaimIsBadConfig) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 64, 1, 1,
+                                     salias::Transport::Udp>;
+  for (bool tx_crc : {true, false}) {
+    salias::UdpConfig rx_cfg{.channel_id = static_cast<std::uint32_t>(tx_crc ? 1085 : 1086),
+                             .enable_crc32c = !tx_crc};
+    auto rx = Raw::create(rx_cfg).value();
+    auto sub = rx.subscriber().value();
+    salias::UdpConfig tx_cfg = rx_cfg;
+    tx_cfg.peer = rx.local_endpoint();
+    tx_cfg.enable_crc32c = tx_crc;
+    auto tx = Raw::connect(tx_cfg).value();
+    auto pub = tx.publisher().value();
+
+    salias::Error rx_err = salias::Error::Ok;
+    salias::Error tx_err = salias::Error::Ok;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while ((rx_err == salias::Error::Ok || tx_err == salias::Error::Ok) &&
+           std::chrono::steady_clock::now() < deadline) {
+      if (tx_err == salias::Error::Ok) {
+        if (auto p = pub.progress(); !p) tx_err = p.error();
+      }
+      if (rx_err == salias::Error::Ok) {
+        if (auto s = sub.progress(); !s) rx_err = s.error();
+      }
+      std::this_thread::sleep_for(100us);
+    }
+    EXPECT_EQ(rx_err, salias::Error::BadConfig);
+    EXPECT_EQ(tx_err, salias::Error::BadConfig);
+  }
+
+  // Fixed vs Var 家族不匹配必须保留精确的 VersionMismatch，而非被后续 BadConfig 覆盖
+  {
+    salias::UdpConfig cfg{.channel_id = 1087};
+    auto rx = Raw::create(cfg).value();
+    auto sub = rx.subscriber().value();
+    cfg.peer = rx.local_endpoint();
+    auto pub = Fixed::connect(cfg).value().publisher().value();
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    salias::Error rx_err = salias::Error::Ok;
+    while (rx_err == salias::Error::Ok && std::chrono::steady_clock::now() < deadline) {
+      (void)pub.progress();
+      if (auto s = sub.progress(); !s) rx_err = s.error();
+      std::this_thread::sleep_for(100us);
+    }
+    EXPECT_EQ(rx_err, salias::Error::VersionMismatch);
+  }
+
+  // 持有未提交 PublishClaim 时二次 try_claim 必须返回 BadConfig 而非 BackPressured
+  {
+    salias::UdpConfig cfg{.channel_id = 1088};
+    auto tx = Raw::connect(cfg).value();
+    auto pub = tx.publisher().value();
+    auto c1 = pub.try_claim(16);
+    ASSERT_TRUE(c1.has_value());
+    auto c2 = pub.try_claim(16);
+    ASSERT_FALSE(c2.has_value());
+    EXPECT_EQ(c2.error(), salias::Error::BadConfig);
+    ASSERT_TRUE(pub.commit(std::move(*c1)).has_value());
+  }
+}
+
 }  // namespace

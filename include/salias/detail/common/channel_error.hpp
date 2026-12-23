@@ -28,6 +28,6 @@ enum class ReceiveError { BadConfig };
  * @details 取值与底层类型和已删除的 L3 发布错误枚举相同：Ok 成功；BackPressured 表示
  *          消费者尚未腾出足够空间，可等待后重试；MessageTooLarge 表示单帧超过 ring 总容量，不可恢复。
  */
-enum class PublishError { Ok = 0, BackPressured, MessageTooLarge };
+enum class PublishError { Ok = 0, BackPressured, MessageTooLarge, BadConfig };
 
 }  // namespace salias::channel

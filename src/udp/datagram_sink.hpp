@@ -95,6 +95,8 @@ class DatagramSink {
   void remove_peer(const Ipv4Endpoint& ep) noexcept {
     if (fanout_ == UdpFanout::MultiUnicast) {
       std::erase(peers_, ep);
+    } else if (fanout_ == UdpFanout::Unicast && !socket_connected_ && primary_target_ == ep) {
+      primary_target_ = Ipv4Endpoint{};
     }
   }
 

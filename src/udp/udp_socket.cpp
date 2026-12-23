@@ -293,6 +293,11 @@ Result<UdpSocket> UdpSocket::open_multicast_rx(const EndpointAddress& local_bind
   auto fd = create_nonblocking_udp_fd(/*reuse_addr=*/true, /*reuse_port=*/true, busy_poll);
   if (!fd) return salias::unexpected(fd.error());
 
+#if defined(__linux__) && defined(IP_MULTICAST_ALL)
+  const int mc_all = 0;
+  (void)::setsockopt(*fd, IPPROTO_IP, IP_MULTICAST_ALL, &mc_all, sizeof(mc_all));
+#endif
+
   if (::bind(*fd, reinterpret_cast<const sockaddr*>(&bind_ep->addr), sizeof(sockaddr_in)) < 0) {
     ::close(*fd);
     return salias::unexpected(Error::PlatformFail);
@@ -379,6 +384,22 @@ int route_mtu(int fd, InterfaceMtu& cache) noexcept {
   return mtu;
 }
 
+bool is_peer_dest_send_error(int err) noexcept {
+  switch (err) {
+    case EACCES:
+    case EPERM:
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+    case EHOSTDOWN:
+    case ENETDOWN:
+    case EADDRNOTAVAIL:
+    case EINVAL:
+      return true;
+    default:
+      return false;
+  }
+}
+
 }  // namespace
 
 Result<std::uint16_t> UdpSocket::startup_mtu(const UdpConfig& cfg, bool sending,
@@ -451,6 +472,9 @@ Result<bool> UdpSocket::send_one(const OutgoingDatagram& dgram) noexcept {
     if (n >= 0) return true;
     if (errno == EINTR) continue;
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) return false;
+    if (!connected_ && dgram.peer != nullptr && is_peer_dest_send_error(errno)) {
+      return false;
+    }
     if (errno == ECONNREFUSED) {
       if (retried_refused) return false;
       retried_refused = true;
@@ -490,11 +514,17 @@ Result<std::size_t> UdpSocket::send_batch(std::span<OutgoingDatagram> specs) noe
     if (rc > 0) {
       retried_refused = false;
       total_sent += static_cast<std::size_t>(rc);
-      if (static_cast<std::size_t>(rc) < chunk) break;
+      if (static_cast<std::size_t>(rc) < chunk && connected_) break;
       continue;
     }
     if (rc < 0 && errno == EINTR) continue;
     if (rc < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS)) break;
+    if (rc < 0 && !connected_ && specs[total_sent].peer != nullptr &&
+        is_peer_dest_send_error(errno)) {
+      retried_refused = false;
+      ++total_sent;
+      continue;
+    }
     if (rc < 0 && errno == ECONNREFUSED) {
       // 只消耗一次延迟 ICMP，持续拒绝时保留未发送部分供下一轮重试。
       if (retried_refused) break;
@@ -509,12 +539,19 @@ Result<std::size_t> UdpSocket::send_batch(std::span<OutgoingDatagram> specs) noe
 #else
   std::size_t sent = 0;
   for (const auto& d : specs) {
+    errno = 0;
     auto ok = send_one(d);
     if (!ok) {
       if (sent > 0) break;
       return salias::unexpected(ok.error());
     }
-    if (!*ok) break;
+    if (!*ok) {
+      if (!connected_ && d.peer != nullptr && is_peer_dest_send_error(errno)) {
+        ++sent;
+        continue;
+      }
+      break;
+    }
     ++sent;
   }
   return sent;

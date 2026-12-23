@@ -148,7 +148,9 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t schema_flags = 0;         ///< bit 0 表示绑定了固定消息 schema。
   std::uint8_t claim_fence_protocol = 0;  ///< claim 屏障协议（0=seq_cst，1=membarrier）。
   Profile profile = Profile::Throughput;
-  std::byte header_pad[shm_detail::kIdentityOffset - 106]{};  ///< 对齐至统一身份偏移 128。
+  std::byte header_pad0[6]{};             ///< 对齐 registration_gate_generation 至偏移 112。
+  std::uint64_t registration_gate_generation = 0;  ///< 跨进程单调递增的注册门世代号。
+  std::byte header_pad[shm_detail::kIdentityOffset - 120]{};  ///< 对齐至统一身份偏移 128。
   shm_detail::Identity identity{};  ///< 创建者身份、实例 ID、命名空间与后端摘要。
   std::byte pad[2 * kCacheLineGuard - (shm_detail::kIdentityOffset + sizeof(shm_detail::Identity))]{};
 
@@ -220,6 +222,7 @@ static_assert(offsetof(NamedControl, schema_version) == 96);
 static_assert(offsetof(NamedControl, schema_flags) == 100);
 static_assert(offsetof(NamedControl, claim_fence_protocol) == 104);
 static_assert(offsetof(NamedControl, profile) == 105);
+static_assert(offsetof(NamedControl, registration_gate_generation) == 112);
 static_assert(offsetof(NamedControl, identity) == shm_detail::kIdentityOffset);
 static_assert(offsetof(NamedControl, global_sequence) == 256);
 static_assert(offsetof(NamedControl, producer_slots) == 384);
@@ -344,6 +347,8 @@ Error map_publish_error(channel::PublishError error) noexcept {
       return Error::BackPressured;
     case channel::PublishError::MessageTooLarge:
       return Error::MessageTooLarge;
+    case channel::PublishError::BadConfig:
+      return Error::BadConfig;
   }
   return Error::BadConfig;
 }
@@ -683,11 +688,11 @@ class NamedChannelState {
         std::atomic_ref<std::uint64_t>(slot.notification_ticket)
             .store(0, std::memory_order_seq_cst);
         clear_consumer_cursors(*control, consumer_id, generation);
-        std::atomic_ref<std::uint32_t>(slot.pid).store(0, std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(slot.process_start).store(0, std::memory_order_relaxed);
         state.store(channel::consumer_registration::make_token(
                         generation, 0, channel::consumer_registration::kFree),
                     std::memory_order_release);
+        std::atomic_ref<std::uint32_t>(slot.pid).store(0, std::memory_order_relaxed);
+        std::atomic_ref<std::uint64_t>(slot.process_start).store(0, std::memory_order_relaxed);
         observed = state.load(std::memory_order_acquire);
       }
 
@@ -695,13 +700,14 @@ class NamedChannelState {
                               channel::consumer_registration::kGenerationMask;
       const auto initializing = channel::consumer_registration::make_token(
           generation, pid, channel::consumer_registration::kInitializing);
+      // 在持有全局 registration_gate 锁的前提下，先写入进程启动标识再将槽位状态从 kFree 切换为 kInitializing，
+      // 彻底消除初始化窗口遭遇 SIGKILL + PID 复用时 process_start == 0 的泄漏盲区。
+      std::atomic_ref<std::uint32_t>(slot.pid).store(pid, std::memory_order_relaxed);
+      std::atomic_ref<std::uint64_t>(slot.process_start).store(start, std::memory_order_release);
       if (!state.compare_exchange_strong(observed, initializing, std::memory_order_acq_rel,
                                          std::memory_order_acquire)) {
         continue;
       }
-
-      std::atomic_ref<std::uint32_t>(slot.pid).store(pid, std::memory_order_relaxed);
-      std::atomic_ref<std::uint64_t>(slot.process_start).store(start, std::memory_order_relaxed);
       std::atomic_ref<std::uint64_t>(slot.notification_ticket)
           .store(0, std::memory_order_seq_cst);
       const auto ordered_sequence = [&] {
@@ -766,12 +772,11 @@ class NamedChannelState {
   };
 
   static Result<std::uint64_t> acquire_registration_gate(NamedControl& control) noexcept {
-    static std::atomic<std::uint64_t> next_generation{1};
-    std::uint64_t gen =
-        next_generation.fetch_add(1, std::memory_order_relaxed) &
-        channel::consumer_registration::kGenerationMask;
+    auto shared_gen = std::atomic_ref<std::uint64_t>(control.registration_gate_generation);
+    std::uint64_t gen = (shared_gen.fetch_add(1, std::memory_order_relaxed) + 1u) &
+                        channel::consumer_registration::kGenerationMask;
     if (gen == 0) {
-      gen = next_generation.fetch_add(1, std::memory_order_relaxed) &
+      gen = (shared_gen.fetch_add(1, std::memory_order_relaxed) + 1u) &
             channel::consumer_registration::kGenerationMask;
       if (gen == 0) gen = 1;
     }
@@ -953,11 +958,12 @@ class NamedChannelState {
                                                    std::memory_order_relaxed));
     const auto generation = channel::consumer_registration::generation(token);
     clear_consumer_cursors(*control, consumer_id, generation);
-    std::atomic_ref<std::uint32_t>(slot.pid).store(0, std::memory_order_relaxed);
-    std::atomic_ref<std::uint64_t>(slot.process_start).store(0, std::memory_order_relaxed);
+    // 先将状态切换回 kFree 再清理 process_start，确保 kReleasing 期间若遭遇 SIGKILL + PID 复用仍可精确识别旧启动令牌。
     state.store(channel::consumer_registration::make_token(generation, 0,
                                                            channel::consumer_registration::kFree),
                 std::memory_order_release);
+    std::atomic_ref<std::uint32_t>(slot.pid).store(0, std::memory_order_relaxed);
+    std::atomic_ref<std::uint64_t>(slot.process_start).store(0, std::memory_order_relaxed);
   }
 
   NamedControl* control_ptr() noexcept {

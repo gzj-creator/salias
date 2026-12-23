@@ -1,4 +1,5 @@
 #include "salias/salias.hpp"
+#include "udp/udp_socket.hpp"
 
 #include <gtest/gtest.h>
 
@@ -872,6 +873,105 @@ TEST(UdpMpscMpmcTest, BothModeMultiProducerOrderedMpmcHostTrunkingPreservesGloba
   EXPECT_EQ(lcnt, kTotal);
   EXPECT_EQ(rcnt, kTotal);
   EXPECT_EQ(fb_ch->forwarded_messages(), kTotal);
+}
+
+TEST(UdpMpscMpmcTest, AsymmetricCrcIsolatesBadProducerAndEphemeralPortShardingPrebindsAllQueues) {
+  using Chan = salias::Channel<salias::Mode::FifoMpsc, Msg16Schema, salias::Transport::Udp>;
+
+  // 1) BUG-08: MPSC 多生产者开启 CRC32C 时，未开启 CRC 的生产者立即收到 RESET(BadConfig)，不拖累健康生产者
+  {
+    salias::UdpConfig rx_cfg{
+        .channel_id = 4090,
+        .num_producers = 2,
+        .enable_crc32c = true,
+    };
+    auto rx = Chan::create(rx_cfg).value();
+    auto sub = rx.subscriber().value();
+
+    salias::UdpConfig good_tx = rx_cfg;
+    good_tx.peer = rx.local_endpoint();
+    auto p0 = Chan::connect(good_tx).value().publisher(0).value();
+    ASSERT_TRUE(sub.wait_ready(1s));
+    ASSERT_TRUE(p0.wait_ready(1s));
+
+    salias::UdpConfig bad_tx = good_tx;
+    bad_tx.enable_crc32c = false;
+    auto p1 = Chan::connect(bad_tx).value().publisher(1).value();
+
+    salias::Error p1_err = salias::Error::Ok;
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (p1_err == salias::Error::Ok && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(sub.progress().has_value());
+      if (auto r = p1.progress(); !r) p1_err = r.error();
+      std::this_thread::sleep_for(100us);
+    }
+    EXPECT_EQ(p1_err, salias::Error::BadConfig);
+
+    // 健康生产者 p0 继续正常收发
+    ASSERT_TRUE(p0.send(Msg16{.producer = 0, .seq = 77, .payload = 777}).has_value());
+    ASSERT_TRUE(p0.progress().has_value());
+    std::optional<Msg16> got;
+    while (!got && std::chrono::steady_clock::now() < deadline) {
+      (void)p0.progress();
+      got = sub.try_recv_copy().value();
+    }
+    ASSERT_TRUE(got.has_value());
+    EXPECT_EQ(got->seq, 77u);
+  }
+
+  // 2) BUG-15e.2: local.port == 0 配合 port_sharding = true, num_rx_queues = 4 在 create 阶段原子预绑全部连续队列
+  {
+    salias::UdpConfig cfg{
+        .channel_id = 4091,
+        .num_producers = 4,
+        .port_sharding = true,
+        .num_rx_queues = 4,
+    };
+    cfg.local = {"127.0.0.1", 0};
+    auto rx = Chan::create(cfg);
+    ASSERT_TRUE(rx.has_value());
+    EXPECT_NE(rx->local_endpoint().port, 0u);
+    EXPECT_LE(static_cast<std::uint32_t>(rx->local_endpoint().port) + 3u, 65535u);
+    auto sub = rx->subscriber();
+    ASSERT_TRUE(sub.has_value());
+  }
+}
+
+TEST(UdpMpscMpmcTest, UnconnectedBroadcastSendFailureDoesNotLatchSendErrnoOnSharedSocket) {
+  // BUG-09: 未开启 SO_BROADCAST 的未连接套接字向广播目标 255.255.255.255 发送返回 EACCES，
+  // 不得永久锁存 send_errno_ 杀死后续健康对端通信。
+  auto rx_sock = salias::udp::UdpSocket::open_unicast({"127.0.0.1", 0}).value();
+  auto tx_sock = salias::udp::UdpSocket::open_unicast({"127.0.0.1", 0}).value();
+  const auto good_peer = salias::udp::parse_ipv4_endpoint(rx_sock.local_endpoint()).value();
+  const auto bcast_peer = salias::udp::parse_ipv4_endpoint({"255.255.255.255", 9999}).value();
+
+  std::array<std::byte, 8> payload{std::byte{0x42}};
+  salias::udp::OutgoingDatagram bad{};
+  bad.peer = &bcast_peer;
+  bad.iov[0] = {payload.data(), payload.size()};
+  bad.iov_count = 1;
+  auto r_bad = tx_sock.send_one(bad);
+  ASSERT_TRUE(r_bad.has_value());
+  EXPECT_EQ(tx_sock.send_errno(), 0);
+
+  salias::udp::OutgoingDatagram good{};
+  good.peer = &good_peer;
+  good.iov[0] = {payload.data(), payload.size()};
+  good.iov_count = 1;
+  std::array<salias::udp::OutgoingDatagram, 2> batch{bad, good};
+  auto r_batch = tx_sock.send_batch(batch);
+  ASSERT_TRUE(r_batch.has_value());
+  EXPECT_EQ(*r_batch, 2u);
+  EXPECT_EQ(tx_sock.send_errno(), 0);
+
+  std::array<std::byte, 64> recv_buf{};
+  salias::udp::IncomingDatagram in{.buffer = recv_buf.data(), .capacity = recv_buf.size()};
+  const auto deadline = std::chrono::steady_clock::now() + 500ms;
+  std::size_t got = 0;
+  while (got == 0 && std::chrono::steady_clock::now() < deadline) {
+    got = rx_sock.recv_batch(std::span(&in, 1)).value();
+  }
+  EXPECT_EQ(got, 1u);
 }
 
 }  // namespace

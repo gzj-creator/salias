@@ -268,10 +268,15 @@ class Subscriber<M, Schema> {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
       if (!handler) return 0;
     }
-    return subscriber_.template poll<Limits...>([&](const Message& msg) noexcept {
-      const T value = detail::copy_from_bytes<T>(msg.payload);
-      handler(value);
+    std::size_t delivered = 0;
+    subscriber_.template poll<Limits...>([&](const Message& msg) noexcept {
+      if (msg.payload.size() == sizeof(T)) {
+        const T value = detail::copy_from_bytes<T>(msg.payload);
+        handler(value);
+        ++delivered;
+      }
     });
+    return delivered;
   }
 
   Result<std::optional<T>> try_recv_copy() noexcept {

@@ -79,12 +79,27 @@ inline void futex_wake_all(std::uint32_t* word) noexcept {
 inline timespec monotonic_deadline(std::chrono::milliseconds timeout) noexcept {
   timespec now{};
   ::clock_gettime(CLOCK_MONOTONIC, &now);
-  const auto nanoseconds = std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
-  now.tv_sec += static_cast<time_t>(nanoseconds / 1'000'000'000LL);
-  now.tv_nsec += static_cast<long>(nanoseconds % 1'000'000'000LL);
+  if (timeout.count() <= 0) {
+    return now;
+  }
+  constexpr auto kMaxSec = std::numeric_limits<time_t>::max();
+  const auto total_ms = timeout.count();
+  const auto sec_add = total_ms / 1000;
+  const long nsec_add = static_cast<long>((total_ms % 1000) * 1'000'000LL);
+  if (sec_add >= kMaxSec - now.tv_sec) {
+    now.tv_sec = kMaxSec;
+    now.tv_nsec = 999'999'999L;
+    return now;
+  }
+  now.tv_sec += static_cast<time_t>(sec_add);
+  now.tv_nsec += nsec_add;
   if (now.tv_nsec >= 1'000'000'000L) {
-    ++now.tv_sec;
-    now.tv_nsec -= 1'000'000'000L;
+    if (now.tv_sec == kMaxSec) {
+      now.tv_nsec = 999'999'999L;
+    } else {
+      ++now.tv_sec;
+      now.tv_nsec -= 1'000'000'000L;
+    }
   }
   return now;
 }

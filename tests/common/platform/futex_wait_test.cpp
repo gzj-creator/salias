@@ -62,6 +62,22 @@ TEST(FutexWaitTest, DisabledWaitvUsesFallbackAndUnexpectedErrorsSurface) {
   EXPECT_EQ(salias::wait::detail::classify_futex_waitv_error(EINVAL),
             FutexWaitResult::PlatformFail);
 }
+
+TEST(FutexWaitTest, NegativeAndMaxTimeoutsClampWithoutOverflowOrPlatformFail) {
+  const auto neg = salias::wait::detail::monotonic_deadline(std::chrono::milliseconds{-50});
+  EXPECT_GE(neg.tv_nsec, 0);
+  EXPECT_LT(neg.tv_nsec, 1'000'000'000L);
+
+  const auto huge = salias::wait::detail::monotonic_deadline(std::chrono::milliseconds::max());
+  EXPECT_GT(huge.tv_sec, neg.tv_sec);
+  EXPECT_GE(huge.tv_nsec, 0);
+  EXPECT_LT(huge.tv_nsec, 1'000'000'000L);
+
+  alignas(std::uint32_t) std::uint32_t word = 0;
+  const std::array tokens{FutexWaitToken{&word, 0}};
+  EXPECT_NE(AdaptiveFutex::waitv(tokens, std::chrono::milliseconds{-1}),
+            FutexWaitResult::PlatformFail);
+}
 #endif
 
 }  // namespace

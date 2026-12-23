@@ -266,18 +266,27 @@ class VarIngressEngine : public IngressEngine {
         sm_threshold_(rx_bind.sm_threshold_bytes) {}
 
  private:
+  [[nodiscard]] bool has_buffered_work() const noexcept {
+    return pending_.has_value() || retry_frames_ != 0 ||
+           std::ranges::any_of(lanes_, &detail::udp::UdpVarRxRing::has_readable_frames);
+  }
+
   bool drive() noexcept override {
     if (!shm_pub_.ready()) return fail_session_lost();
     if (failed()) return false;
     auto pumped = udp::pump_udp_rx(rx_.get());
-    if (!pumped) return fail(pumped.error());
-    if (!admitted(udp::udp_rx_ready(rx_.get()))) {
+    // 首批可能同时含 HELLO、DATA 和重启通知。已入环的完整帧已通过握手校验。
+    if (!pumped && !has_buffered_work()) return fail(pumped.error());
+    if (!admitted(udp::udp_rx_ready(rx_.get()) || has_buffered_work())) {
       (void)check_idle(shm_pub_);
       return false;
     }
     // 已借用但因 SHM 背压挂起的帧不会再计入接收环的可读前缀。
-    const std::uint64_t now_ns = (!*pumped && pending_ && pending_->expires_at_monotonic_ns)
-                                     ? udp::udp_monotonic_now_ns() : *pumped;
+    const std::uint64_t pumped_now = pumped ? *pumped : 0;
+    const std::uint64_t now_ns =
+        (!pumped_now && (!pumped || (pending_ && pending_->expires_at_monotonic_ns)))
+            ? udp::udp_monotonic_now_ns()
+            : pumped_now;
     std::size_t count = 0;
     std::size_t empty = 0;
     const auto lane_limit = lanes_.size() == 1 ? kMaxStepBatch : kIngressLaneBatch;
@@ -332,6 +341,10 @@ class VarIngressEngine : public IngressEngine {
       pending_.reset();
       ++count;
       empty = 0;
+    }
+    if (!pumped && !failed() && !has_buffered_work()) {
+      (void)fail(pumped.error());
+      return count != 0;
     }
     if (count != 0) {
       idle_checks_ = 0;
@@ -498,12 +511,18 @@ class FixedIngressEngine : public IngressEngine {
         lanes_(producers), last_sm_(producers) {}
 
  private:
+  [[nodiscard]] bool has_buffered_work() const noexcept {
+    return std::ranges::any_of(
+        lanes_, [](const RxRing& lane) noexcept { return lane.readable_slots() != 0; });
+  }
+
   bool drive() noexcept override {
     if (!shm_pub_.ready()) return fail_session_lost();
     if (failed()) return false;
     auto pumped = udp::pump_udp_rx(rx_.get());
-    if (!pumped) return fail(pumped.error());
-    if (!admitted(udp::udp_rx_ready(rx_.get()))) {
+    // 首批可能同时含 HELLO、DATA 和重启通知。已入环的完整帧已通过握手校验。
+    if (!pumped && !has_buffered_work()) return fail(pumped.error());
+    if (!admitted(udp::udp_rx_ready(rx_.get()) || has_buffered_work())) {
       (void)check_idle(shm_pub_);
       return false;
     }
@@ -546,6 +565,10 @@ class FixedIngressEngine : public IngressEngine {
         if (!burst) next_ = index;
         break;
       }
+    }
+    if (!pumped && !failed() && !has_buffered_work()) {
+      (void)fail(pumped.error());
+      return count != 0;
     }
     if (count != 0) {
       idle_checks_ = 0;
@@ -604,6 +627,9 @@ class ExternalBridgeBase {
       : engine_(std::move(engine)) {}
 
   Result<void> start(BothDriveMode mode, IoWaitPolicy wait, int cpu) noexcept {
+    if (mode != BothDriveMode::DedicatedThread && mode != BothDriveMode::Inline) {
+      return unexpected(Error::BadConfig);
+    }
     if (mode == BothDriveMode::DedicatedThread) {
       auto started = BridgePump::start(engine_, wait, cpu);
       if (!started) return unexpected(started.error());
@@ -631,6 +657,9 @@ class UdpEgressBridge : public detail::both::ExternalBridgeBase {
                                         BothBackpressurePolicy bp =
                                             BothBackpressurePolicy::StrictReliable,
                                         int cpu_index = -1) {
+    if (drive_mode != BothDriveMode::DedicatedThread && drive_mode != BothDriveMode::Inline) {
+      return unexpected(Error::BadConfig);
+    }
     auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
     if (!shm_ch) return unexpected(shm_ch.error());
     // 外部桥接器只能读取创建者选定的窗口，挂载前检查可接受的最大完整帧。
@@ -665,6 +694,9 @@ class UdpIngressBridge : public detail::both::ExternalBridgeBase {
                                          BothBackpressurePolicy bp =
                                              BothBackpressurePolicy::StrictReliable,
                                          int cpu_index = -1) {
+    if (drive_mode != BothDriveMode::DedicatedThread && drive_mode != BothDriveMode::Inline) {
+      return unexpected(Error::BadConfig);
+    }
     auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
     if (!shm_ch) return unexpected(shm_ch.error());
     if (bp == BothBackpressurePolicy::StrictReliable) {

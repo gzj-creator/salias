@@ -24,6 +24,7 @@
 #include "salias/detail/common/channel_message.hpp"
 #include "salias/detail/common/expected.hpp"
 #include "salias/detail/udp/sack_bitmap.hpp"
+#include "salias/error.hpp"
 
 namespace salias::detail::udp {
 
@@ -67,8 +68,8 @@ class UdpVarTxRing {
 
   [[nodiscard]] channel::ClaimResult try_claim(
       std::uint32_t payload_len, std::optional<std::uint64_t> deadline_ns = std::nullopt) noexcept {
-    if (base_ == nullptr || capacity_ == 0 || claimed_) {
-      return unexpected(channel::PublishError::BackPressured);
+    if (base_ == nullptr || capacity_ == 0 || has_outstanding_claim()) {
+      return unexpected(channel::PublishError::BadConfig);
     }
     const bool has_expiry = deadline_ns.has_value();
     const std::size_t total = var_frame_bytes(payload_len, has_expiry);
@@ -85,7 +86,7 @@ class UdpVarTxRing {
 
     const std::size_t meta_offset = kVarHeaderBytes + (has_expiry ? sizeof(std::uint64_t) : 0u);
     std::byte* frame_ptr = base_ + (static_cast<std::size_t>(committed_tail_) & mask_);
-    claimed_ = true;
+    claimed_frame_units_ = static_cast<std::uint32_t>(total / kVarFrameAlign);
 
     channel::Claim claim{};
     claim.payload = std::span<std::byte>(frame_ptr + meta_offset, payload_len);
@@ -101,7 +102,7 @@ class UdpVarTxRing {
   }
 
   bool commit(const channel::Claim& claim) noexcept {
-    if (!claimed_ || claim.start_pos != committed_tail_ || base_ == nullptr) return false;
+    if (!has_outstanding_claim() || claim.start_pos != committed_tail_ || base_ == nullptr) return false;
 
     std::byte* frame_ptr = base_ + (static_cast<std::size_t>(claim.start_pos) & mask_);
     const VarHeader hdr{
@@ -126,7 +127,7 @@ class UdpVarTxRing {
       std::memset(frame_ptr + meta_offset + claim.payload_len, 0, pad_bytes);
     }
 
-    claimed_ = false;
+    claimed_frame_units_ = 0;
     committed_tail_ += total;
     ++next_sequence_;
     return true;
@@ -204,7 +205,10 @@ class UdpVarTxRing {
   [[nodiscard]] std::size_t effective_window() const noexcept {
     return remote_window_bytes_ ? remote_window_bytes_ : std::min(capacity_, kMinVarRingBytes);
   }
-  [[nodiscard]] bool has_outstanding_claim() const noexcept { return claimed_; }
+  [[nodiscard]] bool has_outstanding_claim() const noexcept { return claimed_frame_units_ != 0; }
+  [[nodiscard]] std::size_t claimed_frame_bytes() const noexcept {
+    return claimed_frame_units_ * kVarFrameAlign;
+  }
 
  private:
   std::shared_ptr<void> backing_{};
@@ -245,7 +249,8 @@ class UdpVarTxRing {
   std::optional<std::uint64_t> first_expiry_;
   std::uint64_t last_expiry_ = 0;
   std::uint16_t producer_id_ = 0;
-  bool claimed_ = false;
+  // 用对齐单元记录完整预留帧（含帧头和 TTL），即使 UINT32_MAX 字节的净荷也能表示。
+  std::uint32_t claimed_frame_units_ = 0;
 };
 
 class UdpVarRxRing {
@@ -263,16 +268,18 @@ class UdpVarRxRing {
   void reset_session(std::uint64_t start_pos = 0) noexcept {
     consumed_head_ = start_pos;
     read_cursor_ = start_pos;
+    last_borrowed_end_ = start_pos;
     scanned_tail_ = start_pos;
     contiguous_tail_ = start_pos;
     decoded_sequence_ = 0;
+    corruption_error_ = Error::Ok;
     sack_.reset();
   }
 
   /// 将收到的字节切片 [stream_pos, data.size()) 落入双映射环，推进连续尾并在收包时刻转换相对 TTL。
   bool ingest_bytes(std::uint64_t stream_pos, std::span<const std::byte> data,
                     std::uint64_t arrival_now_ns) noexcept {
-    if (base_ == nullptr || capacity_ == 0) return false;
+    if (base_ == nullptr || capacity_ == 0 || corruption_error_ != Error::Ok) return false;
     if (data.empty()) return true;
 
     std::size_t len = data.size();
@@ -300,18 +307,24 @@ class UdpVarRxRing {
     if (contiguous_tail_ > prev_contig) {
       scan_newly_contiguous_frames(arrival_now_ns);
     }
-    return true;
+    return corruption_error_ == Error::Ok;
   }
 
-  void skip_to_gap(std::uint64_t new_pos, std::uint64_t now_ns = 0) noexcept {
+  bool skip_to_gap(std::uint64_t new_pos, std::uint64_t now_ns = 0) noexcept {
+    if (corruption_error_ != Error::Ok) return false;
     if (new_pos > contiguous_tail_) {
+      if (consumed_head_ < read_cursor_ && new_pos > consumed_head_) {
+        return false;
+      }
       contiguous_tail_ = sack_.skip_to(new_pos);
       scanned_tail_ = new_pos;
       if (read_cursor_ < new_pos) read_cursor_ = new_pos;
+      if (last_borrowed_end_ < new_pos) last_borrowed_end_ = new_pos;
       if (consumed_head_ < new_pos) consumed_head_ = new_pos;
       // GAP 可能直接接上已缓存的乱序片段，此后未必还有新包触发扫描。
       scan_newly_contiguous_frames(now_ns);
     }
+    return corruption_error_ == Error::Ok;
   }
 
   // 只借用同一长度且没有 TTL 的连续前缀。SHM 可能只接受其中一部分。
@@ -373,17 +386,21 @@ class UdpVarRxRing {
       msg.sequence = seq;
       msg.producer_id = producer_id_;
       msg.expires_at_monotonic_ns = deadline_ns;
+      last_borrowed_end_ = read_cursor_;
       return msg;
     }
     return std::nullopt;
   }
 
   /// 释放单条消息或将已读边界一并确认为已消费（供 poll 块末尾批量确认）。
-  void release_to_read_cursor() noexcept { consumed_head_ = read_cursor_; }
+  void release_to_read_cursor() noexcept {
+    consumed_head_ = read_cursor_;
+    last_borrowed_end_ = read_cursor_;
+  }
 
   void release_message(const Message& msg) noexcept {
     if (msg.next_position > consumed_head_ && msg.next_position <= read_cursor_) {
-      consumed_head_ = msg.next_position;
+      consumed_head_ = (msg.next_position >= last_borrowed_end_) ? read_cursor_ : msg.next_position;
     }
   }
 
@@ -396,6 +413,7 @@ class UdpVarRxRing {
   [[nodiscard]] std::uint64_t expired_messages() const noexcept { return expired_messages_; }
   [[nodiscard]] std::size_t capacity() const noexcept { return capacity_; }
   [[nodiscard]] bool has_readable_frames() const noexcept { return read_cursor_ < scanned_tail_; }
+  [[nodiscard]] Error corruption_error() const noexcept { return corruption_error_; }
   [[nodiscard]] const ByteSackIntervals& sack() const noexcept { return sack_; }
 
  private:
@@ -407,8 +425,9 @@ class UdpVarRxRing {
       const bool padding = (hdr.meta & kVarFlagPadding) != 0;
       const bool has_expiry = !padding && (hdr.meta & kVarFlagHasExpiry) != 0;
       const std::size_t total = var_frame_bytes(hdr.len, has_expiry);
-      if (total == 0 || total > capacity_) {
-        // 防御非法帧头死循环：停止推进等待会话重置
+      if (hdr.len > capacity_ || total == 0 || total > capacity_) {
+        corruption_error_ = (hdr.len > capacity_ || total > capacity_) ? Error::MessageTooLarge
+                                                                       : Error::BadConfig;
         break;
       }
       if (scanned_tail_ + total > contiguous_tail_) {
@@ -439,11 +458,13 @@ class UdpVarRxRing {
 
   std::uint64_t consumed_head_ = 0;
   std::uint64_t read_cursor_ = 0;
+  std::uint64_t last_borrowed_end_ = 0;
   std::uint64_t scanned_tail_ = 0;
   std::uint64_t contiguous_tail_ = 0;
   std::uint64_t decoded_sequence_ = 0;
   std::uint64_t expired_messages_ = 0;
   std::uint16_t producer_id_ = 0;
+  Error corruption_error_ = Error::Ok;
   ByteSackIntervals sack_{};
 };
 

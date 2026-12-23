@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "api": "salias-channel",
-  "baseline_date": "2026-12-22",
-  "baseline_version": "7.0.0",
+  "baseline_date": "2026-12-23",
+  "baseline_version": "8.0.0",
   "current_api_state": "latest_ring_split",
   "removal_metadata": {
     "approved_by": "repository owner",
@@ -1427,7 +1427,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 626,
+        "line": 652,
         "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpEgressBridge (self)",
@@ -1445,7 +1445,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 660,
+        "line": 689,
         "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpIngressBridge (self)",

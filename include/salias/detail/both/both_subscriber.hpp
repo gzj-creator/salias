@@ -25,7 +25,12 @@ Result<T> wait_copy(BridgeState& bridge, Receive receive) noexcept {
     auto result = receive();
     if (!result) return unexpected(result.error());
     if (*result) return Result<T>(std::in_place, **result);
-    if (auto status = bridge.bridge_status(); !status) return unexpected(status.error());
+    if (auto status = bridge.bridge_status(); !status) {
+      auto retry = receive();
+      if (!retry) return unexpected(retry.error());
+      if (*retry) return Result<T>(std::in_place, **retry);
+      return unexpected(status.error());
+    }
     bridge.wait_input();
   }
 }
@@ -62,8 +67,12 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
     if (!inline_ingress_ || !hooks_) return shm_sub_.recv_result();
     for (;;) {
       if (auto msg = try_recv()) return *msg;
-      if (!shm_sub_.alive()) return unexpected(Error::SessionLost);
-      if (auto status = hooks_->bridge_status(); !status) return unexpected(status.error());
+      const bool shm_alive = shm_sub_.alive();
+      const auto status = hooks_->bridge_status();
+      if (!shm_alive || !status) {
+        if (auto msg = try_recv()) return *msg;
+        return unexpected(!shm_alive ? Error::SessionLost : status.error());
+      }
       hooks_->wait_input();
     }
   }
@@ -75,7 +84,11 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
     return detail::both::wait_copy<T>(*hooks_, [&]() -> Result<std::optional<T>> {
       auto r = try_recv_copy<T>();
       if (!r || *r) return r;
-      if (!shm_sub_.alive()) return unexpected(Error::SessionLost);
+      if (!shm_sub_.alive()) {
+        auto retry = try_recv_copy<T>();
+        if (!retry || *retry) return retry;
+        return unexpected(Error::SessionLost);
+      }
       return r;
     });
   }
@@ -148,7 +161,11 @@ class Subscriber<M, Schema, Transport::Both> {
     return detail::both::wait_copy<T>(*hooks_, [&]() -> Result<std::optional<T>> {
       auto r = try_recv_copy();
       if (!r || *r) return r;
-      if (!shm_sub_.alive()) return unexpected(Error::SessionLost);
+      if (!shm_sub_.alive()) {
+        auto retry = try_recv_copy();
+        if (!retry || *retry) return retry;
+        return unexpected(Error::SessionLost);
+      }
       return r;
     });
   }

@@ -57,7 +57,7 @@ struct FixedRxLaneOps {
   void (*reset_session)(void* ctx, std::uint64_t start_seq) noexcept = nullptr;
   bool (*ingest_slots)(void* ctx, std::uint64_t start_seq,
                        std::span<const std::byte> data) noexcept = nullptr;
-  void (*skip_to_gap)(void* ctx, std::uint64_t new_seq) noexcept = nullptr;
+  bool (*skip_to_gap)(void* ctx, std::uint64_t new_seq) noexcept = nullptr;
   void (*read_cursors)(const void* ctx, std::uint64_t* consumed,
                        std::uint64_t* contiguous) noexcept = nullptr;
   std::uint32_t (*first_missing)(const void* ctx, std::uint64_t expected_seq) noexcept = nullptr;
@@ -74,7 +74,7 @@ FixedRxLaneOps make_fixed_rx_lane_ops(FixedRxRingType* ring) noexcept {
     return static_cast<FixedRxRingType*>(c)->ingest_slots(start, d);
   };
   ops.skip_to_gap = [](void* c, std::uint64_t n) noexcept {
-    static_cast<FixedRxRingType*>(c)->skip_to_gap(n);
+    return static_cast<FixedRxRingType*>(c)->skip_to_gap(n);
   };
   ops.read_cursors = [](const void* c, std::uint64_t* cons, std::uint64_t* cont) noexcept {
     const auto* r = static_cast<const FixedRxRingType*>(c);
@@ -103,14 +103,31 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
   Subscriber() noexcept = default;
   Subscriber(const Subscriber&) noexcept = default;
   Subscriber& operator=(const Subscriber&) noexcept = default;
-  Subscriber(Subscriber&&) noexcept = default;
-  Subscriber& operator=(Subscriber&&) noexcept = default;
+  Subscriber(Subscriber&& other) noexcept
+      : rx_(std::move(other.rx_)),
+        lanes_(std::exchange(other.lanes_, {})),
+        last_sm_pos_(std::exchange(other.last_sm_pos_, nullptr)),
+        sm_threshold_bytes_(std::exchange(other.sm_threshold_bytes_, 0)),
+        rr_cursor_(std::exchange(other.rr_cursor_, nullptr)),
+        profile_(other.profile_) {}
+  Subscriber& operator=(Subscriber&& other) noexcept {
+    if (this != &other) {
+      rx_ = std::move(other.rx_);
+      lanes_ = std::exchange(other.lanes_, {});
+      last_sm_pos_ = std::exchange(other.last_sm_pos_, nullptr);
+      sm_threshold_bytes_ = std::exchange(other.sm_threshold_bytes_, 0);
+      rr_cursor_ = std::exchange(other.rr_cursor_, nullptr);
+      profile_ = other.profile_;
+    }
+    return *this;
+  }
 
   [[nodiscard]] std::optional<Message> try_recv() noexcept {
     if (!rx_ || lanes_.empty()) return std::nullopt;
     auto pumped = detail::udp::pump_udp_rx(rx_.get());
-    if (!pumped) return std::nullopt;
-    return read_next(*pumped);
+    if (!pumped && !has_any_readable_frames()) return std::nullopt;
+    const std::uint64_t now_ns = pumped ? *pumped : detail::udp::udp_monotonic_now_ns();
+    return read_next(now_ns);
   }
 
   void release(const Message& message) noexcept {
@@ -142,8 +159,8 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     if (!rx_ || lanes_.empty()) return 0;
 
     auto pumped = detail::udp::pump_udp_rx(rx_.get());
-    if (!pumped) return 0;
-    const std::uint64_t now_ns = *pumped;
+    if (!pumped && !has_any_readable_frames()) return 0;
+    const std::uint64_t now_ns = pumped ? *pumped : detail::udp::udp_monotonic_now_ns();
 
     std::uint32_t total = 0;
     if constexpr (kSingleProducer) {
@@ -201,6 +218,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
   }
 
   [[nodiscard]] std::uint64_t expired_messages() const noexcept {
+    if (!rx_ || lanes_.empty()) return 0;
     std::uint64_t sum = 0;
     for (const auto& lane : lanes_) sum += lane.expired_messages();
     return sum;
@@ -277,19 +295,31 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     }
   }
 
+  [[nodiscard]] bool has_any_readable_frames() const noexcept {
+    if constexpr (kSingleProducer) {
+      return lanes_[0].has_readable_frames();
+    } else {
+      return std::ranges::any_of(lanes_, &detail::udp::UdpVarRxRing::has_readable_frames);
+    }
+  }
+
   Result<std::optional<Message>> try_recv_checked_fixed(std::size_t expected_size) noexcept {
     if (!rx_ || lanes_.empty()) return unexpected(Error::BadConfig);
     auto pumped = detail::udp::pump_udp_rx(rx_.get());
+    if (pumped || has_any_readable_frames()) {
+      const std::uint64_t now_ns = pumped ? *pumped : detail::udp::udp_monotonic_now_ns();
+      if (auto msg = read_next(now_ns)) {
+        if (msg->payload.size() != expected_size) {
+          release(*msg);
+          return unexpected(Error::PayloadSizeMismatch);
+        }
+        return msg;
+      }
+    }
     if (!pumped) return unexpected(pumped.error());
     const Error sticky = detail::udp::udp_rx_sticky_error(rx_.get());
     if (sticky != Error::Ok) return unexpected(sticky);
-
-    auto msg = read_next(*pumped);
-    if (msg && msg->payload.size() != expected_size) {
-      release(*msg);
-      return unexpected(Error::PayloadSizeMismatch);
-    }
-    return msg;
+    return std::optional<Message>{};
   }
 
   std::shared_ptr<detail::udp::UdpRxImpl> rx_{};

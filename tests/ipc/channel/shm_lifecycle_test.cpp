@@ -1,6 +1,10 @@
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <signal.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -1430,18 +1434,21 @@ TEST(ShmLifecycleTest, PermissionsEnumMappingDefaultsInvalidEnumAndUmaskInvarian
     ASSERT_GE(child, 0);
     if (child == 0) {
       ::umask(mask);
-      auto ch = Reliable::create({
-          .name = name,
-          .capacity = 16384,
-          .shm_options = {.permissions = ShmPermissions::GroupReadWrite},
-      });
-      if (!ch) ::_exit(2);
-      const auto ctl = shm::control_shm_name_for(shm::Family::Reliable, name);
-      const auto id = read_control_identity(ctl);
-      const mode_t m_ctl = stat_shm_mode(ctl);
-      const mode_t m_data =
-          stat_shm_mode(shm::data_shm_name_for(shm::Family::Reliable, id.instance, 0));
-      ::_exit((m_ctl == 0660 && m_data == 0660) ? 0 : 3);
+      const int result = [&] {
+        auto ch = Reliable::create({
+            .name = name,
+            .capacity = 16384,
+            .shm_options = {.permissions = ShmPermissions::GroupReadWrite},
+        });
+        if (!ch) return 2;
+        const auto ctl = shm::control_shm_name_for(shm::Family::Reliable, name);
+        const auto id = read_control_identity(ctl);
+        const mode_t m_ctl = stat_shm_mode(ctl);
+        const mode_t m_data =
+            stat_shm_mode(shm::data_shm_name_for(shm::Family::Reliable, id.instance, 0));
+        return (m_ctl == 0660 && m_data == 0660 && ::umask(mask) == mask) ? 0 : 3;
+      }();
+      ::_exit(result);
     }
     const int status = wait_child_status(child);
     ASSERT_TRUE(WIFEXITED(status));
@@ -1675,5 +1682,160 @@ TEST(ShmLifecycleTest, BlockingRecvDetectsCreatorDeathEvenWithUnarmedClaimActive
   });
   ASSERT_TRUE(cleaned);
 }
+
+TEST(ShmLifecycleTest, RetiredControlRecoversWhileCreatorAliveAndEmptyReleaseDoesNotRewindCursor) {
+  using Chan = salias::Channel<Mode::FifoSpsc>;
+
+  // 1) BUG-14b: 当残留控制段已处于 kStageRetired 时，即使创建者 PID 依然存活，RecreateIfStale 也必须允许回收重建
+  {
+    const std::string name = unique_name("retired-alive-creator");
+    auto ch = Chan::create({.name = name, .capacity = 16384}).value();
+    const std::string ctl = shm::control_shm_name_for(shm::Family::Reliable, name);
+    const auto old_id = read_control_identity(ctl);
+    const int cfd = ::shm_open(ctl.c_str(), O_RDWR, 0);
+    ASSERT_GE(cfd, 0);
+    void* ptr = ::mmap(nullptr, 16384, PROT_READ | PROT_WRITE, MAP_SHARED, cfd, 0);
+    ::close(cfd);
+    ASSERT_NE(ptr, MAP_FAILED);
+    // 模拟 ~NamedSegment 等锁超时：控制段标记 kStageRetired 且数据段已清理，但控制段名尚未 unlink，且创建进程仍存活。
+    auto* ready_word = reinterpret_cast<std::uint32_t*>(static_cast<std::byte*>(ptr) + 32);
+    std::atomic_ref<std::uint32_t>(*ready_word)
+        .store(shm::kStageRetired, std::memory_order_release);
+    ::munmap(ptr, 16384);
+    (void)::shm_unlink(shm::data_shm_name_for(shm::Family::Reliable, old_id.instance, 0).c_str());
+
+    auto recreated = Chan::create({
+        .name = name,
+        .capacity = 16384,
+        .shm_options = {.on_existing = OnExisting::RecreateIfStale},
+    });
+    ASSERT_TRUE(recreated.has_value());
+    EXPECT_NE(read_control_identity(ctl).instance, old_id.instance);
+  }
+
+  // 2) BUG-14d: 对空哨兵 Message{} 或已释放过的 Message 重复调用 release() 不得倒退消费游标破坏流控
+  {
+    const std::string name = unique_name("ignore-empty-duplicate-release");
+    auto ch = Chan::create({
+        .name = name,
+        .capacity = 16384,
+        .publication_window_messages = 2,
+    }).value();
+    auto pub = ch.publisher().value();
+    auto sub = ch.subscriber().value();
+
+    ASSERT_TRUE(pub.send(101).has_value());
+    ASSERT_TRUE(pub.send(102).has_value());
+    EXPECT_FALSE(pub.send(103).has_value());
+
+    auto m1 = sub.try_recv();
+    ASSERT_TRUE(m1.has_value());
+    sub.release(*m1);
+    // 误传空哨兵 Message{} 及重复 release(m1) 均须安全忽略，不得将游标回退为 0 阻塞后续消费与窗口推进
+    sub.release(salias::Message{});
+    sub.release(*m1);
+
+    ASSERT_TRUE(pub.send(103).has_value());
+    auto m2 = sub.try_recv();
+    ASSERT_TRUE(m2.has_value());
+    EXPECT_EQ(salias::detail::copy_from_bytes<int>(m2->payload), 102);
+    sub.release(*m2);
+    auto m3 = sub.try_recv();
+    ASSERT_TRUE(m3.has_value());
+    EXPECT_EQ(salias::detail::copy_from_bytes<int>(m3->payload), 103);
+    sub.release(*m3);
+  }
+
+  // 3) BUG-14a: 跨进程 registration_gate_generation 单调递增，不同进程获取注册门不回退到 gen=1
+  {
+    const std::string name = unique_name("shared-gate-gen");
+    auto ch = Chan::create({.name = name, .capacity = 16384}).value();
+    {
+      auto sub = ch.subscriber().value();
+    }
+    const pid_t child = ::fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+      auto conn = Chan::connect(name).value();
+      auto sub2 = conn.subscriber().value();
+      ::_exit(0);
+    }
+    const int st = wait_child_status(child);
+    ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+
+    const std::string ctl = shm::control_shm_name_for(shm::Family::Reliable, name);
+    const int cfd = ::shm_open(ctl.c_str(), O_RDONLY, 0);
+    ASSERT_GE(cfd, 0);
+    void* ptr = ::mmap(nullptr, 256, PROT_READ, MAP_SHARED, cfd, 0);
+    ::close(cfd);
+    ASSERT_NE(ptr, MAP_FAILED);
+    std::uint64_t gen = 0;
+    std::memcpy(&gen, static_cast<const std::byte*>(ptr) + 112, sizeof(gen));
+    ::munmap(ptr, 256);
+    EXPECT_GE(gen, 3u);
+  }
+}
+
+#if defined(__linux__)
+TEST(ShmLifecycleTest, MainThreadPthreadExitWithSurvivingWorkerRemainsAlive) {
+  // BUG-14c: Linux 多线程进程主线程调用 pthread_exit() 后 leader task 呈 'Z'，
+  // 只要工作线程仍存活持有通道，probe_process 必须判定为 ProcessState::Alive 而非误拆通道。
+  Pipe ready_pipe;
+  Pipe hold_pipe;
+  const pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    ready_pipe.close_read();
+    hold_pipe.close_write();
+    const int rfd = std::exchange(ready_pipe.fds[1], -1);
+    const int hfd = std::exchange(hold_pipe.fds[0], -1);
+    std::thread([rfd, hfd]() {
+      // 等待主线程进入 pthread_exit 变为 'Z' 后再通知父进程探测
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+      const char c = 'A';
+      (void)::write(rfd, &c, 1);
+      char stop = 0;
+      (void)::read(hfd, &stop, 1);
+      ::close(rfd);
+      ::close(hfd);
+      ::_exit(0);
+    }).detach();
+    // 直接通过 SYS_exit 仅终止线程组主线程（避免 pthread_exit 栈展开穿过 GoogleTest 的 catch(...) 触发 terminate）
+    ::syscall(SYS_exit, 0);
+  }
+  ready_pipe.close_write();
+  hold_pipe.close_read();
+
+  const std::uint64_t ns = shm::current_pid_namespace();
+  char sig = 0;
+  ASSERT_TRUE(ready_pipe.wait_byte(&sig));
+
+  const std::uint64_t tok = shm::process_start_token(static_cast<std::uint32_t>(pid));
+  EXPECT_NE(tok, 0u);
+  EXPECT_NE(tok, std::numeric_limits<std::uint64_t>::max());
+  EXPECT_EQ(shm::probe_process(static_cast<std::uint32_t>(pid), tok, ns),
+            shm::ProcessState::Alive);
+
+  // 在独立进程内只留一个可用 fd，能读 leader 的 stat，但无法同时打开 task 目录和线程 stat。
+  const pid_t observer = ::fork();
+  ASSERT_GE(observer, 0);
+  if (observer == 0) {
+    const int first_free = ::open("/dev/null", O_RDONLY);
+    if (first_free < 0) ::_exit(2);
+    ::close(first_free);
+    struct rlimit limit {};
+    if (::getrlimit(RLIMIT_NOFILE, &limit) != 0) ::_exit(3);
+    limit.rlim_cur = static_cast<rlim_t>(first_free) + 1;
+    if (::setrlimit(RLIMIT_NOFILE, &limit) != 0) ::_exit(4);
+    const auto state = shm::probe_process(static_cast<std::uint32_t>(pid), tok, ns);
+    ::_exit(state == shm::ProcessState::Unknown ? 0 : 5);
+  }
+  EXPECT_EQ(wait_child_status(observer), 0);
+
+  hold_pipe.signal_byte('Q');
+  const int st = wait_child_status(pid);
+  EXPECT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+#endif
 
 }  // namespace

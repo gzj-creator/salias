@@ -47,6 +47,8 @@ inline constexpr Error map_udp_publish_error(channel::PublishError err) noexcept
       return Error::BackPressured;
     case channel::PublishError::MessageTooLarge:
       return Error::MessageTooLarge;
+    case channel::PublishError::BadConfig:
+      return Error::BadConfig;
   }
   return Error::BadConfig;
 }
@@ -217,10 +219,22 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   using ClaimType = PublishClaim<M, RawPayloadSchema, Transport::Udp>;
 
   Publisher() noexcept = default;
-  Publisher(Publisher&&) noexcept = default;
-  Publisher& operator=(Publisher&&) noexcept = default;
   Publisher(const Publisher&) = default;
   Publisher& operator=(const Publisher&) = default;
+  Publisher(Publisher&& other) noexcept
+      : tx_(std::move(other.tx_)),
+        ring_(std::exchange(other.ring_, nullptr)),
+        max_payload_bytes_(std::exchange(other.max_payload_bytes_, nullptr)),
+        auto_flush_(std::exchange(other.auto_flush_, nullptr)) {}
+  Publisher& operator=(Publisher&& other) noexcept {
+    if (this != &other) {
+      tx_ = std::move(other.tx_);
+      ring_ = std::exchange(other.ring_, nullptr);
+      max_payload_bytes_ = std::exchange(other.max_payload_bytes_, nullptr);
+      auto_flush_ = std::exchange(other.auto_flush_, nullptr);
+    }
+    return *this;
+  }
 
   template <class Writer>
     requires requires(Writer& write) {

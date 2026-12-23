@@ -8,11 +8,11 @@
 再统一重编并重建通道。同名创建冲突现返回 `Error::AlreadyExists`；跨用户权限不足返回 `Error::PermissionDenied`；
 身份无法确认或可靠发布者留下未提交预留时返回 `Error::RecoveryRequired`。
 
-## 采用 UDP 和 Both 的开发分支
+## v8.0.0 的 UDP 和 Both 传输
 
 使用同一版本的头文件、模块和静态库重编调用方。`Channel`、`FixedChannel` 和 `LatestChannel`
 增加了默认值为 `Transport::Ipc` 的模板参数。`LatestChannel` 当前仅实现 IPC。
-使用头文件的 C++20 调用方可与本分支的 C++23 库混链。`salias::Result<T>` 采用库内
+使用头文件的 C++20 调用方可与同版本的 C++23 库混链。`salias::Result<T>` 采用库内
 `Expected`。需要构造错误时可用 `salias::unexpected`，启用异常时捕获
 `salias::BadExpectedAccess<salias::Error>` 来处理对错误结果调用 `value()` 的情况。
 

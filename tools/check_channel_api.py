@@ -57,7 +57,7 @@ MCPP_IMPORT_TEST = ROOT / "checks/modules/import.cpp"
 FREEZE = ROOT / "doc/api/channel-api-freeze.json"
 FREEZE_STATE = "latest_ring_split"
 REMOVAL_RELEASE_TAG = "v6.0.0"
-FREEZE_RELEASE_TAG = "v7.0.0"
+FREEZE_RELEASE_TAG = "v8.0.0"
 
 ALIASES = (
     "SubscriptionPolicy",

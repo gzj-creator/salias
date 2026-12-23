@@ -155,6 +155,7 @@ struct ChannelSockets {
   UdpConfig config{};
   std::mutex mu;
   salias::udp::UdpSocket prebound_sock;
+  salias::udp::ShardedRxExtras prebound_rx_extras;
   bool prebound_for_tx = false;
   const EndpointSlot* primary_owner = nullptr;
   EndpointAddress cached_local{};
@@ -171,6 +172,27 @@ struct ChannelSockets {
     prebound_for_tx = is_connect || distinct_source;
     // 单流 connect 提前选路，使通配绑定也能公布实际源地址。分片写者在 prepare 时选路。
     const bool single_tx = is_connect && cfg.num_producers == 1 && !use_fanout_engine(cfg);
+    if (!prebound_for_tx && cfg.fanout != UdpFanout::Multicast && cfg.port_sharding &&
+        cfg.num_rx_queues > 1u) {
+      const int max_attempts = (cfg.local.port == 0u) ? 32 : 1;
+      std::vector<salias::udp::UdpSocket> rejected_primary;
+      Error last_err = Error::PlatformFail;
+      for (int attempt = 0; attempt < max_attempts; ++attempt) {
+        auto opened = open_endpoint_socket(cfg, false, false);
+        if (!opened) return unexpected(opened.error());
+        const EndpointAddress local_ep = opened->first.local_endpoint();
+        auto extras = salias::udp::open_sharded_rx_extras(cfg, local_ep.port);
+        if (extras) {
+          cached_local = local_ep;
+          prebound_sock = std::move(opened->first);
+          prebound_rx_extras = std::move(*extras);
+          return {};
+        }
+        last_err = extras.error();
+        rejected_primary.push_back(std::move(opened->first));
+      }
+      return unexpected(last_err);
+    }
     auto opened = open_endpoint_socket(cfg, prebound_for_tx, single_tx);
     if (!opened) return unexpected(opened.error());
     cached_local = opened->first.local_endpoint();
@@ -248,6 +270,7 @@ struct EndpointSlot {
     // create 后先发布时，释放尚未认领的加组 socket。后续订阅按原端口重新加组。
     if (tx && owner->config.fanout == UdpFanout::Multicast && !owner->prebound_for_tx) {
       owner->prebound_sock.close();
+      owner->prebound_rx_extras = {};
     }
     (*slots)[id] = true;
   }
@@ -304,7 +327,12 @@ Result<salias::udp::UdpStreamRxCore> open_rx(ChannelSockets& channel, std::size_
   if (fixed && !salias::udp::data_bytes(*mtu, effective.enable_crc32c, schema.payload_size)) {
     return unexpected(Error::BadConfig);
   }
-  auto extras = salias::udp::open_sharded_rx_extras(effective, sock.local_endpoint().port);
+  const bool use_prebound_extras =
+      channel.can_use_primary(false, index) && !channel.prebound_rx_extras.sockets.empty();
+  auto extras = use_prebound_extras
+                    ? Result<salias::udp::ShardedRxExtras>(
+                          std::exchange(channel.prebound_rx_extras, {}))
+                    : salias::udp::open_sharded_rx_extras(effective, sock.local_endpoint().port);
   if (!extras) return unexpected(extras.error());
   salias::udp::UdpStreamRxCore core(effective, schema, wire_mode, fixed, capacity,
       effective.num_producers, std::move(sock), *peer, effective.fanout == UdpFanout::Multicast);

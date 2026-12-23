@@ -278,33 +278,34 @@ class UdpFixedSubscriber {
 
   Result<std::optional<T>> try_recv_copy() noexcept {
     if (!state_ || !state_->rx) return unexpected(Error::BadConfig);
-    if (auto pumped = pump_udp_rx(state_->rx.get()); !pumped) {
-      return unexpected(pumped.error());
-    }
-    const Error sticky = udp_rx_sticky_error(state_->rx.get());
-    if (sticky != Error::Ok) return unexpected(sticky);
-
-    if constexpr (kSingleProducer) {
-      const std::byte* ptr = state_->lanes[0].peek_slot();
-      if (!ptr) return std::optional<T>{};
-      const T val = detail::copy_from_bytes<T>(std::span<const std::byte>(ptr, sizeof(T)));
-      state_->lanes[0].release_slot();
-      maybe_send_sparse_sm(0);
-      return std::optional<T>{val};
-    } else {
-      for (std::size_t step = 0; step < ProducerCount; ++step) {
-        const std::size_t idx = (rr_cursor_ + step) % ProducerCount;
-        const std::byte* ptr = state_->lanes[idx].peek_slot();
+    auto pumped = pump_udp_rx(state_->rx.get());
+    if (pumped || has_any_readable_slots()) {
+      if constexpr (kSingleProducer) {
+        const std::byte* ptr = state_->lanes[0].peek_slot();
         if (ptr) {
           const T val = detail::copy_from_bytes<T>(std::span<const std::byte>(ptr, sizeof(T)));
-          state_->lanes[idx].release_slot();
-          maybe_send_sparse_sm(idx);
-          rr_cursor_ = (idx + 1) % ProducerCount;
+          state_->lanes[0].release_slot();
+          maybe_send_sparse_sm(0);
           return std::optional<T>{val};
         }
+      } else {
+        for (std::size_t step = 0; step < ProducerCount; ++step) {
+          const std::size_t idx = (rr_cursor_ + step) % ProducerCount;
+          const std::byte* ptr = state_->lanes[idx].peek_slot();
+          if (ptr) {
+            const T val = detail::copy_from_bytes<T>(std::span<const std::byte>(ptr, sizeof(T)));
+            state_->lanes[idx].release_slot();
+            maybe_send_sparse_sm(idx);
+            rr_cursor_ = (idx + 1) % ProducerCount;
+            return std::optional<T>{val};
+          }
+        }
       }
-      return std::optional<T>{};
     }
+    if (!pumped) return unexpected(pumped.error());
+    const Error sticky = udp_rx_sticky_error(state_->rx.get());
+    if (sticky != Error::Ok) return unexpected(sticky);
+    return std::optional<T>{};
   }
 
   /// 原位零拷贝内联轮询：环槽已按 max(64, alignof(T)) 严格对齐，直接向 handler 交付 const T& 引用！
@@ -318,7 +319,7 @@ class UdpFixedSubscriber {
       if (!handler) return 0;
     }
 
-    if (!pump_udp_rx(state_->rx.get())) return 0;
+    if (!pump_udp_rx(state_->rx.get()) && !has_any_readable_slots()) return 0;
 
     std::uint32_t received = 0;
     if constexpr (kSingleProducer) {
@@ -405,6 +406,15 @@ class UdpFixedSubscriber {
   };
 
   explicit UdpFixedSubscriber(std::unique_ptr<State> state) noexcept : state_(std::move(state)) {}
+
+  [[nodiscard]] bool has_any_readable_slots() const noexcept {
+    if constexpr (kSingleProducer) {
+      return state_->lanes[0].readable_slots() != 0;
+    } else {
+      return std::ranges::any_of(
+          state_->lanes, [](const RxRingType& lane) noexcept { return lane.readable_slots() != 0; });
+    }
+  }
 
   void maybe_send_sparse_sm(std::size_t idx) noexcept {
     const std::uint64_t consumed = state_->lanes[idx].consumed_head();

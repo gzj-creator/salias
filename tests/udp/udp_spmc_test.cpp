@@ -257,6 +257,79 @@ TEST(UdpSpmcTest, RejectsUntrackedAndDuplicateTargets) {
   EXPECT_FALSE(Raw::connect(cfg));
 }
 
+TEST(UdpSpmcTest, ReservedPeerRetriesHandshakeAndSurvivesDelayedReadyAndNak) {
+  using namespace salias::udp;
+  salias::UdpConfig cfg{.channel_id = 3097, .num_consumers = 1,
+                        .fanout = salias::UdpFanout::MultiUnicast, .mtu_bytes = 512};
+  auto remote = UdpSocket::open_unicast({}).value();
+  const std::array peers{parse_ipv4_endpoint(remote.local_endpoint()).value()};
+  std::array<std::byte, 8192> storage{};
+  salias::detail::udp::UdpVarTxRing ring({}, storage.data(), 4096);
+  std::atomic<std::uint32_t> members{0};
+  UdpSpmcTxCore core(cfg, salias::detail::kRawPayloadSchema, 6, false, 1, 4096,
+                     UdpSocket::open_unicast({}).value(), {}, peers, 0, &members, 0);
+  core.bind_var_ring(&ring);
+  core.send_initial_hello();
+  RecvBatchArena arena(512);
+  auto packets = arena.prepare();
+  ASSERT_EQ(remote.recv_batch(packets).value(), 1u);
+  SludHeader hello{};
+  std::memcpy(&hello, packets[0].buffer, sizeof(hello));
+  ASSERT_EQ(unpack_kind(hello.ver_kind), PacketKind::Hello);
+  const auto target = packets[0].sender;
+  auto send_control = [&](PacketKind kind, const auto& body) {
+    PreparedPacket pkt{};
+    pkt.header = hello;
+    pkt.header.ver_kind = make_ver_kind(kind);
+    pkt.header.payload_bytes = sizeof(body);
+    pkt.slice1 = std::as_bytes(std::span(&body, 1));
+    OutgoingDatagram out{.peer = &target};
+    fill_outgoing_iov(out, pkt);
+    ASSERT_TRUE(remote.send_one(out).value());
+    ASSERT_TRUE(core.step(false));
+  };
+  auto check_replies = [&](bool expect_hello) {
+    const auto n = remote.recv_batch(packets).value();
+    bool saw_hello = false;
+    for (std::size_t i = 0; i < n; ++i) {
+      SludHeader h{};
+      std::memcpy(&h, packets[i].buffer, sizeof(h));
+      EXPECT_NE(unpack_kind(h.ver_kind), PacketKind::Reset);
+      if (unpack_kind(h.ver_kind) == PacketKind::Hello) saw_hello = true;
+    }
+    EXPECT_EQ(saw_hello, expect_hello);
+  };
+
+  // 唯一的静态槽已经预留。分别模拟 HELLO 丢失及 READY 丢失后先收到 SM。
+  ASSERT_TRUE(ring.try_push(std::array<std::byte, 8>{}));
+  ASSERT_TRUE(core.step(true));
+  ASSERT_EQ(ring.sent_cursor(), 16u);
+  ASSERT_GT(remote.recv_batch(packets).value(), 0u);
+  send_control(PacketKind::Nak, NakBody{.token_and_flags = kNakFlagNeedHello | 42u});
+  check_replies(true);
+  const SmBody sm{.consumed_pos = 16, .window_capacity = 4096, .subscriber_token = 42};
+  send_control(PacketKind::Sm, sm);
+  check_replies(true);
+  EXPECT_FALSE(core.is_peer_ready());
+  EXPECT_EQ(ring.acked_head(), 0u);
+
+  const ReadyBody ready{.window_capacity = 4096, .subscriber_token = 42};
+  send_control(PacketKind::Ready, ready);
+  ASSERT_TRUE(core.is_peer_ready());
+  send_control(PacketKind::Sm, sm);
+  ASSERT_EQ(ring.acked_head(), 16u);
+  // 重复的 READY 和此前请求补包的 NAK 晚于 SM 到达。
+  send_control(PacketKind::Ready, ready);
+  send_control(PacketKind::Nak, NakBody{.missing_len = 16, .token_and_flags = 42});
+  check_replies(false);
+  EXPECT_TRUE(core.is_peer_ready());
+  EXPECT_EQ(members.load(), 1u);
+  EXPECT_EQ(ring.acked_head(), 16u);
+  ASSERT_TRUE(ring.try_push(std::array<std::byte, 8>{}));
+  ASSERT_TRUE(core.step(true));
+  EXPECT_EQ(ring.sent_cursor(), 32u);
+}
+
 TEST(UdpSpmcTest, LastEvictionDuringPartialSendUsesFrameBoundary) {
   using namespace salias::udp;
   using namespace salias::detail::udp;
@@ -1103,5 +1176,218 @@ TEST(UdpSpmcTest, SteadyLowRateTrafficDoesNotFalselyEvictHealthySubscriber) {
   EXPECT_TRUE(pub.progress());
   EXPECT_TRUE(sub.progress());
 }
+
+TEST(UdpRingsUnitTest, SkipToGapRefusesOverwriteDuringActiveZeroCopyBorrowAndNakCooldownSuppressesSubGaps) {
+  using namespace salias::detail::udp;
+  std::array<std::byte, 256> storage{};
+  UdpVarTxRing tx({}, storage.data(), 128);
+  ASSERT_TRUE(tx.try_push(std::array{std::byte{0x5A}}));
+
+  std::array<std::byte, 256> rx_storage{};
+  UdpVarRxRing rx({}, rx_storage.data(), 128);
+  ASSERT_TRUE(rx.ingest_bytes(0, tx.slice(0, tx.unsent_bytes()), 100));
+  auto msg = rx.try_read(100);
+  ASSERT_TRUE(msg.has_value());
+  EXPECT_EQ(msg->payload[0], std::byte{0x5A});
+  // 零拷贝借用未释放期间拒绝 skip_to_gap 强推 consumed_head_。
+  EXPECT_FALSE(rx.skip_to_gap(64, 101));
+  EXPECT_EQ(rx.consumed_head(), 0u);
+  rx.release_message(*msg);
+  EXPECT_TRUE(rx.skip_to_gap(64, 102));
+
+  UdpFixedRxRing<16, 8> fixed_rx;
+  std::array<std::byte, 16> slot_bytes{};
+  slot_bytes[0] = std::byte{0x7B};
+  ASSERT_TRUE(fixed_rx.ingest_slots(0, slot_bytes));
+  ASSERT_NE(fixed_rx.peek_slot(), nullptr);
+  EXPECT_FALSE(fixed_rx.skip_to_gap(4));
+  fixed_rx.release_slot();
+  EXPECT_TRUE(fixed_rx.skip_to_gap(4));
+
+  // NakController：nak_delay == 0 下首包触发 NAK 后，冷却期内已被覆盖的剩余子缺口不再平方级重发。
+  salias::udp::NakController nak(12345);
+  nak.update_gap(0, 6400, 1'000'000, /*base_delay_ns=*/0, /*randomize=*/false);
+  ASSERT_TRUE(nak.should_fire(1'000'000, 400'000, false));
+  for (std::uint64_t off = 100; off < 6400; off += 100) {
+    nak.update_gap(off, static_cast<std::uint32_t>(6400 - off), 1'000'000 + off, 0, false);
+    EXPECT_FALSE(nak.should_fire(1'000'000 + off, 400'000, false));
+  }
+  // 冷却到期后仍缺失的子区间正常重发一次。
+  EXPECT_TRUE(nak.should_fire(1'500'000, 400'000, false));
+
+  // 13a: 预注册对端在 0-RTT 发送后、超时前完成 READY(consumed_pos=0) 握手时必须重置 stall_since_ns_。
+  salias::udp::RemoteConsumerTable table(2, false);
+  const auto ep = salias::udp::parse_ipv4_endpoint({"127.0.0.1", 9191}).value();
+  table.pre_register_peer(ep);
+  EXPECT_EQ(table.evict_slow_consumers(100, /*sent_pos=*/64, /*timeout_ns=*/100, {}), 0u);
+  ASSERT_EQ(table.upsert(77, ep, /*consumed_pos=*/0, 4096, /*sent_pos=*/64, /*now_ns=*/180, true),
+            salias::udp::RemoteConsumerTable::UpsertStatus::Ok);
+  EXPECT_EQ(table.evict_slow_consumers(220, /*sent_pos=*/64, /*timeout_ns=*/100, {}), 0u);
+  EXPECT_EQ(table.evict_slow_consumers(290, /*sent_pos=*/64, /*timeout_ns=*/100, {}), 1u);
+}
+
+TEST(UdpSpmcTest, OpenMulticastSurvivesEarlyIncompatibleResetRejectsFullSlotAndSmallLateJoiner) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using WrongTyped =
+      salias::Channel<salias::Mode::FifoSpmc, Tick24Schema, salias::Transport::Udp>;
+
+  // 1) 13d + BUG-04: 开放组播启动期（ready_count == 0）遇到不兼容旁路订阅者回 RESET 不会杀死发布端；
+  //    且当 num_consumers 已满时，超额订阅者立即收到 Error::NoSubscriberSlots。
+  {
+    const std::uint16_t port = pick_unused_port();
+    salias::UdpConfig cfg{
+        .channel_id = 3094,
+        .num_consumers = 1,
+        .fanout = salias::UdpFanout::Multicast,
+        .local = {"0.0.0.0", port},
+        .peer = {"239.255.10.41", port},
+        .multicast_interface = "127.0.0.1",
+        .ring_bytes = 64u << 10,
+    };
+    auto wrong_sub = WrongTyped::create(cfg).value().subscriber().value();
+    auto tx_cfg = cfg;
+    tx_cfg.local = {"127.0.0.1", 0};
+    auto tx = Raw::connect(tx_cfg).value();
+    auto pub = tx.publisher().value();
+
+    // 先让不兼容订阅者在 ready_count == 0 时拒绝握手并向发布端发回 RESET
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    salias::Error wrong_err = salias::Error::Ok;
+    while (wrong_err == salias::Error::Ok && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress().has_value());
+      if (auto s = wrong_sub.progress(); !s) wrong_err = s.error();
+      std::this_thread::sleep_for(100us);
+    }
+    EXPECT_EQ(wrong_err, salias::Error::SchemaMismatch);
+    ASSERT_TRUE(pub.progress().has_value());
+
+    // 正常订阅者 sub0 随后接入并占用唯一槽位
+    auto rx0 = Raw::create(cfg).value();
+    auto sub0 = rx0.subscriber().value();
+    while (!pub.wait_ready(0ms) && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress().has_value());
+      ASSERT_TRUE(sub0.progress().has_value());
+      std::this_thread::sleep_for(100us);
+    }
+    ASSERT_TRUE(pub.wait_ready(0ms).has_value());
+
+    // 超额订阅者 sub1 加入时立即收到 Error::NoSubscriberSlots，且不影响 pub -> sub0 正常投递
+    auto rx1 = Raw::create(cfg).value();
+    auto sub1 = rx1.subscriber().value();
+    salias::Error full_err = salias::Error::Ok;
+    while (full_err == salias::Error::Ok && std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.send(1234).has_value());
+      ASSERT_TRUE(pub.progress().has_value());
+      (void)sub0.try_recv_copy<int>();
+      if (auto r = sub1.try_recv_copy<int>(); !r) full_err = r.error();
+      std::this_thread::sleep_for(200us);
+    }
+    EXPECT_EQ(full_err, salias::Error::NoSubscriberSlots);
+  }
+
+  // 2) 新成员的窗口须容纳在途完整帧，包括已经预留、尚未提交的帧。
+  for (bool during_claim : {false, true}) {
+    SCOPED_TRACE(during_claim);
+    const std::uint16_t port = pick_unused_port();
+    salias::UdpConfig large_cfg{
+        .channel_id = 3095,
+        .num_consumers = 2,
+        .fanout = salias::UdpFanout::Multicast,
+        .local = {"0.0.0.0", port},
+        .peer = {"239.255.10.42", port},
+        .multicast_interface = "127.0.0.1",
+        .ring_bytes = 64u << 10,
+    };
+    auto rx0 = Raw::create(large_cfg).value();
+    auto sub0 = rx0.subscriber().value();
+    auto small_cfg = large_cfg;
+    small_cfg.ring_bytes = 16u << 10;
+    auto rx1 = Raw::create(small_cfg).value();
+    auto sub1 = rx1.subscriber().value();
+
+    auto tx_cfg = large_cfg;
+    tx_cfg.local = {"127.0.0.1", 0};
+    auto tx = Raw::connect(tx_cfg).value();
+    auto pub = tx.publisher().value();
+    // sub0 先完成双向握手，此时组播 HELLO(start_pos=0) 已落入 sub1 套接字，但 pub 尚未处理 sub1 的 READY(16 KiB)
+    ASSERT_TRUE(sub0.wait_ready(1s));
+    ASSERT_TRUE(pub.wait_ready(1s));
+    ASSERT_TRUE(sub1.wait_ready(1s));
+
+    const std::vector<std::byte> big_frame(24u << 10, std::byte{0x42});
+    if (during_claim) {
+      auto claim = pub.try_claim(big_frame.size()).value();
+      std::memcpy(claim.payload().data(), big_frame.data(), big_frame.size());
+      EXPECT_TRUE(pub.progress());
+      EXPECT_EQ(tx.connected_consumer_count(), 1u);
+      ASSERT_TRUE(pub.commit(std::move(claim)));
+    } else {
+      ASSERT_TRUE(pub.send(big_frame).has_value());
+    }
+    ASSERT_TRUE(pub.progress().has_value());
+
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    salias::Error sub1_err = salias::Error::Ok;
+    std::optional<salias::Message> sub0_msg;
+    while ((!sub0_msg || sub1_err == salias::Error::Ok) &&
+           std::chrono::steady_clock::now() < deadline) {
+      ASSERT_TRUE(pub.progress().has_value());
+      if (!sub0_msg) {
+        sub0_msg = sub0.try_recv();
+      }
+      if (sub1_err == salias::Error::Ok) {
+        if (auto s = sub1.progress(); !s) sub1_err = s.error();
+      }
+      std::this_thread::sleep_for(200us);
+    }
+    ASSERT_TRUE(sub0_msg.has_value());
+    EXPECT_EQ(sub0_msg->payload.size(), big_frame.size());
+    sub0.release(*sub0_msg);
+    EXPECT_TRUE(sub1_err == salias::Error::MessageTooLarge ||
+                sub1_err == salias::Error::BadConfig);
+    EXPECT_EQ(tx.connected_consumer_count(), 1u);
+  }
+}
+
+#if defined(__linux__)
+TEST(UdpSpmcTest, MulticastRxIsolatesDistinctGroupsSharingSamePort) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  const std::uint16_t shared_port = pick_unused_port();
+  // 故意使用相同的端口与相同的 channel_id，仅靠不同组播 IP 验证 IP_MULTICAST_ALL=0 内核隔离。
+  salias::UdpConfig cfg_a{
+      .channel_id = 3096,
+      .num_consumers = 1,
+      .fanout = salias::UdpFanout::Multicast,
+      .local = {"0.0.0.0", shared_port},
+      .peer = {"239.255.10.43", shared_port},
+      .multicast_interface = "127.0.0.1",
+  };
+  salias::UdpConfig cfg_b = cfg_a;
+  cfg_b.peer = {"239.255.10.44", shared_port};
+
+  auto sub_a = Raw::create(cfg_a).value().subscriber().value();
+  auto sub_b = Raw::create(cfg_b).value().subscriber().value();
+
+  auto tx_a_cfg = cfg_a;
+  tx_a_cfg.local = {"127.0.0.1", 0};
+  auto pub_a = Raw::connect(tx_a_cfg).value().publisher().value();
+  ASSERT_TRUE(sub_a.wait_ready(1s));
+  ASSERT_TRUE(pub_a.wait_ready(1s));
+  ASSERT_TRUE(pub_a.send(0xAA11).has_value());
+  ASSERT_TRUE(pub_a.progress().has_value());
+
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  std::optional<int> got_a;
+  while (!got_a && std::chrono::steady_clock::now() < deadline) {
+    (void)pub_a.progress();
+    (void)sub_b.progress();
+    got_a = sub_a.try_recv_copy<int>().value();
+  }
+  ASSERT_EQ(got_a, 0xAA11);
+  EXPECT_FALSE(sub_b.try_recv().has_value());
+}
+#endif
 
 }  // namespace

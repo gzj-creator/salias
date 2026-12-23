@@ -139,6 +139,9 @@ class RemoteConsumerTable {
         window_cap_[i] = window_cap;
         handshake_ready_[i] = true;
         ++ready_count_;
+        if (consumed_pos > consumed_[i]) consumed_[i] = consumed_pos;
+        stall_since_ns_[i] = sent_pos > consumed_[i] ? now_ns : 0;
+        return UpsertStatus::Ok;
       } else if (window_cap_[i] != window_cap) {
         return UpsertStatus::InvalidWindow;
       }
@@ -160,6 +163,21 @@ class RemoteConsumerTable {
     ++active_count_;
     ++ready_count_;
     return UpsertStatus::Added;
+  }
+
+  void record_eviction(std::uint32_t token, const Ipv4Endpoint& ep) noexcept {
+    if (!is_evicted(token, ep)) {
+      evicted_[next_eviction_++ % kMaxRemoteConsumers] = {ep, token};
+    }
+  }
+
+  // 静态对端在 READY 前已占用槽位。即使表满了，也要允许它重试握手。
+  [[nodiscard]] bool can_start_handshake(const Ipv4Endpoint& ep) const noexcept {
+    if (!full()) return true;
+    for (std::size_t i = 0; i < pre_registered_count_; ++i) {
+      if (state_[i] == State::Active && !handshake_ready_[i] && endpoints_[i] == ep) return true;
+    }
+    return false;
   }
 
   [[nodiscard]] bool is_evicted(std::uint32_t token, const Ipv4Endpoint& ep) const noexcept {
@@ -321,7 +339,7 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
         const std::size_t report_n = std::min(n_evicted, evicted.size());
         for (std::size_t i = 0; i < report_n; ++i) {
           reset_subscriber(evicted[i].endpoint, evicted[i].token, Error::SessionLost);
-          if (sink_.fanout() == UdpFanout::MultiUnicast && evicted[i].endpoint.valid_port()) {
+          if (sink_.fanout() != UdpFanout::Multicast && evicted[i].endpoint.valid_port()) {
             sink_.remove_peer(evicted[i].endpoint);
           }
         }
@@ -471,27 +489,24 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     (void)sink_.send_targeted(sock_, target, pkt);
   }
 
-  void send_gap_targeted(const Ipv4Endpoint& target, std::uint64_t new_pos) noexcept {
-    GapBody gb{};
-    gb.new_stream_pos = new_pos;
-
-    PreparedPacket pkt{};
-    pkt.header.magic = kSludMagic;
-    pkt.header.ver_kind = make_ver_kind(PacketKind::Gap);
-    pkt.header.flags = is_fixed_ ? kFlagFixedSlots : kFlagNone;
-    pkt.header.producer_id = producer_id_;
-    pkt.header.payload_bytes = sizeof(GapBody);
-    pkt.header.channel_id = cfg_.channel_id;
-    pkt.header.session_epoch = session_epoch_;
-    pkt.header.stream_pos = new_pos;
-    pkt.slice1 = std::span<const std::byte>(reinterpret_cast<const std::byte*>(&gb), sizeof(gb));
-    finalize_packet_crc(pkt, cfg_.enable_crc32c);
-
-    if (sink_.fanout() == UdpFanout::MultiUnicast && target.valid_port()) {
-      (void)sink_.send_targeted(sock_, target, pkt);
-    } else {
-      (void)sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
+  [[nodiscard]] bool has_oversized_inflight_frame(std::uint64_t from_pos, std::uint64_t committed,
+                                                  std::uint64_t window_cap) const noexcept {
+    if (is_fixed_ || var_ring_ == nullptr) return false;
+    // progress() 可在 claim 与 commit 之间处理 READY，尚未提交的帧也必须放得下。
+    if (var_ring_->claimed_frame_bytes() > window_cap) return true;
+    std::uint64_t pos = from_pos;
+    while (pos + detail::udp::kVarHeaderBytes <= committed) {
+      const auto hdr_bytes = var_ring_->slice(pos, detail::udp::kVarHeaderBytes);
+      if (hdr_bytes.size() < detail::udp::kVarHeaderBytes) break;
+      detail::udp::VarHeader hdr{};
+      std::memcpy(&hdr, hdr_bytes.data(), sizeof(hdr));
+      const bool padding = (hdr.meta & detail::udp::kVarFlagPadding) != 0;
+      const bool has_expiry = !padding && (hdr.meta & detail::udp::kVarFlagHasExpiry) != 0;
+      const std::size_t total = detail::udp::var_frame_bytes(hdr.len, has_expiry);
+      if (total == 0 || total > window_cap) return true;
+      pos += total;
     }
+    return false;
   }
 
   void handle_retransmit_nak(const NakBody& nak, const Ipv4Endpoint& requester,
@@ -503,7 +518,15 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       return;
     }
 
-    if ((nak.token_and_flags & kNakFlagNeedHello) != 0) {
+    const bool need_hello = (nak.token_and_flags & kNakFlagNeedHello) != 0;
+    const bool admitted = consumers_.admitted_window(token, requester) != 0;
+    if (!admitted) {
+      if (!consumers_.can_start_handshake(requester)) {
+        reset_subscriber(requester, token, Error::NoSubscriberSlots);
+        return;
+      }
+      send_hello_targeted(requester, now_ns);
+    } else if (need_hello) {
       send_hello_targeted(requester, now_ns);
     }
 
@@ -514,7 +537,8 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
 
     if (nak.missing_len == 0 || nak.missing_pos >= sent) return;
     if (nak.missing_pos < acked) {
-      send_gap_targeted(requester, acked);
+      // 已接入成员的消费位置至少为 acked。其旧 NAK 可能晚于补包后的 SM 到达。
+      if (!admitted) reset_subscriber(requester, token, Error::SessionLost);
       return;
     }
 
@@ -545,9 +569,10 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       if (hdr.magic != kSludMagic || unpack_version(hdr.ver_kind) != kSludVersion) continue;
       if (hdr.channel_id != cfg_.channel_id || hdr.producer_id != producer_id_) continue;
       if (admission_.strict() && hdr.session_epoch != session_epoch_) continue;
-      if (!verify_incoming_crc(hdr, d.buffer, d.size, cfg_.enable_crc32c)) continue;
-
       const PacketKind kind = unpack_kind(hdr.ver_kind);
+      const bool require_crc = cfg_.enable_crc32c && kind != PacketKind::Ready;
+      if (!verify_incoming_crc(hdr, d.buffer, d.size, require_crc)) continue;
+
       const bool strict = admission_.strict();
       const bool open_group = consumers_.pre_registered_count() == 0;
       if (!open_group && (strict || sink_.fanout() == UdpFanout::Unicast) &&
@@ -557,9 +582,15 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
           ResetBody rb{};
           std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
           if (consumers_.is_evicted(rb.target_subscriber_token, d.sender)) continue;
-          if (open_group && (strict || consumers_.ready_count() != 0) &&
-              !consumers_.admitted_window(rb.target_subscriber_token, d.sender)) {
-            admission_.timeout_error = Error::BadConfig;
+          const bool admitted =
+              consumers_.admitted_window(rb.target_subscriber_token, d.sender) != 0;
+          const bool required = !open_group && consumers_.required_endpoint(d.sender);
+          if (!admitted && !required) {
+            admission_.timeout_error =
+                rb.error_code ? static_cast<Error>(rb.error_code) : Error::BadConfig;
+            if (rb.target_subscriber_token != 0) {
+              consumers_.record_eviction(rb.target_subscriber_token, d.sender);
+            }
             continue;
           }
           sticky_error_ = static_cast<Error>(rb.error_code);
@@ -582,16 +613,32 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       auto& member = ready.base;
       const bool handshake = kind == PacketKind::Ready;
       if (handshake && hdr.payload_bytes >= sizeof(ReadyBody)) {
-        const auto error = decode_ready(hdr, d.buffer + kSludHeaderBytes, ready);
+        auto error = decode_ready(hdr, d.buffer + kSludHeaderBytes, ready);
+        const bool peer_crc = (hdr.flags & kFlagCrc32c) != 0;
+        const bool admitted = consumers_.admitted_window(member.subscriber_token, d.sender) != 0;
+        // 只有新成员需要检查历史数据。重复 READY 交给 upsert 校验窗口并单调更新游标。
+        if (error == Error::Ok && !admitted) {
+          if (member.consumed_pos < acked) {
+            error = Error::SessionLost;
+          } else if (has_oversized_inflight_frame(member.consumed_pos, committed,
+                                                   member.window_capacity)) {
+            error = Error::BadConfig;
+          }
+        }
         if (error != Error::Ok) {
           if (consumers_.is_evicted(member.subscriber_token, d.sender)) continue;
-          if (consumers_.required_endpoint(d.sender) ||
-              consumers_.admitted_window(member.subscriber_token, d.sender)) {
+          if (consumers_.required_endpoint(d.sender) || admitted) {
+            if (member.subscriber_token) {
+              reset_subscriber(d.sender, member.subscriber_token, error, peer_crc);
+            }
             sticky_error_ = error;
             return unexpected(error);
           }
           admission_.timeout_error = error;
-          if (member.subscriber_token) reset_subscriber(d.sender, member.subscriber_token, error);
+          if (member.subscriber_token) {
+            consumers_.record_eviction(member.subscriber_token, d.sender);
+            reset_subscriber(d.sender, member.subscriber_token, error, peer_crc);
+          }
           continue;
         }
       } else if (kind == PacketKind::Sm && hdr.payload_bytes == sizeof(SmBody)) {
@@ -606,7 +653,23 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       using Status = RemoteConsumerTable::UpsertStatus;
       const auto status = consumers_.upsert(member.subscriber_token, d.sender, member.consumed_pos,
                                             member.window_capacity, sent, now_ns, handshake);
-      if (status == Status::Unknown || status == Status::Full) continue;
+      if (status == Status::Full) {
+        if (member.subscriber_token) {
+          reset_subscriber(d.sender, member.subscriber_token, Error::NoSubscriberSlots);
+        }
+        continue;
+      }
+      if (status == Status::Unknown) {
+        if (!handshake && member.subscriber_token != 0 &&
+            (open_group || consumers_.required_endpoint(d.sender))) {
+          if (!consumers_.can_start_handshake(d.sender)) {
+            reset_subscriber(d.sender, member.subscriber_token, Error::NoSubscriberSlots);
+          } else {
+            send_hello_targeted(d.sender, now_ns);
+          }
+        }
+        continue;
+      }
       if (status == Status::AlreadyEvicted) {
         reset_subscriber(d.sender, member.subscriber_token, Error::SessionLost);
         continue;

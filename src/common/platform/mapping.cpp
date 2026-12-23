@@ -331,8 +331,8 @@ Mapping::CreateResult Mapping::map_shared_fd(int fd, const MapOptions& options,
     return salias::detail::unexpected(PlatformError::InvalidSize);
   }
 
-  // dup 复制 fd，使 Mapping 持有独立描述符，原始 fd 不受影响。
-  const int owned_fd = ::dup(fd);
+  // F_DUPFD_CLOEXEC 复制独立描述符并原子设置 FD_CLOEXEC，防止跨 fork+exec 泄漏共享内存/大页句柄。
+  const int owned_fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (owned_fd < 0) {
     return salias::detail::unexpected(PlatformError::MemfdCreateFailed);
   }

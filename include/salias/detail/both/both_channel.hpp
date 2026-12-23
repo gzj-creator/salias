@@ -106,6 +106,11 @@ using VarChannelState = BothChannelState<Channel<M, Schema, Transport::Ipc>>;
 template <Mode M, class Schema>
 Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
     const BothConfig& config) {
+  if (config.drive_mode != BothDriveMode::DedicatedThread &&
+      config.drive_mode != BothDriveMode::Inline &&
+      config.drive_mode != BothDriveMode::ExternalBridge) {
+    return unexpected(Error::BadConfig);
+  }
   Config shm_cfg = config.shm;
   // 让所有具名 SHM 写者在预留时就拒绝无法放入 UDP 环的帧，包括直接连接的 IPC 写者。
   if (config.drive_mode != BothDriveMode::ExternalBridge &&
@@ -245,7 +250,10 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
 
   static Result<FixedChannel> create(const BothConfig& config) {
     if (config.shm.name.empty()) return unexpected(Error::BadConfig);
-    if (config.drive_mode == BothDriveMode::ExternalBridge) return unexpected(Error::BadConfig);
+    if (config.drive_mode != BothDriveMode::DedicatedThread &&
+        config.drive_mode != BothDriveMode::Inline) {
+      return unexpected(Error::BadConfig);
+    }
     const auto slot = config.ingress ? detail::FixedBridgeSlot::Ingress : detail::FixedBridgeSlot::Egress;
     auto shm_ch =
         ShmChan::create_reserved(config.shm.name, config.shm.huge, slot, config.shm.shm_options);

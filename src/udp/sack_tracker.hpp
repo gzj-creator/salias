@@ -61,6 +61,8 @@ class NakController {
     missing_pos_ = 0;
     missing_len_ = 0;
     deadline_ns_ = 0;
+    fired_end_ = 0;
+    cooldown_until_ns_ = 0;
   }
 
   /// 更新当前观测到的首个缺口；当缺口已消除（missing_len == 0）时立即取消定时器。
@@ -74,11 +76,21 @@ class NakController {
       active_ = true;
       missing_pos_ = missing_pos;
       missing_len_ = missing_len;
-      deadline_ns_ = now_ns + compute_delay(base_delay_ns, randomize_backoff);
+      const std::uint64_t fresh = now_ns + compute_delay(base_delay_ns, randomize_backoff);
+      if (now_ns < cooldown_until_ns_ && missing_pos < fired_end_ &&
+          missing_pos + missing_len <= fired_end_) {
+        deadline_ns_ = std::max(fresh, cooldown_until_ns_);
+      } else {
+        deadline_ns_ = fresh;
+      }
       return;
     }
     // 同一 missing_pos 缺口若观测到更大或更精确长度则同步更新
     missing_len_ = missing_len;
+    if (now_ns < cooldown_until_ns_ && missing_pos_ + missing_len_ > fired_end_) {
+      deadline_ns_ = std::min(deadline_ns_,
+                              now_ns + compute_delay(base_delay_ns, randomize_backoff));
+    }
   }
 
   /// 组播 NAK 抑制：收到其他订阅者发出的覆盖同一缺口的 NAK 或发送端重传包时推迟自身 NAK
@@ -99,7 +111,9 @@ class NakController {
     const std::uint64_t backoff =
         std::max<std::uint64_t>(retry_cooldown_ns, 400'000ull) +
         (randomize_backoff ? compute_delay(retry_cooldown_ns / 2u, true) : 0ull);
-    deadline_ns_ = now_ns + backoff;
+    fired_end_ = missing_pos_ + missing_len_;
+    cooldown_until_ns_ = now_ns + backoff;
+    deadline_ns_ = cooldown_until_ns_;
     return true;
   }
 
@@ -127,6 +141,8 @@ class NakController {
   std::uint64_t rng_state_;
   std::uint64_t missing_pos_ = 0;
   std::uint64_t deadline_ns_ = 0;
+  std::uint64_t fired_end_ = 0;
+  std::uint64_t cooldown_until_ns_ = 0;
   std::uint32_t missing_len_ = 0;
   bool active_ = false;
 };

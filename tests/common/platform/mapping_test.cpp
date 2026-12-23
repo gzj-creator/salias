@@ -12,6 +12,7 @@
  */
 #include "common/platform/mapping.hpp"
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -214,6 +215,31 @@ TEST(MappingTest, HugePageCreateEitherMapsAliasesOrReportsUnavailable) {
   std::byte* const base = mapping.as_ptr();
   base[0] = std::byte{0x6A};
   EXPECT_EQ(byte_value(base[kHuge2MiB]), 0x6Au);
+}
+
+TEST(MappingTest, MapSharedFdPreservesCloexecFlagOnDuplicatedDescriptor) {
+  const long raw_page_size = ::sysconf(_SC_PAGESIZE);
+  ASSERT_GT(raw_page_size, 0);
+  const auto page = static_cast<std::size_t>(raw_page_size);
+
+  char tmpl[] = "/tmp/salias-cloexec-XXXXXX";
+  const int src_fd = ::mkstemp(tmpl);
+  ASSERT_GE(src_fd, 0);
+  ::unlink(tmpl);
+  ASSERT_EQ(::ftruncate(src_fd, static_cast<off_t>(page)), 0);
+
+  // 记录调用 map_shared_fd 前后新增的持仓 fd，确认内部复制的 owned_fd 带有 FD_CLOEXEC。
+  const int probe_low = ::dup(src_fd);
+  ASSERT_GE(probe_low, 0);
+  ASSERT_EQ(::close(probe_low), 0);
+
+  auto shared = Mapping::map_shared_fd(src_fd, MapOptions{.size = page});
+  ASSERT_EQ(::close(src_fd), 0);
+  ASSERT_TRUE(shared.has_value());
+
+  const int flags = ::fcntl(probe_low, F_GETFD);
+  ASSERT_NE(flags, -1);
+  EXPECT_NE(flags & FD_CLOEXEC, 0);
 }
 
 }  // namespace

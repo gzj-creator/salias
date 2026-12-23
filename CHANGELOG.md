@@ -16,6 +16,24 @@ are released.
 
 ## [Unreleased]
 
+## [v8.0.0] - 2026-12-23
+
+### Breaking changes
+
+- `Channel` 共享内存控制段升至 v18，`FixedChannel` 升至 v3，独立的 `LatestChannel` 使用 v2。升级前请排空消息、停止旧进程，按[迁移表](doc/migration/channel-api-convergence.md)清理旧段，统一重编并重建通道。
+- `LatestChannel` 替代 `LatestMpmcChannel`，定长容量按槽数配置，变长消息通过调用方缓冲区读取。需要可靠交付或 TTL 时使用 `Channel`。
+- `Result<T>` 采用库内 `Expected`，支持 C++20 头文件调用方链接同版本的 C++23 静态库。
+
+### Added
+
+- `Channel` 和 `FixedChannel` 支持 UDP 单播、组播、多单播及接收端口分片。Both 桥可由专用线程、调用方或外部进程驱动。
+- 具名共享内存支持权限配置、创建者身份校验和失效实例重建。
+
+### Fixed
+
+- 修复 UDP 握手重试、乱序 READY 和 NAK 误断连、小窗口成员加入时的预留帧检查，以及 Both 入站桥会话重置时的尾帧丢失。
+- 修复共享内存订阅注册、等待唤醒和进程存活探测问题，避免创建共享段时临时修改进程的 `umask`。
+
 ## [v7.0.0] - 2026-12-16
 
 ### Breaking changes

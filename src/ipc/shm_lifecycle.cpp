@@ -10,6 +10,7 @@
 #include <sys/proc.h>
 #include <sys/sysctl.h>
 #else
+#include <dirent.h>
 #include <sys/random.h>
 #endif
 
@@ -95,7 +96,7 @@ std::string encode_hex_compact(std::size_t value) {
   return std::string(buf, res.ptr);
 }
 
-std::size_t page_size_bytes() noexcept {
+[[maybe_unused]] std::size_t page_size_bytes() noexcept {
   const long page = ::sysconf(_SC_PAGESIZE);
   return page > 0 ? static_cast<std::size_t>(page) : std::size_t{4096};
 }
@@ -416,36 +417,30 @@ bool valid_identity_bounds(const Identity& id, std::size_t control_size) noexcep
 Result<int> create_shm_object(const std::string& name, std::size_t size, mode_t mode,
                               bool inject_control_faults) noexcept {
 #if defined(__APPLE__)
-  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | kShmCloseOnExec, mode);
-  if (fd < 0) {
-    return salias::detail::unexpected(map_open_errno(errno));
-  }
-  if (inject_control_faults) maybe_inject_fault(FaultPoint::AfterControlOpen);
-  struct stat st {};
-  if (::fstat(fd, &st) != 0 || (st.st_mode & 0777) != mode) {
-    close_if_open(fd);
-    static_cast<void>(::shm_unlink(name.c_str()));
-    return salias::detail::unexpected(Error::PlatformFail);
-  }
+  // XNU 在 shm_open 时记录请求的权限。直接校验结果，避免修改其他线程共用的 umask。
+  const mode_t create_mode = mode;
 #else
-  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | kShmCloseOnExec, 0600);
+  constexpr mode_t create_mode = 0600;
+#endif
+  const int fd = ::shm_open(name.c_str(), O_CREAT | O_EXCL | O_RDWR | kShmCloseOnExec, create_mode);
   if (fd < 0) {
     return salias::detail::unexpected(map_open_errno(errno));
   }
   if (inject_control_faults) maybe_inject_fault(FaultPoint::AfterControlOpen);
+#if !defined(__APPLE__)
   if (::fchmod(fd, mode) != 0) {
     const int err = errno;
     close_if_open(fd);
     static_cast<void>(::shm_unlink(name.c_str()));
     return salias::detail::unexpected(map_open_errno(err));
   }
+#endif
   struct stat st {};
   if (::fstat(fd, &st) != 0 || (st.st_mode & 0777) != mode) {
     close_if_open(fd);
     static_cast<void>(::shm_unlink(name.c_str()));
     return salias::detail::unexpected(Error::PlatformFail);
   }
-#endif
   if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
     const int err = errno;
     close_if_open(fd);
@@ -677,12 +672,14 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
     return salias::detail::unexpected(Error::RecoveryRequired);
   }
 
-  const auto state = probe_process(old_id.pid, old_id.start, old_id.pid_namespace);
-  if (state == ProcessState::Alive) {
-    return salias::detail::unexpected(Error::AlreadyExists);
-  }
-  if (state != ProcessState::Dead) {
-    return salias::detail::unexpected(Error::RecoveryRequired);
+  if (stage != kStageRetired) {
+    const auto state = probe_process(old_id.pid, old_id.start, old_id.pid_namespace);
+    if (state == ProcessState::Alive) {
+      return salias::detail::unexpected(Error::AlreadyExists);
+    }
+    if (state != ProcessState::Dead) {
+      return salias::detail::unexpected(Error::RecoveryRequired);
+    }
   }
 
   // Mark retiring and wake any waiting receivers before removing data segments.
@@ -748,6 +745,55 @@ std::uint64_t current_pid_namespace() noexcept {
 #endif
 }
 
+#if defined(__linux__)
+namespace {
+
+ProcessState probe_thread_group(const char* pid_text, std::size_t pid_length,
+                                std::int64_t expected_threads) noexcept {
+  char task_dir_path[40] = "/proc/";
+  std::memcpy(task_dir_path + 6, pid_text, pid_length);
+  std::memcpy(task_dir_path + 6 + pid_length, "/task", 6);
+  DIR* dir = ::opendir(task_dir_path);
+  if (dir == nullptr) return ProcessState::Unknown;
+  // 任何遗漏（包括线程退出、EMFILE 或目录读取失败）均不能证明整个进程已死。
+  ProcessState result = ProcessState::Unknown;
+  std::int64_t dead_threads = 0;
+  for (;;) {
+    errno = 0;
+    const dirent* ent = ::readdir(dir);
+    if (!ent) {
+      if (errno == 0 && dead_threads == expected_threads) result = ProcessState::Dead;
+      break;
+    }
+    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
+    char stat_path[80]{};
+    const int n =
+        std::snprintf(stat_path, sizeof(stat_path), "%s/%s/stat", task_dir_path, ent->d_name);
+    if (n <= 0 || static_cast<std::size_t>(n) >= sizeof(stat_path)) break;
+    const int tfd = ::open(stat_path, O_RDONLY | O_CLOEXEC);
+    if (tfd < 0) break;
+    char buf[512]{};
+    const ssize_t r = ::read(tfd, buf, sizeof(buf) - 1);
+    static_cast<void>(::close(tfd));
+    if (r <= 0) break;
+    const char* rparen = std::strrchr(buf, ')');
+    if (rparen == nullptr) break;
+    ++rparen;
+    while (*rparen == ' ') ++rparen;
+    if (*rparen == '\0') break;
+    if (*rparen != 'Z' && *rparen != 'X' && *rparen != 'x') {
+      result = ProcessState::Alive;
+      break;
+    }
+    ++dead_threads;
+  }
+  static_cast<void>(::closedir(dir));
+  return result;
+}
+
+}  // namespace
+#endif
+
 std::uint64_t process_start_token(std::uint32_t pid) noexcept {
 #if defined(__linux__)
   char pid_text[16]{};
@@ -778,10 +824,32 @@ std::uint64_t process_start_token(std::uint32_t pid) noexcept {
   while (*field == ' ') {
     ++field;
   }
-  if (*field == 'Z' || *field == 'X' || *field == 'x') {
+  const char leader_state = *field;
+  if (leader_state == 'X' || leader_state == 'x') {
     return kDeadProcessStartToken;
   }
-  for (int index = 3; index < 22; ++index) {
+  const char* end = content + length;
+  for (int index = 3; index < 20; ++index) {
+    while (*field == ' ') {
+      ++field;
+    }
+    while (*field != '\0' && *field != ' ') {
+      ++field;
+    }
+  }
+  while (*field == ' ') {
+    ++field;
+  }
+  std::int64_t num_threads = 0;
+  const auto parsed_threads = std::from_chars(field, end, num_threads);
+  if (parsed_threads.ec != std::errc{}) return 0;
+  if (leader_state == 'Z') {
+    if (num_threads == 1) return kDeadProcessStartToken;
+    const auto state = probe_thread_group(pid_text, pid_length, num_threads);
+    if (state == ProcessState::Unknown) return 0;
+    if (state == ProcessState::Dead) return kDeadProcessStartToken;
+  }
+  for (int index = 20; index < 22; ++index) {
     while (*field == ' ') {
       ++field;
     }
@@ -793,7 +861,6 @@ std::uint64_t process_start_token(std::uint32_t pid) noexcept {
     ++field;
   }
   std::uint64_t token = 0;
-  const char* end = content + length;
   const auto parsed = std::from_chars(field, end, token);
   if (parsed.ec != std::errc{}) return 0;
   if (token == 0) return 1;

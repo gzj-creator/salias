@@ -451,6 +451,47 @@ TEST(BothTransportTest, FixedEgressRetriesFullWindowWithinFiftyMicroseconds) {
   EXPECT_EQ(ch.dropped_remote_messages(), 0u);
 }
 
+TEST(BothTransportTest, StrictIngressDrainsFirstBatchBeforeReportingRestart) {
+  using FixedIn = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                       salias::Transport::Both>;
+  using FixedOut = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                        salias::Transport::Udp>;
+  auto check = []<class In, class Out>() {
+    salias::BothConfig cfg;
+    cfg.shm.name = unique_shm_name("first-batch-restart");
+    cfg.udp.channel_id = 2093;
+    cfg.ingress = true;
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto in = In::create(cfg).value();
+    auto sub = in.subscriber().value();
+    cfg.udp.peer = in.local_endpoint();
+    auto first = Out::connect(cfg.udp).value().publisher().value();
+    ASSERT_TRUE(first.send(Order24{.seq = 4242}));
+    ASSERT_TRUE(first.progress());
+    // 首次驱动入站桥前就让旧会话的数据和新会话的 HELLO 同时排队。
+    auto restarted = Out::connect(cfg.udp).value().publisher().value();
+    ASSERT_TRUE(restarted.progress());
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (in.bridge_status() && std::chrono::steady_clock::now() < deadline) {
+      (void)in.progress();
+    }
+    ASSERT_FALSE(in.bridge_status());
+    EXPECT_EQ(in.bridge_status().error(), salias::Error::SessionLost);
+    ASSERT_EQ(in.forwarded_messages(), 1u);
+    if constexpr (std::same_as<In, RawBoth>) {
+      EXPECT_EQ(sub.template recv_copy<Order24>().value().seq, 4242u);
+      EXPECT_EQ(sub.template recv_copy<Order24>().error(), salias::Error::SessionLost);
+    } else {
+      auto tail = sub.try_recv_copy().value();
+      ASSERT_TRUE(tail);
+      EXPECT_EQ(tail->seq, 4242u);
+      EXPECT_FALSE(sub.try_recv_copy().value());
+    }
+  };
+  check.operator()<RawBoth, RawUdp>();
+  check.operator()<FixedIn, FixedOut>();
+}
+
 TEST(BothTransportTest, FixedIngressDrainsBothLanesAndRetriesFullShm) {
   using In = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
                                   salias::Transport::Both>;
@@ -1472,6 +1513,125 @@ TEST(BothTransportTest, LocalPriorityNeverStallsLocalShmWhenRemotePeerIsDead) {
   }
   EXPECT_EQ(local_received, 512u);
   EXPECT_GT(ch.dropped_remote_messages(), 0u);
+}
+
+TEST(BothTransportTest, ExternalBridgeAttachRejectsExternalBridgeDriveModeAndMultiProducerIngressLatchesReady) {
+  // 1) BUG-15a: UdpEgressBridge::attach / UdpIngressBridge::attach 拒绝 BothDriveMode::ExternalBridge，且不占用 SHM 槽位
+  {
+    const std::string shm_name = unique_shm_name("attach-reject-mode");
+    salias::Config shm_cfg{.name = shm_name, .capacity = kWindow, .num_consumers = 1};
+    auto ipc = salias::Channel<salias::Mode::FifoSpsc>::create(shm_cfg).value();
+    salias::UdpConfig ucfg{.channel_id = 2090};
+
+    auto bad_egress = salias::UdpEgressBridge<salias::Mode::FifoSpsc>::attach(
+        shm_name, ucfg, salias::BothDriveMode::ExternalBridge);
+    ASSERT_FALSE(bad_egress.has_value());
+    EXPECT_EQ(bad_egress.error(), salias::Error::BadConfig);
+
+    auto bad_ingress = salias::UdpIngressBridge<salias::Mode::FifoSpsc>::attach(
+        shm_name, ucfg, salias::BothDriveMode::ExternalBridge);
+    ASSERT_FALSE(bad_ingress.has_value());
+    EXPECT_EQ(bad_ingress.error(), salias::Error::BadConfig);
+
+    // 确认失败调用未泄漏或霸占唯一的本地订阅/发布槽
+    EXPECT_TRUE(ipc.subscriber().has_value());
+    EXPECT_TRUE(ipc.publisher().has_value());
+  }
+
+  // 2) BUG-06 + BUG-07 + BUG-12: 多生产者 StrictReliable Ingress 在 Producer 0 发完数据并重启/断开、
+  //    而 Producer 1 尚未上线时：bridge_status() 单调保持 true 不回退为 false，且尾帧完整刷入 SHM 并被阻塞接收读出
+  {
+    salias::BothConfig cfg;
+    cfg.shm.name = unique_shm_name("multi-prod-latch-drain");
+    cfg.udp.channel_id = 2091;
+    cfg.udp.num_producers = 2;
+    cfg.ingress = true;
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto in = RawBoth::create(cfg).value();
+    auto sub = in.subscriber().value();
+
+    using MpscUdp =
+        salias::Channel<salias::Mode::FifoMpsc, salias::RawPayloadSchema, salias::Transport::Udp>;
+    salias::UdpConfig tx_cfg = cfg.udp;
+    tx_cfg.peer = in.local_endpoint();
+    tx_cfg.producer_id = 0;
+    auto first_tx = MpscUdp::connect(tx_cfg).value();
+    auto p0 = first_tx.publisher(0).value();
+
+    const auto deadline = std::chrono::steady_clock::now() + 1s;
+    while (!p0.wait_ready(0ms) && std::chrono::steady_clock::now() < deadline) {
+      (void)in.progress();
+      (void)p0.progress();
+      std::this_thread::sleep_for(50us);
+    }
+    ASSERT_TRUE(p0.wait_ready(0ms));
+    ASSERT_TRUE(in.bridge_status().has_value());
+    EXPECT_TRUE(in.bridge_status().value());
+
+    ASSERT_TRUE(p0.send(9001).has_value());
+    ASSERT_TRUE(p0.send(9002).has_value());
+    ASSERT_TRUE(p0.progress().has_value());
+
+    // Producer 0 在新端口重启发送新 epoch HELLO，使 lane 0 失活，而 lane 1 从未连接
+    auto restarted_tx = MpscUdp::connect(tx_cfg).value();
+    auto p0_new = restarted_tx.publisher(0).value();
+    (void)p0_new.progress();
+    std::this_thread::sleep_for(5ms);
+
+    (void)in.progress();
+    // bridge_status 绝不可从已就绪的 true 倒退回 false
+    ASSERT_TRUE(in.bridge_status().has_value());
+    EXPECT_TRUE(in.bridge_status().value());
+
+    auto got1 = sub.recv_copy<int>();
+    ASSERT_TRUE(got1.has_value());
+    EXPECT_EQ(*got1, 9001);
+    auto got2 = sub.recv_copy<int>();
+    ASSERT_TRUE(got2.has_value());
+    EXPECT_EQ(*got2, 9002);
+  }
+
+  // 3) BUG-06 + BUG-12: 单生产者 Inline Ingress 同时收到尾帧与会话重置时，recv_copy() 必先交付尾帧再返回 SessionLost
+  {
+    salias::BothConfig cfg;
+    cfg.shm.name = unique_shm_name("single-prod-tail-drain");
+    cfg.udp.channel_id = 2092;
+    cfg.ingress = true;
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto in = RawBoth::create(cfg).value();
+    auto sub = in.subscriber().value();
+
+    salias::UdpConfig tx_cfg = cfg.udp;
+    tx_cfg.peer = in.local_endpoint();
+    auto tx1 = RawUdp::connect(tx_cfg).value();
+    auto p1 = tx1.publisher().value();
+    ASSERT_TRUE(drive_handshake(in).value());
+    ASSERT_TRUE(p1.wait_ready(1s));
+
+    ASSERT_TRUE(p1.send(4242).has_value());
+    ASSERT_TRUE(p1.progress().has_value());
+
+    auto tx2 = RawUdp::connect(tx_cfg).value();
+    auto p2 = tx2.publisher().value();
+    (void)p2.progress();
+    std::this_thread::sleep_for(5ms);
+
+    // 另一线程模拟并发 progress() 已排空尾帧并把桥置为 SessionLost，验证阻塞 recv_copy 仍先读出 SHM 中的尾帧
+    while (in.bridge_status().has_value()) {
+      (void)p2.progress();
+      (void)in.progress();
+      std::this_thread::sleep_for(50us);
+    }
+    EXPECT_EQ(in.bridge_status().error(), salias::Error::SessionLost);
+
+    auto tail = sub.recv_copy<int>();
+    ASSERT_TRUE(tail.has_value());
+    EXPECT_EQ(*tail, 4242);
+
+    auto after = sub.recv_copy<int>();
+    ASSERT_FALSE(after.has_value());
+    EXPECT_EQ(after.error(), salias::Error::SessionLost);
+  }
 }
 
 }  // namespace
