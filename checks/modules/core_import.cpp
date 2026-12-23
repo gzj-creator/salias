@@ -21,8 +21,12 @@ int main() {
     config.name = "salias-mcpp-core-" +
                   std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     config.capacity = 16384;
+    config.shm_options = salias::ShmOptions{
+        .permissions = salias::ShmPermissions::OwnerOnly,
+        .on_existing = salias::OnExisting::Exclusive,
+    };
     auto channel = salias::Channel<salias::Mode::FifoMpsc>::create(config);
-    if (!channel) {
+    if (!channel || !channel->alive()) {
       return 1;
     }
     auto publisher = channel->publisher();

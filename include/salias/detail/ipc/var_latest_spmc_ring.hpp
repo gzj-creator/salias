@@ -89,12 +89,24 @@ class VarLatestSpmcRing {
             last_end = prev_off + arena_step(prev_sz);
           }
         }
-        // 正常接替时从上一条已提交帧末尾续写；若旧写端崩溃在越过 horizon 之后，保守跳到 horizon。
-        arena_pos_ = last_end > 0 ? last_end : reserved_horizon_;
+        // 正常交接时 reserved_horizon_ - last_end <= kReserveQuantum，从上一条已提交帧末尾续写；
+        // 若曾有旧写端崩溃并把 kReserveEnd 推进超过一个量子，保守跳到 reserved_horizon_。
+        const bool horizon_jumped =
+            reserved_horizon_ > last_end && (reserved_horizon_ - last_end) > kReserveQuantum;
+        arena_pos_ = (last_end == 0 || horizon_jumped) ? reserved_horizon_ : last_end;
         if (arena_pos_ > reserved_horizon_) reserved_horizon_ = arena_pos_;
         std::atomic_thread_fence(std::memory_order_release);
       }
     }
+    Producer(std::byte* control, std::byte* data, std::uint64_t count, std::uint64_t arena_pos,
+             std::uint64_t reserved_horizon)
+        : control_(control),
+          data_(data),
+          count_(count),
+          arena_pos_(arena_pos),
+          reserved_horizon_(reserved_horizon),
+          scratch_(control ? std::make_unique_for_overwrite<std::byte[]>(max_payload_size())
+                           : nullptr) {}
 
     latest_detail::Result<void> try_push(latest_detail::ReadBytes bytes) noexcept {
       if (!control_) return salias::detail::unexpected(FastRingError::InvalidArgument);
@@ -268,6 +280,70 @@ class VarLatestSpmcRing {
   };
 
   Producer producer() const { return Producer(write_control_, write_data_); }
+  latest_detail::Result<Producer> open_producer(bool takeover) const {
+    if (!write_control_ || !write_data_) {
+      return salias::detail::unexpected(FastRingError::InvalidArgument);
+    }
+    if (!takeover) return Producer(write_control_, write_data_);
+
+    const auto t = latest_detail::load(write_control_, kCommittedCount);
+    const auto reserve_end = latest_detail::load(write_control_, kReserveEnd);
+    if (t > (UINT64_MAX - 2u) / 2u || (reserve_end & 7u) != 0 ||
+        reserve_end > UINT64_MAX - Capacity) {
+      return salias::detail::unexpected(FastRingError::RecoveryRequired);
+    }
+    if (t > 0 && latest_detail::load(write_control_ + desc_offset(t - 1), 0) != 2u * (t - 1) + 2u) {
+      return salias::detail::unexpected(FastRingError::RecoveryRequired);
+    }
+
+    const auto* desc = write_control_ + desc_offset(t);
+    const auto seq = latest_detail::load(desc, 0);
+    const auto even = 2u * t + 2u;
+    const auto odd = 2u * t + 1u;
+    std::uint64_t count = t;
+    if (seq == even) {
+      const auto off = latest_detail::load(desc, 8, std::memory_order_relaxed);
+      const auto sz = latest_detail::load(desc, 16, std::memory_order_relaxed);
+      if (sz > max_payload_size() || (off & 7u) != 0) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+      const auto step = arena_step(sz);
+      if (off > UINT64_MAX - step || off + step > reserve_end) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+      const auto next = t + 1u;
+      const auto next_seq = latest_detail::load(write_control_ + desc_offset(next), 0);
+      const auto expected_next =
+          next < kDescSlots ? std::uint64_t{0} : 2u * (next - kDescSlots) + 2u;
+      if (next_seq != expected_next) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+      fast_ring_detail::atomic_at(write_control_, kCommittedCount)
+          .store(next, std::memory_order_release);
+      count = next;
+    } else if (seq != odd) {
+      const auto expected_old = t < kDescSlots ? std::uint64_t{0} : 2u * (t - kDescSlots) + 2u;
+      if (seq != expected_old) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+    }
+
+    if (count > 0) {
+      const auto* prev = write_control_ + desc_offset(count - 1);
+      const auto prev_off = latest_detail::load(prev, 8, std::memory_order_relaxed);
+      const auto prev_sz = latest_detail::load(prev, 16, std::memory_order_relaxed);
+      if (prev_sz > max_payload_size() || (prev_off & 7u) != 0) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+      const auto step = arena_step(prev_sz);
+      if (prev_off > UINT64_MAX - step || reserve_end < prev_off + step) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+    }
+    // 崩溃接管以 kReserveEnd 同时初始化 arena_pos_ 和 reserved_horizon_，
+    // 首次发送会先推进覆盖前哨再写正文，跳过旧写者可能写了一半的字节区。
+    return Producer(write_control_, write_data_, count, reserve_end, reserve_end);
+  }
   Consumer consumer() const noexcept { return Consumer(control_, data_); }
 
   static bool valid_data(latest_detail::ReadBytes data) noexcept {

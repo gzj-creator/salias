@@ -99,29 +99,40 @@ class Subscriber<M, RawPayloadSchema> {
 
   /**
    * @brief 阻塞等待直到有一条已提交消息可读，并返回借用的 payload 视图。
-   * @return 有效端点等待并返回可读消息。默认构造或移出的端点直接返回空 Message。
+   * @return 有效端点等待并返回可读消息。默认构造、移出或通道已退役时返回空 Message。
    * @note 调用者处理完后必须通过 release() 释放消息占用的环形空间。
-   *       内部先自旋再等待通知。该调用没有超时或取消，需自行控制退出时用 poll 或 try_recv。
+   *       内部先自旋再等待通知。需要区分退役等错误时使用 recv_result()。
    */
   Message recv() noexcept;
+
+  /**
+   * @brief 阻塞等待直到有一条已提交消息可读，或通道退役/失效时返回明确错误。
+   * @retval Message 可读消息的借用视图，处理后须调用 release()。
+   * @retval Error::SessionLost 通道已退役或创建进程已退出。
+   * @retval Error::BadConfig 当前端点无效。
+   */
+  [[nodiscard]] Result<Message> recv_result() noexcept;
 
   /**
    * @brief 阻塞等待并按固定类型复制接收一条消息。
    * @tparam T 可按对象表示复制的固定大小消息类型。
    * @return 本地拥有的 T；不可恢复错误直接返回。
    * @retval Error::PayloadSizeMismatch 首条收到的消息长度不匹配；该消息已释放。
+   * @retval Error::SessionLost 通道已退役或创建进程已退出。
    * @retval Error::BadConfig 当前端点无效。
    * @note 与 try_recv_copy() 一样不分配堆内存，返回值脱离共享 ring 生命周期有效。
    */
   template <detail::WireMessage T>
   Result<T> recv_copy() noexcept {
-    if (!valid()) {
-      return salias::detail::unexpected(Error::BadConfig);
+    auto message = recv_result();
+    if (!message) {
+      return salias::detail::unexpected(message.error());
     }
-
-    const Message message = recv();
-    return copy_received<T>(message);
+    return copy_received<T>(*message);
   }
+
+  /// @return 底层通道实例仍就绪且创建进程未确认死亡时返回 true。
+  [[nodiscard]] bool alive() const noexcept;
 
   /**
    * @brief 释放此前收到的消息，使通道可以复用对应环形空间。
@@ -166,6 +177,8 @@ class Subscriber<M, RawPayloadSchema> {
 
  private:
   template <Mode, class> friend class detail::both::VarEgressEngine;
+  bool ready() const noexcept;
+  bool has_readable_message() const noexcept;
   void consume(const Message& message) noexcept;
   Result<std::optional<Message>> receive_checked() noexcept;
   bool valid() const noexcept;
@@ -194,6 +207,7 @@ class Subscriber<M, RawPayloadSchema> {
 
   Result<std::optional<Message>> try_recv_checked_fixed(std::uint32_t payload_size) noexcept;
   Message recv_fixed(std::uint32_t payload_size) noexcept;
+  Result<Message> recv_fixed_result(std::uint32_t payload_size) noexcept;
   Result<Message> recv_until_error(const std::atomic<Error>& error) noexcept;
 
   template <detail::WireMessage T>
@@ -275,18 +289,20 @@ class Subscriber<M, Schema> {
   }
 
   Result<T> recv_copy() noexcept {
-    if (!subscriber_.valid()) {
-      return salias::detail::unexpected(Error::BadConfig);
+    auto message = subscriber_.recv_fixed_result(sizeof(T));
+    if (!message) {
+      return salias::detail::unexpected(message.error());
     }
-    const Message message = subscriber_.recv_fixed(sizeof(T));
-    const T value = detail::copy_from_bytes<T>(message.payload);
-    subscriber_.release(message);
+    const T value = detail::copy_from_bytes<T>(message->payload);
+    subscriber_.release(*message);
     return Result<T>{std::in_place, value};
   }
 
   std::uint64_t expired_messages() const noexcept { return subscriber_.expired_messages(); }
+  [[nodiscard]] bool alive() const noexcept { return subscriber_.alive(); }
 
  private:
+  bool ready() const noexcept { return subscriber_.ready(); }
   template <Mode, class, Transport> friend class Subscriber;
   friend struct detail::both::EgressAccess;
   template <Mode, class> friend class detail::both::VarEgressEngine;

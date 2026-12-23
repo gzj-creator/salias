@@ -18,6 +18,7 @@
 
 #include "salias/channel.hpp"
 #include "salias/fixed_channel.hpp"
+#include "ipc/shm_lifecycle.hpp"
 #include "ipc/shm_util.hpp"
 
 namespace {
@@ -105,6 +106,19 @@ void expect_shm_object(const std::string& name) {
   const int fd = ::shm_open(name.c_str(), O_RDONLY, 0);
   ASSERT_GE(fd, 0) << name;
   EXPECT_EQ(::close(fd), 0);
+}
+
+std::uint64_t read_instance_id(const std::string& control_name) {
+  const int fd = ::shm_open(control_name.c_str(), O_RDONLY, 0);
+  EXPECT_GE(fd, 0) << control_name;
+  if (fd < 0) return 0;
+  auto* ptr = static_cast<std::byte*>(::mmap(nullptr, 256, PROT_READ, MAP_SHARED, fd, 0));
+  EXPECT_EQ(::close(fd), 0);
+  if (ptr == MAP_FAILED) return 0;
+  shm::Identity id{};
+  std::memcpy(&id, ptr + shm::kIdentityOffset, sizeof(id));
+  EXPECT_EQ(::munmap(ptr, 256), 0);
+  return id.instance;
 }
 
 // Reference flag decoders from v6.2.0.
@@ -205,10 +219,16 @@ TEST(ShmUtilPropertyTest, NamesAndPathsMatchV620) {
     ASSERT_TRUE(channel);
     const auto fixed = Fixed::create(name);
     ASSERT_TRUE(fixed);
-    expect_shm_object("/salias-" + hex + "-c");
-    expect_shm_object("/salias-" + hex + "-r-0");
-    expect_shm_object(kFixedPrefix + hex + "-c");
-    expect_shm_object(kFixedPrefix + hex + "-r");
+    const std::string reliable_ctl = "/salias-" + hex + "-c";
+    const std::string fixed_ctl = kFixedPrefix + hex + "-c";
+    expect_shm_object(reliable_ctl);
+    const auto reliable_inst = read_instance_id(reliable_ctl);
+    ASSERT_NE(reliable_inst, 0u);
+    expect_shm_object(shm::data_shm_name_for(shm::Family::Reliable, reliable_inst, 0));
+    expect_shm_object(fixed_ctl);
+    const auto fixed_inst = read_instance_id(fixed_ctl);
+    ASSERT_NE(fixed_inst, 0u);
+    expect_shm_object(shm::data_shm_name_for(shm::Family::Fixed, fixed_inst, 0));
   }
 
   const RestoreHugetlbfsDirectory restore_directory;
@@ -229,19 +249,26 @@ TEST(ShmUtilPropertyTest, NamesAndPathsMatchV620) {
   const TempDirectory temp;
   ASSERT_FALSE(temp.path().empty());
   const std::string name = "w6-huge-name-" + std::to_string(::getpid());
-  const std::string fixed_hex = reference_hex(reference_name_hash(name));
-  const auto general_path =
-      std::filesystem::path(temp.path()) / ("salias-" + name + "-producer-0-ring");
-  const auto fixed_path = std::filesystem::path(temp.path()) / ("salias-fixed-" + fixed_hex + "-r");
+  const std::string hex = reference_hex(reference_name_hash(name));
   for (const std::string& dir : {temp.path(), temp.path() + "/"}) {
     SCOPED_TRACE(dir);
     ASSERT_EQ(::setenv(kHugeDirVariable, dir.c_str(), 1), 0);
+    std::filesystem::path general_path;
+    std::filesystem::path fixed_path;
     {
       const auto channel = Channel::create(
           salias::Config{.name = name, .capacity = kHugeSize, .huge = HugePage::Size2MB});
       ASSERT_TRUE(channel);
       const auto fixed = Fixed::create(name, HugePage::Size2MB);
       ASSERT_TRUE(fixed);
+      const auto reliable_inst = read_instance_id("/salias-" + hex + "-c");
+      const auto fixed_inst = read_instance_id(kFixedPrefix + hex + "-c");
+      ASSERT_NE(reliable_inst, 0u);
+      ASSERT_NE(fixed_inst, 0u);
+      general_path = std::filesystem::path(temp.path()) /
+                     shm::data_huge_relname_for(shm::Family::Reliable, reliable_inst, 0);
+      fixed_path = std::filesystem::path(temp.path()) /
+                   shm::data_huge_relname_for(shm::Family::Fixed, fixed_inst, 0);
       EXPECT_TRUE(std::filesystem::is_regular_file(general_path));
       EXPECT_TRUE(std::filesystem::is_regular_file(fixed_path));
     }

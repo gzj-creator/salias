@@ -1026,4 +1026,82 @@ TEST(UdpSpmcTest, BothModeCursorFoldingLocalShmPlusThreeRemoteSubscribers) {
   EXPECT_EQ(both_ch->forwarded_messages(), kCount);
 }
 
+TEST(UdpSpmcTest, AdvancingMinimumAckDoesNotPostponeTailProbe) {
+  using namespace salias::udp;
+  salias::UdpConfig cfg{.channel_id = 3094, .num_consumers = 2,
+                        .fanout = salias::UdpFanout::MultiUnicast, .mtu_bytes = 512,
+                        .slow_consumer_timeout = 1s};
+  auto fast = UdpSocket::open_unicast({}).value();
+  auto behind = UdpSocket::open_unicast({}).value();
+  const std::array peers{parse_ipv4_endpoint(fast.local_endpoint()).value(),
+                         parse_ipv4_endpoint(behind.local_endpoint()).value()};
+  std::array<std::byte, 8192> storage{};
+  salias::detail::udp::UdpVarTxRing ring({}, storage.data(), 4096);
+  UdpSpmcTxCore core(cfg, salias::detail::kRawPayloadSchema, 6, false, 1, 4096,
+                     UdpSocket::open_unicast({}).value(), {}, peers, 0, nullptr, 0);
+  core.bind_var_ring(&ring);
+  const std::array<std::byte, 8> payload{};
+  ASSERT_TRUE(ring.try_push(payload));
+  const auto first_end = ring.committed_tail();
+  ASSERT_TRUE(ring.try_push(payload));
+  ASSERT_TRUE(core.step(true));
+  ASSERT_EQ(ring.sent_cursor(), ring.committed_tail());
+
+  // 等待首次探测到期，模拟落后端刚确认第一帧。同一步的新数据会刷新空闲 PTO。
+  std::this_thread::sleep_for(5ms);
+  ring.advance_acked(first_end);
+  ASSERT_TRUE(ring.try_push(payload));
+  ASSERT_TRUE(core.step(true));
+  std::array<std::byte, 512> buffer{};
+  IncomingDatagram packet{.buffer = buffer.data(), .capacity = buffer.size()};
+  const auto deadline = std::chrono::steady_clock::now() + 100ms;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (!fast.recv_batch(std::span(&packet, 1)).value()) continue;
+    if (packet.size != sizeof(SludHeader)) continue;
+    SludHeader header{};
+    std::memcpy(&header, buffer.data(), sizeof(header));
+    if (unpack_kind(header.ver_kind) != PacketKind::Data) continue;
+    EXPECT_EQ(header.stream_pos, ring.committed_tail());
+    return;
+  }
+  FAIL() << "fast subscriber did not receive the scheduled tail probe";
+}
+
+TEST(UdpSpmcTest, SteadyLowRateTrafficDoesNotFalselyEvictHealthySubscriber) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{
+      .channel_id = 3093,
+      .num_consumers = 2,
+      .fanout = salias::UdpFanout::MultiUnicast,
+      .ring_bytes = 1u << 20,  // sm_threshold = 256 KiB
+      .slow_consumer_timeout = 30ms,
+  };
+  auto sub = Raw::create(cfg).value().subscriber().value();
+  cfg.unicast_peers = {sub.local_endpoint()};
+  auto tx = Raw::connect(cfg).value();
+  auto pub = tx.publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+
+  // Send 1 small 64B message every 200us for ~100ms (> 3x slow_consumer_timeout, total << 256 KiB).
+  const std::array<std::byte, 64> payload{};
+  std::uint64_t received = 0;
+  const auto end = std::chrono::steady_clock::now() + 100ms;
+  while (std::chrono::steady_clock::now() < end) {
+    ASSERT_TRUE(pub.send(payload));
+    ASSERT_TRUE(pub.progress());
+    while (auto msg = sub.try_recv()) {
+      sub.release(*msg);
+      ++received;
+    }
+    ASSERT_TRUE(sub.progress());
+    std::this_thread::sleep_for(200us);
+  }
+  EXPECT_EQ(tx.connected_consumer_count(), 1u);
+  EXPECT_GT(received, 0u);
+  EXPECT_TRUE(pub.progress());
+  EXPECT_TRUE(sub.progress());
+}
+
 }  // namespace

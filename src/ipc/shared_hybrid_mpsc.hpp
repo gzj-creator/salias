@@ -23,6 +23,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -30,6 +31,7 @@
 #include "salias/detail/common/channel_error.hpp"
 #include "salias/error.hpp"
 #include "ipc/hybrid_detail.hpp"
+#include "ipc/shm_lifecycle.hpp"
 #include "salias/detail/common/channel_message.hpp"
 #include "common/frame/codec.hpp"
 #include "common/frame/header.hpp"
@@ -109,6 +111,12 @@ class SharedHybridMpscChannel {
     std::uint32_t* num_consumers = nullptr;      ///< consumer 总数(只读)。
     bool (*is_process_alive)(std::uint32_t,
                              std::uint64_t) noexcept = nullptr;  ///< 背压时检查订阅进程存活。
+    bool (*is_process_alive_in_ns)(std::uint32_t, std::uint64_t,
+                                   std::uint64_t) noexcept = nullptr;  ///< 带 PID 命名空间的存活探测。
+    std::uint64_t pid_namespace = 0;  ///< 实例所属 PID 命名空间标识。
+    const std::uint32_t* ready_word = nullptr;  ///< 共享控制段阶段字；非 1 表示已退役。
+    bool (*is_creator_alive)(const void*) noexcept = nullptr;  ///< 阻塞空等低频探测创建者存活。
+    const void* creator_context = nullptr;
     // 发布流控窗口（字节，0 表示满环）。常量配置，创建/连接时从命名控制块复制得到。
     std::uint64_t publication_window = 0;
     // 每个 producer ring 的消息数窗口；0 表示不启用。
@@ -144,8 +152,8 @@ class SharedHybridMpscChannel {
     std::uint64_t* reservation_position = nullptr;  ///< 已成功 claim 的写尾位置。
     std::uint64_t* reservation_sequence = nullptr;  ///< reservation_position 对应的下一序列号。
     std::uint32_t* claim_active = nullptr;          ///< claim reservation 临界区标志。
-    std::uint32_t* producer_pid = nullptr;  ///< producer 进程 ID，用于回收死亡 claim。
-    std::uint64_t* producer_process_start = nullptr;  ///< producer 进程启动标识。
+    const shm_detail::WriterSlot* owner = nullptr;
+    std::uint32_t* recovery_required = nullptr;
     std::uint64_t* reservation_message_sequence = nullptr;  ///< producer 已预留消息数。
     std::conditional_t<SingleConsumer, std::array<ConsumerSharedState, 2>,
                        std::vector<ConsumerSharedState>> consumers{};
@@ -212,6 +220,27 @@ class SharedHybridMpscChannel {
     return Rx(*this, consumer_id, registration_token);
   }
 
+  /// 调用方已持有注册门并完成屏障。活写者留给下一轮检查，死亡写者只清理同一代的 claim。
+  bool try_quiesce_claims() const noexcept {
+    for (const auto& ring : producer_rings_) {
+      const auto& producer = ring.shared;
+      if (!producer.claim_active) return false;
+      auto active = std::atomic_ref(*producer.claim_active);
+      auto stale = active.load(std::memory_order_seq_cst);
+      if (!stale) continue;
+      if (!producer.owner || !producer.recovery_required) return false;
+      const auto abandoned = producer.owner->abandoned_token(control_.pid_namespace);
+      if (!abandoned) return false;
+      // 正常交还发布槽前已清除 claim_active。探测期间可能已经交还或切换代次。
+      if (!active.load(std::memory_order_seq_cst)) continue;
+      if (producer.owner->current_token() != *abandoned) return false;
+      // 必须先记录中断，确保回收者二次崩溃时仍能识别全序缺口。
+      std::atomic_ref(*producer.recovery_required).store(1, std::memory_order_release);
+      if (!active.compare_exchange_strong(stale, 0, std::memory_order_acq_rel)) return false;
+    }
+    return true;
+  }
+
   /// Try to activate sticky notifications and arm the current registration's one-shot ticket.
   /// The registration gate is acquired with a single CAS.  If another registration operation is
   /// active, or a producer is in its claim critical section, the caller uses its bounded polling
@@ -252,15 +281,7 @@ class SharedHybridMpscChannel {
           return false;
         }
 
-        bool claims_idle = true;
-        for (const auto& producer : producer_rings_) {
-          if (producer.shared.claim_active == nullptr ||
-              std::atomic_ref<std::uint32_t>(*producer.shared.claim_active)
-                      .load(std::memory_order_seq_cst) != 0) {
-            claims_idle = false;
-            break;
-          }
-        }
+        const bool claims_idle = try_quiesce_claims();
         if (claims_idle) {
           static_cast<void>(wait_.activate());
         }
@@ -492,7 +513,9 @@ class SharedHybridMpscChannel {
       const auto progress = std::atomic_ref(*value);
       auto head = progress.load(std::memory_order_acquire);
       bool alive = true;
-      if (!hybrid_detail::has_capacity(window, tail, head, need) && control_.is_process_alive &&
+      const bool has_alive_probe =
+          (control_.is_process_alive_in_ns != nullptr) || (control_.is_process_alive != nullptr);
+      if (!hybrid_detail::has_capacity(window, tail, head, need) && has_alive_probe &&
           reader.process_id && reader.process_start) [[unlikely]] {
 #if defined(__x86_64__)
         // 读者可能正在批末归还空间。只复查一次，避免为瞬时背压读取 /proc。
@@ -501,9 +524,11 @@ class SharedHybridMpscChannel {
         head = progress.load(std::memory_order_acquire);
 #endif
         if (!hybrid_detail::has_capacity(window, tail, head, need)) {
-          alive = control_.is_process_alive(
-              std::atomic_ref(*reader.process_id).load(std::memory_order_relaxed),
-              std::atomic_ref(*reader.process_start).load(std::memory_order_relaxed));
+          const auto pid = std::atomic_ref(*reader.process_id).load(std::memory_order_relaxed);
+          const auto start = std::atomic_ref(*reader.process_start).load(std::memory_order_relaxed);
+          alive = control_.is_process_alive_in_ns != nullptr
+                      ? control_.is_process_alive_in_ns(pid, start, control_.pid_namespace)
+                      : control_.is_process_alive(pid, start);
           // 存活探测本身可能很慢，返回前采纳期间已经确认的进度。
           if (alive) head = progress.load(std::memory_order_acquire);
         }
@@ -1070,6 +1095,18 @@ class SharedHybridMpscChannel {
      */
     std::optional<salias::Message> try_recv() noexcept { return try_recv_payload<false>(0); }
 
+    // Inline 出站桥查询超时时只探测帧头。过期帧也需要由下一次步进回收。
+    bool has_readable_message() noexcept {
+      if (!channel_->has_consumer(consumer_id_, registration_token_)) return false;
+      for (std::uint32_t id = 0; id < channel_->producer_rings_.size(); ++id) {
+        const auto sequence = Ordering == Order::Ordered ? expected_sequence_ : next_sequences_[id];
+        if (channel_->try_read_from_ring(id, read_positions_[id], sequence, readable_bound(id))) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     template <bool FixedPayloadSize>
     std::optional<salias::Message> try_recv_payload(std::uint32_t fixed_payload_size) noexcept {
       if (channel_ == nullptr || !channel_->has_consumer(consumer_id_, registration_token_) ||
@@ -1258,12 +1295,27 @@ class SharedHybridMpscChannel {
 
     template <bool FixedPayloadSize>
     salias::Message recv_payload(std::uint32_t fixed_payload_size,
-                                 const std::atomic<Error>* terminal = nullptr) noexcept {
+                                 const std::atomic<Error>* terminal = nullptr,
+                                 Error* exit_error = nullptr) noexcept {
+      auto set_error = [&](Error err) noexcept {
+        if (exit_error != nullptr) *exit_error = err;
+      };
+      set_error(Error::Ok);
       std::uint32_t spin_attempts = 0;
+      std::uint32_t wait_rounds = 0;
+      bool creator_dead = false;
       for (;;) {
         if (channel_ == nullptr) {
+          set_error(Error::BadConfig);
           return {};
         }
+
+        const auto control_retired = [&]() noexcept {
+          return channel_->control_.ready_word != nullptr &&
+                 std::atomic_ref<std::uint32_t>(
+                     *const_cast<std::uint32_t*>(channel_->control_.ready_word))
+                         .load(std::memory_order_acquire) != 1u;
+        };
 
         bool notification_armed = false;
         bool notifications_active = channel_->wait_.needs_wake();
@@ -1275,6 +1327,7 @@ class SharedHybridMpscChannel {
           if (spin_attempts >= 64) {
             const auto armed = try_arm_wait_notification();
             if (!armed) {
+              set_error(control_retired() ? Error::SessionLost : Error::BadConfig);
               return {};
             }
             notification_armed = *armed;
@@ -1300,13 +1353,21 @@ class SharedHybridMpscChannel {
           expected = std::atomic_ref<std::uint32_t>(*channel_->control_.wait_word)
                          .load(std::memory_order_acquire);
         }
-        // 在最后一次扫描前读取桥状态，优先交付已写入的消息。等待策略最多 1 ms 后复查。
+        // 在最后一次扫描前读取桥状态与通道退役标记，优先交付已写入的消息。等待策略最多 1 ms 后复查。
         const bool stopped = terminal && terminal->load(std::memory_order_acquire) != Error::Ok;
+        const bool retired = control_retired();
         if (auto message = try_recv_payload<FixedPayloadSize>(fixed_payload_size);
             message.has_value()) {
           return *message;
         }
-        if (stopped) return {};
+        if (retired || creator_dead) {
+          set_error(Error::SessionLost);
+          return {};
+        }
+        if (stopped) {
+          set_error(terminal->load(std::memory_order_acquire));
+          return {};
+        }
 
         if (channel_->control_.wait_word == nullptr) {
           wait::cpu_relax();
@@ -1322,19 +1383,34 @@ class SharedHybridMpscChannel {
           continue;
         }
 
+        // 低频复查创建者存活：即使旧段仍显示 Ready，创建者死亡时也能结束阻塞等待。
+        auto maybe_probe_creator = [&]() noexcept {
+          if (++wait_rounds >= 16u) {
+            wait_rounds = 0;
+            if (channel_->control_.is_creator_alive != nullptr &&
+                !channel_->control_.is_creator_alive(channel_->control_.creator_context)) {
+              creator_dead = true;
+            }
+          }
+        };
+
         if constexpr (requires(Wait& strategy) { strategy.activate(); }) {
           if (!notifications_active) {
             for (std::uint32_t attempt = 0; attempt < 64; ++attempt) {
               wait::cpu_relax();
             }
+            std::this_thread::yield();
+            maybe_probe_creator();
             continue;
           }
           if (notification_armed) {
             const auto ticket = wait_ticket_state();
             if (ticket == WaitTicketState::Invalid) {
+              set_error(control_retired() ? Error::SessionLost : Error::BadConfig);
               return {};
             }
             if (ticket == WaitTicketState::Consumed) {
+              maybe_probe_creator();
               continue;
             }
           }
@@ -1351,6 +1427,8 @@ class SharedHybridMpscChannel {
         } else {
           channel_->wait_.wait(channel_->control_.wait_word, expected);
         }
+
+        maybe_probe_creator();
       }
     }
 

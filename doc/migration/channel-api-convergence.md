@@ -1,5 +1,13 @@
 # 通道接口迁移
 
+## 具名共享内存跨用户权限与崩溃恢复（v18 / Fixed v3 / Latest v2）
+
+通用 `Channel` 控制段升至 v18，`FixedChannel` 统一升至 v3（桥槽类型由独立字段表达），`LatestChannel` 升至 v2。
+三种控制段均在偏移 128 写入创建者身份（PID、启动标识、PID 命名空间、名称指纹、随机实例 ID 与后端信息），
+数据段名称改为按实例 ID 生成。旧版控制段缺少创建者身份，升级时请先停止相关进程并由所属账号离线清理原有控制段和数据段，
+再统一重编并重建通道。同名创建冲突现返回 `Error::AlreadyExists`；跨用户权限不足返回 `Error::PermissionDenied`；
+身份无法确认或可靠发布者留下未提交预留时返回 `Error::RecoveryRequired`。
+
 ## 采用 UDP 和 Both 的开发分支
 
 使用同一版本的头文件、模块和静态库重编调用方。`Channel`、`FixedChannel` 和 `LatestChannel`
@@ -8,11 +16,11 @@
 `Expected`。需要构造错误时可用 `salias::unexpected`，启用异常时捕获
 `salias::BadExpectedAccess<salias::Error>` 来处理对错误结果调用 `value()` 的情况。
 
-通用 `Channel` 的具名共享内存控制段从 v16 升至 v17。升级 `Ipc` 和 `Both` 时，先停止写入并排空
+引入桥槽时，通用 `Channel` 控制段曾从 v16 升至 v17。当前控制段版本见上文。升级 `Ipc` 和 `Both` 时，先停止写入并排空
 需要保留的数据，退出旧进程，再统一重编并重建通道。跨版本连接返回 `Error::VersionMismatch`。
 控制段为 16 KiB，订阅注册、消费序号和各发布者的读游标统一使用 9 槽数组。
 `shm.num_consumers` 最多配置 8 个业务读者，出站桥额外使用一个槽。连接计数只统计业务读者。
-带桥固定通道使用 v2 控制段，桥占用的槽计入模板参数。
+固定通道的桥槽计入模板参数。
 
 SLUD v2 变长环采用双映射，帧可连续跨越环尾。接收端仍会跳过旧发送端产生的 Padding 帧。
 升级 UDP 发布者时检查批末的 `progress()`。`Throughput` 默认合包，要求逐条发送的应用可用
@@ -41,7 +49,7 @@ SLUD v2 变长环采用双映射，帧可连续跨越环尾。接收端仍会跳
 ## 从 v7.0.0 迁移到独立 Latest 环
 
 所有使用方统一重编。停止旧 Latest 发布者，处理完要保留的数据，退出各端后重新创建通道。
-新 Latest 使用独立控制段 v1，默认连接只读。当前分支可靠 `Channel` 使用 v17，纯 IPC `FixedChannel` 使用自己的 v1。
+Latest 初版使用独立控制段 v1，默认连接只读。当前版本的重建顺序见本文开头。
 
 | 原有入口 | 当前入口 |
 |---|---|

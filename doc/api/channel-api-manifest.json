@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "api": "salias-channel",
-  "baseline_date": "2026-12-19",
+  "baseline_date": "2026-12-22",
   "baseline_version": "7.0.0",
   "current_api_state": "latest_ring_split",
   "removal_metadata": {
@@ -57,6 +57,7 @@
     "LatestTopology",
     "Message",
     "Mode",
+    "OnExisting",
     "OpenMode",
     "Profile",
     "PublishClaim",
@@ -64,6 +65,8 @@
     "RawPayloadSchema",
     "Result",
     "Schema",
+    "ShmOptions",
+    "ShmPermissions",
     "Subscriber",
     "Transport",
     "UdpConfig",
@@ -81,7 +84,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 91,
+        "line": 108,
         "declaration": "struct Config {"
       },
       "replacement": "salias::Config (self)",
@@ -146,7 +149,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 49,
+        "line": 66,
         "declaration": "enum class Profile : std::uint8_t {"
       },
       "replacement": "salias::Profile",
@@ -224,7 +227,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/error.hpp",
-        "line": 43,
+        "line": 46,
         "declaration": "using Result = detail::Expected<T, Error>;"
       },
       "replacement": "salias::Result<T> (self)",
@@ -435,7 +438,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 308,
+        "line": 315,
         "declaration": "class FixedChannel;"
       },
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
@@ -452,7 +455,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 139,
+        "line": 142,
         "declaration": "class FixedPublisher {"
       },
       "replacement": "salias::FixedPublisher (self; returned by FixedChannel)",
@@ -469,7 +472,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 224,
+        "line": 239,
         "declaration": "class FixedSubscriber {"
       },
       "replacement": "salias::FixedSubscriber (self; returned by FixedChannel)",
@@ -486,7 +489,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 107,
+        "line": 110,
         "declaration": "class FixedPublishClaim {"
       },
       "replacement": "salias::FixedPublishClaim (self; returned by FixedPublisher)",
@@ -565,7 +568,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 418,
+        "line": 429,
         "declaration": "class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {"
       },
       "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
@@ -582,7 +585,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 149,
+        "line": 156,
         "declaration": "class LatestPublisher {"
       },
       "replacement": "salias::LatestPublisher",
@@ -599,7 +602,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 236,
+        "line": 246,
         "declaration": "class LatestSubscriber {"
       },
       "replacement": "salias::LatestSubscriber",
@@ -616,7 +619,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 123,
+        "line": 130,
         "declaration": "class LatestPublishClaim {"
       },
       "replacement": "salias::LatestPublishClaim",
@@ -1244,7 +1247,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 55,
+        "line": 72,
         "declaration": "enum class UdpFanout : std::uint8_t {"
       },
       "replacement": "salias::UdpFanout (self)",
@@ -1262,7 +1265,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 62,
+        "line": 79,
         "declaration": "enum class BothDriveMode : std::uint8_t {"
       },
       "replacement": "salias::BothDriveMode (self)",
@@ -1280,7 +1283,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 69,
+        "line": 86,
         "declaration": "enum class IoWaitPolicy : std::uint8_t {"
       },
       "replacement": "salias::IoWaitPolicy (self)",
@@ -1298,7 +1301,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 77,
+        "line": 94,
         "declaration": "enum class BothBackpressurePolicy : std::uint8_t {"
       },
       "replacement": "salias::BothBackpressurePolicy (self)",
@@ -1316,7 +1319,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 83,
+        "line": 100,
         "declaration": "struct EndpointAddress {"
       },
       "replacement": "salias::EndpointAddress (self)",
@@ -1334,7 +1337,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 106,
+        "line": 124,
         "declaration": "struct UdpConfig {"
       },
       "replacement": "salias::UdpConfig (self)",
@@ -1352,7 +1355,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 133,
+        "line": 151,
         "declaration": "struct BothConfig {"
       },
       "replacement": "salias::BothConfig (self)",
@@ -1370,7 +1373,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/error.hpp",
-        "line": 45,
+        "line": 48,
         "declaration": "using detail::BadExpectedAccess;"
       },
       "replacement": "salias::BadExpectedAccess (self)",
@@ -1388,7 +1391,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/error.hpp",
-        "line": 46,
+        "line": 49,
         "declaration": "using detail::Unexpected;"
       },
       "replacement": "salias::Unexpected (self)",
@@ -1406,7 +1409,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/error.hpp",
-        "line": 47,
+        "line": 50,
         "declaration": "using detail::unexpected;"
       },
       "replacement": "salias::unexpected (self)",
@@ -1424,7 +1427,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 572,
+        "line": 626,
         "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpEgressBridge (self)",
@@ -1442,7 +1445,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 606,
+        "line": 660,
         "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpIngressBridge (self)",
@@ -1453,6 +1456,92 @@
         "mcpp": true
       },
       "notes": "Standalone UDP-to-SHM ingress bridge for ExternalBridge deployments."
+    },
+    {
+      "name": "salias::ShmPermissions",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 49,
+        "declaration": "enum class ShmPermissions : std::uint8_t {"
+      },
+      "replacement": "salias::ShmPermissions (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "members": [
+        {
+          "name": "OwnerOnly",
+          "status": "core"
+        },
+        {
+          "name": "GroupReadOnly",
+          "status": "core"
+        },
+        {
+          "name": "GroupReadWrite",
+          "status": "core"
+        },
+        {
+          "name": "PublicReadOnly",
+          "status": "core"
+        },
+        {
+          "name": "PublicReadWrite",
+          "status": "core"
+        }
+      ],
+      "notes": "Access permission presets for named shared-memory control and data segments."
+    },
+    {
+      "name": "salias::OnExisting",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 57,
+        "declaration": "enum class OnExisting : std::uint8_t { Exclusive, RecreateIfStale };"
+      },
+      "replacement": "salias::OnExisting (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "members": [
+        {
+          "name": "Exclusive",
+          "status": "core"
+        },
+        {
+          "name": "RecreateIfStale",
+          "status": "core"
+        }
+      ],
+      "notes": "Collision policy when creating a named shared-memory channel."
+    },
+    {
+      "name": "salias::ShmOptions",
+      "kind": "struct",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 59,
+        "declaration": "struct ShmOptions {"
+      },
+      "replacement": "salias::ShmOptions (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Named shared-memory permissions and stale-recovery options shared by Channel, FixedChannel, LatestChannel, and Both."
     }
   ],
   "removed_symbols": [
@@ -1505,5 +1594,5 @@
     "note": "Downstream source usage was not collected by decision; no external usage or migration-cost claim is made. Owner approval for removal is recorded separately in removal_metadata.",
     "evidence": "doc/api/channel-api-downstream-evidence.md"
   },
-  "wire_protocol_version": 17
+  "wire_protocol_version": 18
 }

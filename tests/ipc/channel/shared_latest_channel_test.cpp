@@ -13,6 +13,7 @@
 #include <thread>
 
 #include "salias/latest_channel.hpp"
+#include "ipc/shm_lifecycle.hpp"
 #include "ipc/shm_util.hpp"
 
 namespace {
@@ -21,13 +22,22 @@ using salias::Error;
 
 TEST(SharedLatestChannel, FailedPartialCreationOnlyRemovesOwnedNames) {
   const auto key = "latest-partial-" + std::to_string(getpid());
-  const auto hash = salias::shm_detail::encode_hex16(salias::shm_detail::name_hash(key));
-  const auto data = "/sl-" + hash + "-0";
+  const std::uint64_t forced_instance = 0x53414c5041525431ull ^ static_cast<std::uint64_t>(getpid());
+  const auto data =
+      salias::shm_detail::data_shm_name_for(salias::shm_detail::Family::Latest, forced_instance, 1);
+  const auto storage =
+      salias::shm_detail::data_shm_name_for(salias::shm_detail::Family::Latest, forced_instance, 0);
   int fd = salias::shm_detail::create_sized_shm(data, 16384);
   ASSERT_GE(fd, 0);
   close(fd);
-  EXPECT_EQ(Raw::create(key).error(), Error::PlatformFail);
+  salias::shm_detail::set_next_instance_for_testing(forced_instance);
+  auto failed = Raw::create(key);
+  ASSERT_FALSE(failed);
+  EXPECT_EQ(failed.error(), Error::AlreadyExists);
   EXPECT_EQ(Raw::connect(key).error(), Error::NotFound);
+  // Storage segment 0 created before failing at segment 1 must be rolled back.
+  EXPECT_EQ(shm_open(storage.c_str(), O_RDONLY, 0), -1);
+  // Pre-existing unowned segment 1 must remain intact.
   EXPECT_EQ(shm_unlink(data.c_str()), 0);
   EXPECT_TRUE(Raw::create(key));
 }

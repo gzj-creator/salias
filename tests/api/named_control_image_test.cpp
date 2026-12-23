@@ -16,6 +16,7 @@
 
 #include "ipc/shared_hybrid_mpsc.hpp"
 #include "ipc/asymmetric_fence.hpp"
+#include "ipc/shm_lifecycle.hpp"
 #include "salias/channel.hpp"
 
 namespace {
@@ -46,7 +47,7 @@ void expect_control_image(salias::Config config) {
   ControlImage expected{};
   // create writes these fields after value-initializing the control segment.
   write_field(expected, 0, std::uint32_t{0x53414C43});
-  write_field(expected, 4, std::uint32_t{17});
+  write_field(expected, 4, std::uint32_t{18});
   write_field(expected, 8, static_cast<std::uint32_t>(Mode));
   write_field(expected, 12, std::uint32_t{0});  // Ordinary POSIX shm backend.
   write_field(expected, 16, static_cast<std::uint64_t>(config.capacity));
@@ -77,6 +78,22 @@ void expect_control_image(salias::Config config) {
   std::memcpy(actual.data(), mapping, actual.size());
   EXPECT_EQ(::munmap(mapping, kControlSize), 0);
 
+  salias::shm_detail::Identity actual_id{};
+  std::memcpy(&actual_id, actual.data() + salias::shm_detail::kIdentityOffset, sizeof(actual_id));
+  EXPECT_NE(actual_id.instance, 0u);
+  EXPECT_EQ(actual_id.pid, static_cast<std::uint32_t>(::getpid()));
+  EXPECT_EQ(actual_id.uid, static_cast<std::uint32_t>(::geteuid()));
+  EXPECT_EQ(actual_id.start, salias::shm_detail::process_start_token(actual_id.pid));
+  EXPECT_EQ(actual_id.pid_namespace, salias::shm_detail::current_pid_namespace());
+  EXPECT_EQ(actual_id.name_hash, salias::shm_detail::name_hash(config.name));
+  EXPECT_EQ(actual_id.directory_device, 0u);
+  EXPECT_EQ(actual_id.directory_inode, 0u);
+  EXPECT_EQ(actual_id.lanes, config.num_producers);
+  EXPECT_EQ(actual_id.flags, 0u);
+  EXPECT_EQ(actual_id.family, salias::shm_detail::Family::Reliable);
+  EXPECT_EQ(actual_id.raw, 0u);
+  write_field(expected, salias::shm_detail::kIdentityOffset, actual_id);
+
   for (std::size_t offset = 0; offset < actual.size(); ++offset) {
     ASSERT_EQ(std::to_integer<unsigned int>(actual[offset]),
               std::to_integer<unsigned int>(expected[offset]))
@@ -84,7 +101,7 @@ void expect_control_image(salias::Config config) {
   }
 }
 
-TEST(NamedControlImageTest, FifoMpscStartsWithV17Defaults) {
+TEST(NamedControlImageTest, FifoMpscStartsWithV18Defaults) {
   expect_control_image<salias::Mode::FifoMpsc>(salias::Config{
       .name = "named-image-mpsc-" + std::to_string(::getpid()),
       .capacity = 16384,
@@ -93,7 +110,7 @@ TEST(NamedControlImageTest, FifoMpscStartsWithV17Defaults) {
   });
 }
 
-TEST(NamedControlImageTest, FifoMpmcStartsWithV17Defaults) {
+TEST(NamedControlImageTest, FifoMpmcStartsWithV18Defaults) {
   expect_control_image<salias::Mode::FifoMpmc>(salias::Config{
       .name = "named-image-mpmc-" + std::to_string(::getpid()),
       .capacity = 32768,

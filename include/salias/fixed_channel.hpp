@@ -45,6 +45,7 @@ namespace detail {
 enum class FixedBridgeSlot : std::uint32_t { None, Egress, Ingress };
 namespace both {
 template <class> class FixedEgressEngine;
+template <class> class FixedIngressEngine;
 }
 
 Error map_fixed_ring_error(ring::FastRingError error) noexcept;
@@ -75,7 +76,7 @@ class FixedSharedSegment {
 
   static Result<FixedSharedSegment> create(std::string_view name, HugePage huge,
                                            SchemaDescriptor schema, FixedLayout layout,
-                                           FixedBridgeSlot slot);
+                                           FixedBridgeSlot slot, ShmOptions options = {});
   FixedBridgeSlot bridge_slot() const noexcept;
   static Result<FixedSharedSegment> connect(std::string_view name, SchemaDescriptor schema,
                                             FixedLayout layout);
@@ -85,6 +86,8 @@ class FixedSharedSegment {
 
   /// @brief 在 ring 自身完成初始化后发布控制段 ready。
   void publish_ready() noexcept;
+  bool alive() const noexcept;
+  bool ready() const noexcept;
 
  private:
   struct State;
@@ -201,13 +204,25 @@ class FixedPublisher {
     return {};
   }
 
+  [[nodiscard]] bool alive() const noexcept {
+    return owner_ != nullptr && segment_ != nullptr && segment_->alive();
+  }
+
  private:
-  FixedPublisher(std::shared_ptr<void> owner, std::uint64_t publisher_id,
-                 typename Ring::Producer producer) noexcept
-      : producer_(std::move(producer)), owner_(std::move(owner)), publisher_id_(publisher_id) {}
+  template <class> friend class detail::both::FixedIngressEngine;
+  bool ready() const noexcept {
+    return owner_ != nullptr && segment_ != nullptr && segment_->ready();
+  }
+  FixedPublisher(std::shared_ptr<void> owner, const detail::FixedSharedSegment* segment,
+                 std::uint64_t publisher_id, typename Ring::Producer producer) noexcept
+      : producer_(std::move(producer)),
+        owner_(std::move(owner)),
+        segment_(segment),
+        publisher_id_(publisher_id) {}
 
   typename Ring::Producer producer_;
   std::shared_ptr<void> owner_;
+  const detail::FixedSharedSegment* segment_ = nullptr;
   std::uint64_t publisher_id_;
 
   template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t, Transport>
@@ -278,12 +293,21 @@ class FixedSubscriber {
     return received;
   }
 
+  [[nodiscard]] bool alive() const noexcept {
+    return owner_ != nullptr && segment_ != nullptr && segment_->alive();
+  }
+
  private:
   template <class> friend class detail::both::FixedEgressEngine;
-  FixedSubscriber(std::shared_ptr<void> owner, typename Ring::Consumer consumer) noexcept
-      : owner_(std::move(owner)), consumer_(std::move(consumer)) {}
+  bool ready() const noexcept {
+    return owner_ != nullptr && segment_ != nullptr && segment_->ready();
+  }
+  FixedSubscriber(std::shared_ptr<void> owner, const detail::FixedSharedSegment* segment,
+                  typename Ring::Consumer consumer) noexcept
+      : owner_(std::move(owner)), segment_(segment), consumer_(std::move(consumer)) {}
 
   std::shared_ptr<void> owner_;
+  const detail::FixedSharedSegment* segment_ = nullptr;
   // 只有一个活动读端持有这份游标。owner_ 保护映射，并标识移出的端点。
   typename Ring::Consumer consumer_;
 
@@ -340,8 +364,9 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   ~FixedChannel() noexcept = default;
 
   /// 创建固定布局通道。name 为 1 至 128 字节的字母、数字或 -_.，默认使用普通页。
-  static Result<FixedChannel> create(std::string_view name, HugePage huge = HugePage::None) {
-    return create_reserved(name, huge, detail::FixedBridgeSlot::None);
+  static Result<FixedChannel> create(std::string_view name, HugePage huge = HugePage::None,
+                                     ShmOptions options = {}) {
+    return create_reserved(name, huge, detail::FixedBridgeSlot::None, options);
   }
 
  private:
@@ -349,10 +374,11 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   friend class FixedChannel;
 
   static Result<FixedChannel> create_reserved(std::string_view name, HugePage huge,
-                                              detail::FixedBridgeSlot slot) {
+                                              detail::FixedBridgeSlot slot,
+                                              ShmOptions options = {}) {
     try {
       auto segment = detail::FixedSharedSegment::create(
-          name, huge, detail::schema_descriptor<Schema>(), layout(), slot);
+          name, huge, detail::schema_descriptor<Schema>(), layout(), slot, options);
       if (!segment) {
         return salias::detail::unexpected(segment.error());
       }
@@ -406,6 +432,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   static constexpr std::size_t capacity_slots() noexcept { return CapacitySlotCount; }
   static constexpr std::size_t producer_count() noexcept { return ProducerCount; }
   static constexpr std::size_t consumer_count() noexcept { return ConsumerCount; }
+  [[nodiscard]] bool alive() const noexcept { return state_ != nullptr && state_->segment.alive(); }
 
  private:
   Result<Publisher> open_publisher(std::size_t index, bool bridge = false) noexcept {
@@ -416,11 +443,11 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
     // 用映射和本地编号校验手动预留，移动端点也不会改变身份。只在打开端点时取号。
     const auto id = state_->next_publisher_id.fetch_add(1, std::memory_order_relaxed);
     if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Spmc) {
-      return Publisher(state_, id, state_->ring.producer());
+      return Publisher(state_, &state_->segment, id, state_->ring.producer());
     } else {
       auto producer = state_->ring.producer(index);
       if (!producer) return salias::detail::unexpected(detail::map_fixed_ring_error(producer.error()));
-      return Publisher(state_, id, std::move(*producer));
+      return Publisher(state_, &state_->segment, id, std::move(*producer));
     }
   }
 
@@ -430,11 +457,11 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
       return salias::detail::unexpected(Error::NoSubscriberSlots);
     }
     if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Mpsc) {
-      return Subscriber(state_, state_->ring.consumer());
+      return Subscriber(state_, &state_->segment, state_->ring.consumer());
     } else {
       auto consumer = state_->ring.consumer(index);
       if (!consumer) return salias::detail::unexpected(detail::map_fixed_ring_error(consumer.error()));
-      return Subscriber(state_, std::move(*consumer));
+      return Subscriber(state_, &state_->segment, std::move(*consumer));
     }
   }
 

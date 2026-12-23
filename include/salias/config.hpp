@@ -2,7 +2,7 @@
  * @file include/salias/config.hpp
  * @brief salias 公共 API 的通道配置、传输后端枚举与 IPC / UDP / Both 参数结构体。
  * @details 位于 L7 公共外观层，定义用户创建 IPC、UDP 与 Both（SHM + UDP）通道所需的全部可调参数。
- *          纯 SHM Config 保持原有字段与默认值零变更，UdpConfig 与 BothConfig 正交扩展跨机能力。
+ *          具名 IPC 与 Both 通道共用 ShmOptions。
  */
 #pragma once
 
@@ -44,6 +44,23 @@ enum class Transport : std::uint8_t {
  * @brief None 使用系统普通页，显式大页使用 Linux hugetlbfs，无法满足时创建失败。
  */
 enum class HugePage { None, Size2MB, Size1GB };
+
+/// 具名控制段和数据段的访问范围。所有者始终可读写。
+enum class ShmPermissions : std::uint8_t {
+  OwnerOnly,
+  GroupReadOnly,
+  GroupReadWrite,
+  PublicReadOnly,
+  PublicReadWrite,
+};
+
+enum class OnExisting : std::uint8_t { Exclusive, RecreateIfStale };
+
+struct ShmOptions {
+  ShmPermissions permissions = ShmPermissions::OwnerOnly;
+  /// 确认同账号的创建进程已死亡后，RecreateIfStale 将创建空通道。
+  OnExisting on_existing = OnExisting::Exclusive;
+};
 
 /// 可靠通道由创建者选择发布协议，连接方从共享控制段或握手包读取。
 enum class Profile : std::uint8_t {
@@ -100,6 +117,7 @@ struct Config {
   // 每个 producer ring 的消息数窗口，0 表示不限制。可靠模式按最慢订阅者进度背压。
   std::size_t publication_window_messages = 0;
   Profile profile = Profile::Throughput;
+  ShmOptions shm_options{};
 };
 
 /// 创建或连接跨机 UDP 通道所需的参数。

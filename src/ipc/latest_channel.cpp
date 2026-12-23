@@ -9,17 +9,17 @@
 #include <cerrno>
 #include <limits>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "common/ring/magic_ring.hpp"
-#include "ipc/shm_util.hpp"
+#include "ipc/shm_lifecycle.hpp"
 
 namespace salias::detail {
 namespace {
+
 constexpr std::uint64_t kMagic = 0x53414C4C41544531ull;  // SALLATE1
-constexpr std::uint32_t kVersion = 1;
-constexpr int kOpenSpinAttempts = 100000;
+constexpr std::uint32_t kVersion = 2;
+
 struct alignas(128) Control {
   std::uint64_t magic;
   std::uint32_t version;
@@ -32,118 +32,70 @@ struct alignas(128) Control {
   std::uint32_t producers;
   std::uint32_t flags;
   LatestTopology topology;
+  std::byte header_pad[shm_detail::kIdentityOffset - 57]{};
+  shm_detail::Identity identity;
 };
-static_assert(sizeof(Control) == 128 && offsetof(Control, ready) == 12);
+static_assert(sizeof(Control) == 256);
+static_assert(offsetof(Control, ready) == 12);
+static_assert(offsetof(Control, identity) == shm_detail::kIdentityOffset);
 
 std::size_t round_size(std::size_t bytes, std::size_t page) noexcept {
   if (!page || bytes > std::numeric_limits<off_t>::max() - (page - 1)) return 0;
   return ring::fast_ring_detail::align_up(bytes, page);
 }
 
-// 每个段只在成功独占创建后才有权清理名称。fork 子进程不能解除父进程的名称。
-struct Region {
-  std::string path;
-  pid_t owner = 0;
-  bool huge = false;
+struct MappedRegion {
   std::byte* base = nullptr;
   std::size_t size = 0;
-  std::size_t backing_size = 0;
   ring::MagicRing mirror;
 
-  ~Region() {
-    if (base) ::munmap(base, size);
-    if (owner == ::getpid()) shm_detail::unlink_by_backend(path, huge);
-  }
-  Region() = default;
-  Region(const Region&) = delete;
-  Region& operator=(const Region&) = delete;
-
-  Result<void> map(std::string name, std::size_t length, HugePage pages, bool create,
-                   bool read_only, bool mirrored = false, std::size_t min_control_length = 0) {
-    if (!length) return salias::detail::unexpected(Error::BadConfig);
-    huge = pages != HugePage::None;
-    path =
-        huge ? shm_detail::join_dir(shm_detail::hugetlbfs_dir(), name.substr(1)) : std::move(name);
-    size = length;
-    backing_size = length;
-    int fd;
-    if (create) {
-      fd = huge ? shm_detail::create_sized_file(path, size)
-                : shm_detail::create_sized_shm(path, size);
-      if (fd < 0) return salias::detail::unexpected(Error::PlatformFail);
-      owner = ::getpid();
-    } else {
-      const int access = read_only ? O_RDONLY : O_RDWR;
-      fd = huge ? ::open(path.c_str(), access | O_CLOEXEC)
-                : ::shm_open(path.c_str(), access | shm_detail::kShmCloseOnExec, 0);
-      if (fd < 0) return salias::detail::unexpected(errno == ENOENT ? Error::NotFound : Error::PlatformFail);
-      struct stat status{};
-      if (min_control_length > 0) {
-        // 创建端先 shm_open 再 ftruncate；等待控制段完成截断，避免将零长竞态误判为版本不匹配。
-        for (int attempt = 0; attempt < kOpenSpinAttempts; ++attempt) {
-          if (::fstat(fd, &status) != 0) {
-            ::close(fd);
-            return salias::detail::unexpected(Error::PlatformFail);
-          }
-          if (status.st_size != 0) break;
-          std::this_thread::yield();
-        }
-        if (status.st_size == 0) {
-          ::close(fd);
-          return salias::detail::unexpected(Error::NotFound);
-        }
-        if (status.st_size < static_cast<off_t>(min_control_length)) {
-          ::close(fd);
-          return salias::detail::unexpected(Error::VersionMismatch);
-        }
-        backing_size = static_cast<std::size_t>(status.st_size);
-        if (backing_size != length) size = min_control_length;
-      } else {
-        if (::fstat(fd, &status) != 0 || status.st_size != static_cast<off_t>(size)) {
-          ::close(fd);
-          return salias::detail::unexpected(Error::VersionMismatch);
-        }
-      }
+  ~MappedRegion() {
+    if (base != nullptr) {
+      static_cast<void>(::munmap(base, size));
+      base = nullptr;
     }
+  }
+  MappedRegion() = default;
+  MappedRegion(const MappedRegion&) = delete;
+  MappedRegion& operator=(const MappedRegion&) = delete;
+
+  Result<void> map_fd(int fd, std::size_t length, HugePage pages, bool read_only,
+                      bool mirrored) noexcept {
+    size = length;
     if (mirrored) {
       auto mapping = platform::Mapping::map_shared_fd(
           fd, {.size = size, .huge = static_cast<platform::HugePage>(pages)}, read_only);
-      ::close(fd);
+      shm_detail::close_if_open(fd);
       if (!mapping) return salias::detail::unexpected(Error::PlatformFail);
       auto ring = ring::MagicRing::create(std::move(*mapping));
       if (!ring) return salias::detail::unexpected(Error::BadConfig);
       mirror = std::move(*ring);
     } else {
-      const auto prot = read_only ? PROT_READ : PROT_READ | PROT_WRITE;
+      const auto prot = read_only ? PROT_READ : (PROT_READ | PROT_WRITE);
       auto* ptr = ::mmap(nullptr, size, prot, shm_detail::populate_mmap_flags(), fd, 0);
-      ::close(fd);
+      shm_detail::close_if_open(fd);
       if (ptr == MAP_FAILED) return salias::detail::unexpected(Error::PlatformFail);
       base = static_cast<std::byte*>(ptr);
     }
     return {};
   }
 };
+
 }  // namespace
 
 struct LatestSharedSegment::State {
-  Region control;
-  Region storage;
-  std::unique_ptr<Region[]> data;
+  std::unique_ptr<shm_detail::NamedSegment> control;
+  MappedRegion storage;
+  std::unique_ptr<MappedRegion[]> data;
   std::vector<std::span<const std::byte>> views;
   std::vector<std::span<std::byte>> writable_views;
   std::size_t storage_size = 0;
   std::size_t producers = 0;
   bool read_only = true;
 
-  auto ready() const noexcept {
-    return std::atomic_ref(reinterpret_cast<Control*>(control.base)->ready);
-  }
-  auto writer(std::size_t lane) const noexcept {
-    auto* ids = reinterpret_cast<std::uint32_t*>(control.base + sizeof(Control));
-    return std::atomic_ref(ids[lane]);
-  }
-  ~State() {
-    if (control.base && control.owner == ::getpid()) ready().store(2, std::memory_order_release);
+  shm_detail::WriterSlot& writer(std::size_t lane) const noexcept {
+    auto* slots = reinterpret_cast<shm_detail::WriterSlot*>(control->base() + sizeof(Control));
+    return slots[lane];
   }
 };
 
@@ -151,16 +103,23 @@ LatestSharedSegment::LatestSharedSegment() : state_(std::make_unique<State>()) {
 LatestSharedSegment::~LatestSharedSegment() = default;
 
 Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
-    std::string_view name, LatestLayout layout, OpenMode mode, std::optional<HugePage> create) {
+    std::string_view name, LatestLayout layout, OpenMode mode, std::optional<HugePage> create,
+    ShmOptions options) {
   const long page = ::sysconf(_SC_PAGESIZE);
   if (page <= 0 || !shm_detail::valid_name(name) ||
       (mode != OpenMode::ReadOnly && mode != OpenMode::ReadWrite) ||
-      (create && mode != OpenMode::ReadWrite))
+      (create && (mode != OpenMode::ReadWrite || !shm_detail::valid_shm_options(options)))) {
     return salias::detail::unexpected(Error::BadConfig);
+  }
 
-  const auto min_control_size = round_size(sizeof(Control), page);
+  const auto min_control_size = round_size(sizeof(Control), static_cast<std::size_t>(page));
+  if (layout.producers > (std::numeric_limits<std::size_t>::max() - sizeof(Control)) /
+                             sizeof(shm_detail::WriterSlot)) {
+    return salias::detail::unexpected(Error::BadConfig);
+  }
   const auto control_size =
-      round_size(sizeof(Control) + layout.producers * sizeof(std::uint32_t), page);
+      round_size(sizeof(Control) + layout.producers * sizeof(shm_detail::WriterSlot),
+                 static_cast<std::size_t>(page));
   if (!min_control_size || !control_size) return salias::detail::unexpected(Error::BadConfig);
 
   if (create) {
@@ -170,7 +129,8 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
     if (!req_align || (!layout.schema.typed && layout.capacity % req_align != 0)) {
       return salias::detail::unexpected(Error::BadConfig);
     }
-    if (!round_size(layout.storage_size, layout.schema.typed ? req_align : page)) {
+    if (!round_size(layout.storage_size,
+                    layout.schema.typed ? req_align : static_cast<std::size_t>(page))) {
       return salias::detail::unexpected(Error::BadConfig);
     }
 #if !defined(__linux__)
@@ -178,52 +138,72 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
 #endif
   }
 
+  const shm_detail::Layout seg_layout{
+      .family = shm_detail::Family::Latest,
+      .magic = kMagic,
+      .version = kVersion,
+      .magic_size = sizeof(std::uint64_t),
+      .version_offset = offsetof(Control, version),
+      .ready_offset = offsetof(Control, ready),
+      .wait_word_offset = std::numeric_limits<std::size_t>::max(),
+      .min_length = min_control_size,
+      .length = control_size,
+  };
+
   auto segment = std::shared_ptr<LatestSharedSegment>(new LatestSharedSegment);
   auto& state = *segment->state_;
   state.producers = layout.producers;
   state.storage_size = layout.storage_size;
   state.read_only = mode == OpenMode::ReadOnly;
-  const auto prefix = "/sl-" + shm_detail::encode_hex16(shm_detail::name_hash(name));
-  auto mapped = state.control.map(prefix + "-c", control_size, HugePage::None, create.has_value(),
-                                  state.read_only, false, create ? 0 : min_control_size);
-  if (!mapped) return salias::detail::unexpected(mapped.error());
-  auto& shared = create ? *::new (state.control.base) Control
-                        : *reinterpret_cast<Control*>(state.control.base);
+
+  const bool raw = !layout.schema.typed;
+  if (create) {
+    auto created = shm_detail::NamedSegment::create(
+        name, seg_layout, options, *create, static_cast<std::uint32_t>(layout.producers), raw);
+    if (!created) return salias::detail::unexpected(created.error());
+    state.control = std::move(*created);
+  } else {
+    auto connected = shm_detail::NamedSegment::connect(name, seg_layout, state.read_only);
+    if (!connected) return salias::detail::unexpected(connected.error());
+    state.control = std::move(*connected);
+  }
+
+  auto& shared = *reinterpret_cast<Control*>(state.control->base());
   HugePage pages;
   if (create) {
     pages = *create;
-    shared.magic = kMagic;
-    shared.version = kVersion;
     shared.schema_id = layout.schema.schema_id;
     shared.schema_version = layout.schema.version;
     shared.payload_size = layout.schema.payload_size;
     shared.capacity = layout.capacity;
     shared.storage_size = layout.storage_size;
-    shared.producers = layout.producers;
+    shared.producers = static_cast<std::uint32_t>(layout.producers);
     shared.flags = shm_detail::encode_huge_flags(pages);
     shared.topology = layout.topology;
   } else {
-    for (int i = 0; i < kOpenSpinAttempts && !state.ready().load(std::memory_order_acquire); ++i) {
-      std::this_thread::yield();
-    }
-    if (state.ready().load(std::memory_order_acquire) != 1) return salias::detail::unexpected(Error::NotFound);
     const auto decoded = shm_detail::decode_huge_flags(shared.flags);
-    if (shared.magic != kMagic || shared.version != kVersion || !decoded) {
+    if (shared.magic != kMagic || shared.version != kVersion || !decoded ||
+        shared.flags != state.control->identity().flags) {
       return salias::detail::unexpected(Error::VersionMismatch);
     }
     if (shared.schema_id != layout.schema.schema_id ||
         shared.schema_version != layout.schema.version ||
-        shared.payload_size != layout.schema.payload_size)
+        shared.payload_size != layout.schema.payload_size) {
       return salias::detail::unexpected(Error::SchemaMismatch);
+    }
     if (shared.capacity != layout.capacity || shared.producers != layout.producers ||
         shared.storage_size != layout.storage_size || shared.topology != layout.topology) {
       return salias::detail::unexpected(Error::BadConfig);
     }
-    if (state.control.backing_size != control_size) {
+    if (state.control->backing_length() != control_size ||
+        state.control->length() != control_size ||
+        state.control->identity().lanes != layout.producers ||
+        state.control->identity().raw != (raw ? 1u : 0u)) {
       return salias::detail::unexpected(Error::VersionMismatch);
     }
     pages = *decoded;
   }
+
   const auto alignment =
       pages == HugePage::None ? static_cast<std::size_t>(page) : shm_detail::huge_page_size(pages);
   if (!alignment || (!layout.schema.typed && layout.capacity % alignment != 0)) {
@@ -232,19 +212,26 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
 #if !defined(__linux__)
   if (pages != HugePage::None) return salias::detail::unexpected(Error::PlatformFail);
 #endif
-  const auto storage_size = round_size(layout.storage_size, layout.schema.typed ? alignment : page);
-  mapped =
-      state.storage.map(prefix + "-r", storage_size, layout.schema.typed ? pages : HugePage::None,
-                        create.has_value(), state.read_only);
+  const auto storage_size =
+      round_size(layout.storage_size, layout.schema.typed ? alignment : static_cast<std::size_t>(page));
+  auto storage_fd = create ? state.control->create_data_fd(0, storage_size)
+                           : state.control->open_data_fd(0, storage_size);
+  if (!storage_fd) return salias::detail::unexpected(storage_fd.error());
+  auto mapped = state.storage.map_fd(*storage_fd, storage_size,
+                                     layout.schema.typed ? pages : HugePage::None, state.read_only,
+                                     false);
   if (!mapped) return salias::detail::unexpected(mapped.error());
-  if (!layout.schema.typed) {
-    state.data = std::make_unique<Region[]>(layout.producers);
+
+  if (raw) {
+    state.data = std::make_unique<MappedRegion[]>(layout.producers);
     state.views.reserve(layout.producers);
     if (!state.read_only) state.writable_views.reserve(layout.producers);
     for (std::size_t i = 0; i < layout.producers; ++i) {
       auto& region = state.data[i];
-      mapped = region.map(prefix + "-" + std::to_string(i), layout.capacity, pages,
-                          create.has_value(), state.read_only, true);
+      auto fd = create ? state.control->create_data_fd(1 + i, layout.capacity)
+                       : state.control->open_data_fd(1 + i, layout.capacity);
+      if (!fd) return salias::detail::unexpected(fd.error());
+      mapped = region.map_fd(*fd, layout.capacity, pages, state.read_only, true);
       if (!mapped) return salias::detail::unexpected(mapped.error());
       const auto bytes = region.mirror.slice(0, layout.capacity);
       state.views.emplace_back(bytes.data(), 2 * layout.capacity);
@@ -254,8 +241,10 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
       }
     }
   }
-  if (!create && state.ready().load(std::memory_order_acquire) != 1) {
-    return salias::detail::unexpected(Error::NotFound);
+
+  if (!create) {
+    if (!state.control->ready()) return salias::detail::unexpected(Error::NotFound);
+    if (!state.control->creator_alive()) return salias::detail::unexpected(Error::SessionLost);
   }
   return segment;
 }
@@ -274,22 +263,34 @@ std::span<const std::span<std::byte>> LatestSharedSegment::writable_data() const
   return state_->writable_views;
 }
 void LatestSharedSegment::publish_ready() noexcept {
-  if (state_->control.owner == ::getpid()) state_->ready().store(1, std::memory_order_release);
+  if (state_->control != nullptr) state_->control->publish_ready();
 }
-Result<std::uint32_t> LatestSharedSegment::acquire(std::size_t lane) noexcept {
-  if (state_->read_only || lane >= state_->producers) return salias::detail::unexpected(Error::BadConfig);
-  const auto pid = static_cast<std::uint32_t>(::getpid());
-  std::uint32_t expected = 0;
-  if (!state_->writer(lane).compare_exchange_strong(expected, pid, std::memory_order_acquire,
-                                                    std::memory_order_relaxed)) {
-    return salias::detail::unexpected(Error::NoPublisherSlots);
+bool LatestSharedSegment::alive() const noexcept {
+  return state_->control != nullptr && state_->control->alive();
+}
+
+Result<LatestSharedSegment::WriterLease> LatestSharedSegment::acquire(std::size_t lane) noexcept {
+  if (state_->read_only || state_->control == nullptr || lane >= state_->producers) {
+    return salias::detail::unexpected(Error::BadConfig);
   }
-  return pid;
+  const std::uint64_t pid_ns = state_->control->identity().pid_namespace;
+  auto claimed = state_->writer(lane).acquire(pid_ns);
+  if (!claimed) return salias::detail::unexpected(claimed.error());
+  return WriterLease{.token = claimed->token, .takeover = claimed->takeover};
 }
-void LatestSharedSegment::release(std::size_t lane, std::uint32_t pid) noexcept {
-  if (pid == static_cast<std::uint32_t>(::getpid()) && !state_->read_only &&
-      lane < state_->producers) {
-    state_->writer(lane).store(0, std::memory_order_release);
+
+std::uint64_t LatestSharedSegment::activate(std::size_t lane,
+                                            std::uint64_t claiming_token) noexcept {
+  if (state_->read_only || state_->control == nullptr || lane >= state_->producers) {
+    return claiming_token;
+  }
+  return state_->writer(lane).activate(claiming_token);
+}
+
+void LatestSharedSegment::release(std::size_t lane, std::uint64_t token, bool retry) noexcept {
+  if (!state_->read_only && state_->control != nullptr && lane < state_->producers) {
+    state_->writer(lane).release(token, retry);
   }
 }
+
 }  // namespace salias::detail

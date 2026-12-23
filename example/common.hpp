@@ -99,6 +99,12 @@ inline const char* error_name(salias::Error error) noexcept {
       return "SessionLost";
     case salias::Error::ChecksumMismatch:
       return "ChecksumMismatch";
+    case salias::Error::AlreadyExists:
+      return "AlreadyExists";
+    case salias::Error::PermissionDenied:
+      return "PermissionDenied";
+    case salias::Error::RecoveryRequired:
+      return "RecoveryRequired";
   }
   return "Unknown";
 }

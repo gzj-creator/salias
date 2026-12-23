@@ -99,6 +99,12 @@ class MultiLatest {
       return salias::detail::unexpected(FastRingError::InvalidArgument);
     return lanes_[index]->producer();
   }
+  Result<Producer> open_producer(std::size_t index, bool takeover) const
+      noexcept(noexcept(std::declval<const Lane&>().open_producer(takeover))) {
+    if (index >= ProducerCount || !writable_)
+      return salias::detail::unexpected(FastRingError::InvalidArgument);
+    return lanes_[index]->open_producer(takeover);
+  }
   Consumer consumer() const noexcept { return Consumer(lanes_); }
 
  private:

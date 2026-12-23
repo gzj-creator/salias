@@ -76,6 +76,23 @@ static_assert(SupportsLatest<LF::Subscriber> && SupportsLatest<LB::Subscriber>);
 static_assert(CanSend<LS::Publisher, std::uint64_t> && !CanSend<LS::Publisher, double>);
 static_assert(DefaultEndpoints<salias::Channel<salias::Mode::FifoSpsc>>);
 static_assert(DefaultEndpoints<salias::Channel<salias::Mode::FifoSpmc>>);
+
+static_assert(requires(Raw& c, Pub& p, Sub& s, Fixed& fc, Fixed::Publisher& fp,
+                       Fixed::Subscriber& fs, LS& lc, LS::Publisher& lp, LS::Subscriber& ls,
+                       salias::ShmOptions opts) {
+  { c.alive() } -> std::same_as<bool>;
+  { p.alive() } -> std::same_as<bool>;
+  { s.alive() } -> std::same_as<bool>;
+  { s.recv_result() } -> std::same_as<salias::Result<salias::Message>>;
+  { fc.alive() } -> std::same_as<bool>;
+  { fp.alive() } -> std::same_as<bool>;
+  { fs.alive() } -> std::same_as<bool>;
+  { lc.alive() } -> std::same_as<bool>;
+  { lp.alive() } -> std::same_as<bool>;
+  { ls.alive() } -> std::same_as<bool>;
+  { Fixed::create("x", salias::HugePage::None, opts) } -> std::same_as<salias::Result<Fixed>>;
+  { LS::create("x", salias::HugePage::None, opts) } -> std::same_as<salias::Result<LS>>;
+});
 }  // namespace
 
 int main() {}

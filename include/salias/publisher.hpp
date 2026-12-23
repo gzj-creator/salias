@@ -206,8 +206,12 @@ class Publisher<M, RawPayloadSchema> {
   Result<std::size_t> send_batch_for(std::span<const std::span<const std::byte>> payloads,
                                       std::chrono::nanoseconds ttl) noexcept;
 
+  /// @return 底层通道实例仍就绪且创建进程未确认死亡时返回 true。
+  [[nodiscard]] bool alive() const noexcept;
+
  private:
   template <Mode, class> friend class detail::both::VarIngressEngine;
+  bool ready() const noexcept;
   Result<std::size_t> send_uniform_batch(std::span<const std::span<const std::byte>> payloads,
                                          std::optional<std::uint64_t> deadline) noexcept;
   Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
@@ -218,6 +222,8 @@ class Publisher<M, RawPayloadSchema> {
   std::shared_ptr<PublisherEndpoint<M>> endpoint_;  ///< 共享通道状态的发布端句柄。
 
   friend class Channel<M, RawPayloadSchema>;  ///< Channel 通过私有构造创建 Publisher。
+  template <Mode, class, Transport>
+  friend class Publisher;
 };
 
 /**
@@ -295,8 +301,11 @@ class Publisher<M, Schema> {
     return publisher_.commit(std::move(claim.claim_));
   }
 
+  [[nodiscard]] bool alive() const noexcept { return publisher_.alive(); }
+
  private:
   template <Mode, class> friend class detail::both::VarIngressEngine;
+  bool ready() const noexcept { return publisher_.ready(); }
   explicit Publisher(Publisher<M, RawPayloadSchema> publisher) noexcept
       : publisher_(std::move(publisher)) {}
 

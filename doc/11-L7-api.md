@@ -7,20 +7,26 @@
 
 | 类型 | 创建 | 连接时核对 |
 |---|---|---|
-| `Channel<Mode, Schema>` | `create({.name = "orders"})` | v17、模式、类型、容量、窗口、发布协议 |
-| `FixedChannel<Topology, Schema, Slots, Producers, Consumers>` | `create("ticks")`，可传第二个参数 `HugePage` | 固定控制段 v1、槽布局、参与者数量、类型 |
-| `LatestChannel<LatestTopology, Schema, Capacity, Producers>` | `create("recent")`，可传 `HugePage` | Latest v1、拓扑、类型、容量、发布者数 |
+| `Channel<Mode, Schema>` | `create({.name = "orders"})`，可用 `Config::shm_options` 配置权限与 stale 重建 | v18、模式、类型、容量、窗口、发布协议、创建者身份 |
+| `FixedChannel<Topology, Schema, Slots, Producers, Consumers>` | `create("ticks")`，可传 `HugePage` 与 `ShmOptions` | 固定控制段 v3、桥槽字段、槽布局、参与者数量、类型、创建者身份 |
+| `LatestChannel<LatestTopology, Schema, Capacity, Producers>` | `create("recent")`，可传 `HugePage` 与 `ShmOptions` | Latest v2、拓扑、类型、容量、发布者数、创建者身份 |
 
 三者都用 `connect(name)` 连接。名称为 1 至 128 个 ASCII 字母、数字或 `-_.`。
 创建者独占名称，最后一个持有创建方状态的对象销毁时移除名称。连接端只解除本地映射。
-同名重建前旧控制段会退役，连接端在打开数据段后再次检查状态。连接操作允许有限等待，
-未找到或未就绪返回 `NotFound`。应用应在接收端完成注册后再发送需交付的第一条消息。
+`ShmOptions::permissions` 默认 `ShmPermissions::OwnerOnly`（`0600`），可选 `GroupReadOnly`（`0640`）、
+`GroupReadWrite`（`0660`）、`PublicReadOnly`（`0644`）和 `PublicReadWrite`（`0666`）。
+`ShmOptions::on_existing` 默认 `OnExisting::Exclusive`（名称已占用返回 `AlreadyExists`）；
+选择 `OnExisting::RecreateIfStale` 时，确认同账号原创建进程已退出后退役旧实例并创建空通道。
+同名重建前旧控制段会退役，连接端在打开数据段后再次检查状态；若创建者已死则返回 `SessionLost`。
+连接操作允许有限等待，未找到或未就绪返回 `NotFound`。应用应在接收端完成注册后再发送需交付的第一条消息。
 
 `create`、`connect`、`publisher()` 和 `subscriber()` 都返回 `salias::Result<T>`，
 底层使用 `salias::detail::Expected<T, salias::Error>`。`if (result)` 检查成功状态，
 `*result` 读取成功值。常见错误包括
 `BadConfig`、`VersionMismatch`、`SchemaMismatch`、`PlatformFail`、`OutOfMemory`、
-`NoPublisherSlots` 和 `NoSubscriberSlots`。通用通道可用
+`NoPublisherSlots`、`NoSubscriberSlots`、`AlreadyExists`、`PermissionDenied`、`RecoveryRequired` 和 `SessionLost`。
+通道与端点提供 `alive()` 查询实例是否仍就绪且创建者未确认退出；通用订阅端另提供 `recv_result()`，
+在通道退役或创建者退出时返回 `SessionLost`（`recv()` 返回空消息，`recv_copy()` 返回 `SessionLost`）。通用通道可用
 `connected_consumer_count()` 查询当前进程身份仍有效的注册数量。
 
 - 通用通道的发布槽数为 1 至 16，订阅槽数为 1 至 8。SPSC 和 MPSC 只能有一个订阅槽。

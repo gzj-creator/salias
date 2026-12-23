@@ -26,6 +26,7 @@ enum class FastRingError {
   PayloadSizeMismatch,
   Lagged,
   MessageTooLarge,
+  RecoveryRequired,
 };
 
 }  // namespace salias::ring

@@ -395,6 +395,62 @@ TEST(BothTransportTest, FixedEgressUsesConfiguredProducerId) {
   EXPECT_EQ(mask, 3u);
 }
 
+TEST(BothTransportTest, InlineEgressTimeoutSeesExternalShmWritesAndBatchRemainder) {
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("inline-egress");
+  cfg.udp.channel_id = 2078;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto remote = RawUdp::create(cfg.udp).value().subscriber().value();
+  cfg.udp.peer = remote.local_endpoint();
+  auto ch = RawBoth::create(cfg).value();
+  auto ipc = salias::Channel<salias::Mode::FifoSpsc>::connect(cfg.shm.name).value();
+  auto pub = ipc.publisher().value();
+  ASSERT_TRUE(remote.wait_ready(1s));
+  ASSERT_TRUE(drive_handshake(ch).value());
+  EXPECT_GT(ch.next_timeout(), 0ns);
+  for (int i = 0; i < 65; ++i) ASSERT_TRUE(pub.send(i));
+  EXPECT_EQ(ch.next_timeout(), 0ns);
+  ASSERT_TRUE(ch.progress());
+  ASSERT_EQ(ch.forwarded_messages(), 64u);
+  EXPECT_EQ(ch.next_timeout(), 0ns);
+  ASSERT_TRUE(ch.progress());
+  EXPECT_EQ(ch.forwarded_messages(), 65u);
+}
+
+TEST(BothTransportTest, FixedEgressRetriesFullWindowWithinFiftyMicroseconds) {
+  using Both = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                    salias::Transport::Both>;
+  using Remote = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                      salias::Transport::Udp>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("fixed-egress-full");
+  cfg.udp.channel_id = 2066;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  auto sub = Remote::create(cfg.udp).value().subscriber().value();
+  cfg.udp.peer = sub.local_endpoint();
+  auto ch = Both::create(cfg).value();
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(drive_handshake(ch).value());
+  for (unsigned i = 0; i < 8; ++i) ASSERT_TRUE(pub.send(Order24{.seq = i}));
+  EXPECT_EQ(ch.next_timeout(), 0ns);
+  EXPECT_EQ(ch.next_timeout(), 0ns);
+  ASSERT_TRUE(ch.progress());
+  ASSERT_TRUE(pub.send(Order24{.seq = 8}));
+  EXPECT_FALSE(ch.progress());
+  EXPECT_EQ(ch.forwarded_messages(), 8u);
+  EXPECT_GT(ch.next_timeout(), 0ns);
+  EXPECT_LE(ch.next_timeout(), 50us);
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  unsigned received = 0;
+  while (received < 9 && std::chrono::steady_clock::now() < deadline) {
+    (void)ch.progress();
+    if (auto msg = sub.try_recv_copy().value()) EXPECT_EQ(msg->seq, received++);
+  }
+  EXPECT_EQ(received, 9u);
+  EXPECT_EQ(ch.dropped_remote_messages(), 0u);
+}
+
 TEST(BothTransportTest, FixedIngressDrainsBothLanesAndRetriesFullShm) {
   using In = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
                                   salias::Transport::Both>;

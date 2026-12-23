@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "common/platform/monotonic_clock.hpp"
+#include "ipc/shm_lifecycle.hpp"
 #include "salias/salias.hpp"
 
 namespace {  // 匿名命名空间：测试内部辅助类型与函数，仅本编译单元可见。
@@ -233,7 +234,19 @@ TEST(ChannelApiTest, CreateUsesExpectedProducerRingShmName) {
   const auto created = salias::Channel<salias::Mode::FifoMpsc>::create(config);
   ASSERT_TRUE(created);
 
-  const std::string path = shm_name_for_test(config.name, "-r-0");
+  const std::string control_path = shm_name_for_test(config.name, "-c");
+  const int ctl_fd = ::shm_open(control_path.c_str(), O_RDONLY, 0);
+  ASSERT_GE(ctl_fd, 0) << control_path;
+  auto* ptr = static_cast<std::byte*>(::mmap(nullptr, 256, PROT_READ, MAP_SHARED, ctl_fd, 0));
+  EXPECT_EQ(::close(ctl_fd), 0);
+  ASSERT_NE(ptr, MAP_FAILED);
+  salias::shm_detail::Identity id{};
+  std::memcpy(&id, ptr + salias::shm_detail::kIdentityOffset, sizeof(id));
+  EXPECT_EQ(::munmap(ptr, 256), 0);
+  ASSERT_NE(id.instance, 0u);
+
+  const std::string path =
+      salias::shm_detail::data_shm_name_for(salias::shm_detail::Family::Reliable, id.instance, 0);
   const int fd = ::shm_open(path.c_str(), O_RDONLY, 0);
   ASSERT_GE(fd, 0) << path;
   EXPECT_EQ(::close(fd), 0);

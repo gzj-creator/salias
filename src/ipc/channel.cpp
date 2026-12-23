@@ -19,11 +19,6 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#if defined(__APPLE__)
-#include <libproc.h>
-#include <sys/proc_info.h>
-#endif
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -49,7 +44,7 @@
 #include "common/platform/monotonic_clock.hpp"
 #include "ipc/asymmetric_fence.hpp"
 #include "common/ring/magic_ring.hpp"
-#include "ipc/shm_util.hpp"
+#include "ipc/shm_lifecycle.hpp"
 
 namespace salias {
 /// @brief salias 顶层命名空间，聚合公共 API（channel/publisher/subscriber）及其实现细节。
@@ -58,7 +53,7 @@ namespace {
 /// @brief 匿名命名空间，仅本翻译单元可见的具名通道辅助类型与函数。
 
 inline constexpr std::uint32_t kNamedMagic = 0x53414C43u;  // ASCII "SALC"，校验控制段归属。
-inline constexpr std::uint32_t kNamedVersion = 17;  // schema 元数据协议版本，connect 须严格匹配。
+inline constexpr std::uint32_t kNamedVersion = 18;  // 含创建者身份与发布槽令牌协议版本，connect 须严格匹配。
 inline constexpr std::size_t kControlSize = 16u * 1024u;  // 控制段固定 16 KiB。
 inline constexpr std::size_t kCacheLineGuard = 128;  // 双 cache line 填充宽度，规避伪共享。
 inline constexpr std::size_t kMaxProducers = 16;  // 单 channel 最大 producer 数。
@@ -66,9 +61,8 @@ inline constexpr std::size_t kMaxLocalConsumers = 8;
 inline constexpr std::size_t kConsumerSlots = kMaxLocalConsumers + 1;  // 出站桥独占最后一个启用的槽。
 // 非法端点哨兵值，用于标记未分配或无效的 producer/consumer id。
 inline constexpr std::uint32_t kInvalidEndpoint = std::numeric_limits<std::uint32_t>::max();
-inline constexpr std::uint64_t kDeadProcessStartToken = std::numeric_limits<std::uint64_t>::max();
-inline constexpr std::uint32_t kReady = 1;
-inline constexpr std::uint32_t kRetired = 2;
+using shm_detail::process_start_token;
+using shm_detail::is_registered_process_alive;
 
 /// @brief 具名 ring 的后端存储类型。
 /// @details PosixShm 使用 shm_open 共享内存；Hugetlbfs 使用挂载在 hugetlbfs 的普通文件，
@@ -121,11 +115,11 @@ struct alignas(kCacheLineGuard) NamedProducerSlot {
   std::uint64_t reservation_message_sequence = 0;  ///< producer 已预留消息数。
   std::byte hot_pad[kCacheLineGuard - 5 * sizeof(std::uint64_t)]{};  ///< 隔离发布热游标。
 
-  alignas(kCacheLineGuard) std::uint32_t producer_pid = 0;  ///< 当前 producer 槽所有者。
-  std::uint64_t producer_process_start = 0;                 ///< producer 进程启动标识。
-  std::uint32_t claim_active = 0;  ///< claim 正在更新 reservation 时置位。
-  std::byte
-      coordination_pad[kCacheLineGuard - (3 * sizeof(std::uint32_t) + sizeof(std::uint64_t))]{};
+  alignas(kCacheLineGuard) shm_detail::WriterSlot owner{};  ///< 带代次的原子发布槽所有权令牌与启动标识。
+  std::uint32_t claim_active = 0;       ///< claim 正在更新 reservation 时置位。
+  std::uint32_t recovery_required = 0;  ///< 写者死在临界区或留下未提交预留时置位。
+  std::byte coordination_pad[kCacheLineGuard - (sizeof(shm_detail::WriterSlot) +
+                                                2 * sizeof(std::uint32_t))]{};
   std::array<NamedConsumerCursorSlot, kConsumerSlots> consumers{};  ///< 各 consumer 游标。
 };
 
@@ -154,10 +148,12 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t schema_flags = 0;         ///< bit 0 表示绑定了固定消息 schema。
   std::uint8_t claim_fence_protocol = 0;  ///< claim 屏障协议（0=seq_cst，1=membarrier）。
   Profile profile = Profile::Throughput;
-  std::byte pad[2 * kCacheLineGuard - 106]{};  ///< 头部填充，隔离后续热字段。
+  std::byte header_pad[shm_detail::kIdentityOffset - 106]{};  ///< 对齐至统一身份偏移 128。
+  shm_detail::Identity identity{};  ///< 创建者身份、实例 ID、命名空间与后端摘要。
+  std::byte pad[2 * kCacheLineGuard - (shm_detail::kIdentityOffset + sizeof(shm_detail::Identity))]{};
 
   alignas(kCacheLineGuard) std::uint64_t global_sequence = 0;  ///< 全局单调序列号。
-  alignas(kCacheLineGuard) std::uint32_t producer_slots = 0;  ///< 已占用的发布槽位图。
+  alignas(kCacheLineGuard) std::uint32_t producer_slots = 0;  ///< 预留对齐字段（v18 由每槽 WriterSlot 表达）。
   alignas(kCacheLineGuard) std::uint32_t num_producers = 0;  ///< 预设 producer 总数。
   alignas(kCacheLineGuard) std::uint32_t num_consumers = 0;  ///< 启用的订阅槽总数，含出站桥。
   alignas(kCacheLineGuard) std::array<NamedConsumerSlot, kConsumerSlots> consumers{};
@@ -198,10 +194,10 @@ static_assert(offsetof(NamedProducerSlot, reservation_position) == 16);
 static_assert(offsetof(NamedProducerSlot, reservation_sequence) == 24);
 static_assert(offsetof(NamedProducerSlot, reservation_message_sequence) == 32);
 static_assert(offsetof(NamedProducerSlot, hot_pad) == 40);
-static_assert(offsetof(NamedProducerSlot, producer_pid) == 128);
-static_assert(offsetof(NamedProducerSlot, producer_process_start) == 136);
+static_assert(offsetof(NamedProducerSlot, owner) == 128);
 static_assert(offsetof(NamedProducerSlot, claim_active) == 144);
-static_assert(offsetof(NamedProducerSlot, coordination_pad) == 148);
+static_assert(offsetof(NamedProducerSlot, recovery_required) == 148);
+static_assert(offsetof(NamedProducerSlot, coordination_pad) == 152);
 static_assert(offsetof(NamedProducerSlot, consumers) == 256);
 
 static_assert(alignof(NamedControl) == 128);
@@ -224,7 +220,7 @@ static_assert(offsetof(NamedControl, schema_version) == 96);
 static_assert(offsetof(NamedControl, schema_flags) == 100);
 static_assert(offsetof(NamedControl, claim_fence_protocol) == 104);
 static_assert(offsetof(NamedControl, profile) == 105);
-static_assert(offsetof(NamedControl, pad) == 106);
+static_assert(offsetof(NamedControl, identity) == shm_detail::kIdentityOffset);
 static_assert(offsetof(NamedControl, global_sequence) == 256);
 static_assert(offsetof(NamedControl, producer_slots) == 384);
 static_assert(offsetof(NamedControl, num_producers) == 512);
@@ -234,11 +230,25 @@ static_assert(offsetof(NamedControl, consumer_sequences) == 1408);
 static_assert(offsetof(NamedControl, producers) == 2048);
 
 static_assert(kNamedMagic == 0x53414C43u);
-static_assert(kNamedVersion == 17);
+static_assert(kNamedVersion == 18);
 static_assert(kControlSize == 16'384);
 static_assert(kMaxProducers == 16);
 static_assert(kMaxLocalConsumers == 8);
 static_assert(kConsumerSlots == 9);
+
+constexpr shm_detail::Layout reliable_layout() noexcept {
+  return {
+      .family = shm_detail::Family::Reliable,
+      .magic = kNamedMagic,
+      .version = kNamedVersion,
+      .magic_size = sizeof(std::uint32_t),
+      .version_offset = offsetof(NamedControl, version),
+      .ready_offset = offsetof(NamedControl, ready),
+      .wait_word_offset = offsetof(NamedControl, wait_word),
+      .min_length = kControlSize,
+      .length = kControlSize,
+  };
+}
 
 template <Mode M>
 inline constexpr bool kSingleProducer = M == Mode::FifoSpsc || M == Mode::FifoSpmc;
@@ -267,87 +277,6 @@ bool valid_frame_budget(std::size_t capacity, std::uint64_t window, Profile prof
                         std::uint32_t payload_size) noexcept {
   return is_valid_publication_window(window, capacity, profile) &&
          frame::frame_len(payload_size) <= window;
-}
-
-/// @brief 读取指定进程启动标识，避免仅凭 PID 将复用后的新进程误认为旧订阅者。
-std::uint64_t process_start_token(std::uint32_t pid) noexcept {
-#if defined(__linux__)
-  char pid_text[16]{};
-  const auto conversion = std::to_chars(pid_text, pid_text + sizeof(pid_text) - 1, pid);
-  if (conversion.ec != std::errc{}) {
-    return 0;
-  }
-  char path[32] = "/proc/";
-  const std::size_t pid_length = static_cast<std::size_t>(conversion.ptr - pid_text);
-  std::memcpy(path + 6, pid_text, pid_length);
-  std::memcpy(path + 6 + pid_length, "/stat", 6);
-  const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
-    return 0;
-  }
-  char content[4096]{};
-  const ssize_t length = ::read(fd, content, sizeof(content) - 1);
-  static_cast<void>(::close(fd));
-  if (length <= 0) {
-    return 0;
-  }
-
-  char* field = std::strrchr(content, ')');
-  if (field == nullptr) {
-    return 0;
-  }
-  ++field;
-  while (*field == ' ') {
-    ++field;
-  }
-  if (*field == 'Z' || *field == 'X' || *field == 'x') {
-    return kDeadProcessStartToken;
-  }
-  for (int index = 3; index < 22; ++index) {
-    while (*field == ' ') {
-      ++field;
-    }
-    while (*field != '\0' && *field != ' ') {
-      ++field;
-    }
-  }
-  while (*field == ' ') {
-    ++field;
-  }
-  std::uint64_t token = 0;
-  const char* end = content + length;
-  const auto parsed = std::from_chars(field, end, token);
-  return parsed.ec == std::errc{} ? token : 0;
-#elif defined(__APPLE__)
-  proc_bsdinfo info{};
-  if (::proc_pidinfo(static_cast<int>(pid), PROC_PIDTBSDINFO, 0, &info, sizeof(info)) !=
-      static_cast<int>(sizeof(info))) {
-    return 0;
-  }
-  return static_cast<std::uint64_t>(info.pbi_start_tvsec) * 1'000'000u +
-         static_cast<std::uint64_t>(info.pbi_start_tvusec) + 1u;
-#else
-  static_cast<void>(pid);
-  return 0;
-#endif
-}
-
-/// @brief 校验 consumer 注册时的进程仍是当前占用该 PID 的同一进程。
-bool is_registered_process_alive(std::uint32_t pid, std::uint64_t start_token) noexcept {
-  if (pid == 0) {
-    return false;
-  }
-  const std::uint64_t current_token = process_start_token(pid);
-  if (current_token == kDeadProcessStartToken) {
-    return false;
-  }
-  if (start_token != 0 && current_token != 0) {
-    return current_token == start_token;
-  }
-  if (::kill(static_cast<pid_t>(pid), 0) == 0) {
-    return true;
-  }
-  return errno == EPERM;
 }
 
 /// @brief 校验 ring 容量合法性：非 0、2 的幂、不超过 size_t 一半、且对齐到系统页大小。
@@ -390,28 +319,6 @@ bool is_valid_huge_capacity(std::size_t capacity, HugePage huge) noexcept {
   return huge == HugePage::None || (page_size != 0 && capacity % page_size == 0);
 }
 
-/// @brief 构造控制段的 POSIX 共享内存名称（/salias-<name>-ctl）。
-std::string control_shm_name(std::string_view name) {
-  return "/salias-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-c";
-}
-
-/// @brief 构造某 producer 的 ring 的 POSIX 共享内存名称（/salias-<name>-ring-<id>）。
-std::string ring_shm_name(std::string_view name, std::uint32_t producer_id) {
-  return "/salias-" + shm_detail::encode_hex16(shm_detail::name_hash(name)) + "-r-" +
-         std::to_string(producer_id);
-}
-
-/// @brief 构造某 producer 的 ring 在 hugetlbfs 文件系统中的公开名（不含目录）。
-std::string ring_public_name(std::string_view name, std::uint32_t producer_id) {
-  return std::string(name) + "-producer-" + std::to_string(producer_id);
-}
-
-/// @brief 根据公开名构造 ring 在 hugetlbfs 中的完整路径。
-std::string huge_ring_path(std::string_view name) {
-  auto directory = shm_detail::hugetlbfs_dir();
-  return shm_detail::join_dir(std::move(directory), "salias-" + std::string(name) + "-ring");
-}
-
 /// @brief 依据 HugePage 规格正向构造 NamedRingSpec，用于 create 端。
 NamedRingSpec named_ring_spec_for(HugePage huge) noexcept {
   return huge == HugePage::None
@@ -427,111 +334,6 @@ NamedRingSpec named_ring_spec_for(HugePage huge) noexcept {
 std::optional<NamedRingSpec> named_ring_spec_from_flags(std::uint32_t flags) noexcept {
   return shm_detail::decode_huge_flags(flags).transform(named_ring_spec_for);
 }
-
-/// @brief 返回某 ring 在清理时使用的名称：hugetlbfs 用文件路径，PosixShm 用 shm 名称。
-std::string ring_cleanup_name(std::string_view public_name, const std::string& shm_name,
-                              NamedRingSpec spec) {
-  return spec.backend == NamedRingBackend::Hugetlbfs ? huge_ring_path(public_name) : shm_name;
-}
-
-/// @brief RAII 封装控制段的 mmap 映射与文件描述符生命周期。
-/// @details 持有 mmap 基址、长度与 fd，析构时自动 munmap 并 close；仅 move 语义，
-/// 禁止拷贝以避免双重释放。映射为 MAP_SHARED|MAP_POPULATE，跨进程可见且预填充页表。
-class ControlMapping {
- public:
-  /// @brief 创建并以创建者身份映射控制段（O_CREAT|O_EXCL）。
-  /// @param name shm 名称。
-  /// @retval ControlMapping 成功。
-  /// @retval Error::PlatformFail 创建或映射失败。
-  static Result<ControlMapping> create(const std::string& name) noexcept {
-    const int fd = shm_detail::create_sized_shm(name, kControlSize);
-    if (fd < 0) {
-      return salias::detail::unexpected(Error::PlatformFail);
-    }
-    auto result = map_fd(fd);
-    if (!result) static_cast<void>(::shm_unlink(name.c_str()));
-    return result;
-  }
-
-  /// @brief 以连接者身份打开并映射已存在的控制段。
-  /// @param name shm 名称。
-  /// @retval ControlMapping 成功。
-  /// @retval Error::NotFound 段不存在或尚未完成定长初始化。
-  /// @retval Error::PlatformFail 段状态无法查询。
-  /// @note 创建端会先 shm_open 再 ftruncate；连接端必须等文件达到 kControlSize 后再 mmap，
-  /// 否则零长映射上的原子读取会触发 SIGBUS。
-  static Result<ControlMapping> open(const std::string& name) noexcept {
-    const int fd = ::shm_open(name.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
-    if (fd < 0) {
-      return salias::detail::unexpected(Error::NotFound);
-    }
-    struct stat status {};
-    if (::fstat(fd, &status) != 0) {
-      shm_detail::close_if_open(fd);
-      return salias::detail::unexpected(Error::PlatformFail);
-    }
-    if (status.st_size != static_cast<off_t>(kControlSize)) {
-      shm_detail::close_if_open(fd);
-      return salias::detail::unexpected(Error::NotFound);
-    }
-    return map_fd(fd);
-  }
-
-  ControlMapping() noexcept = default;
-  ControlMapping(ControlMapping&& other) noexcept
-      : base_(std::exchange(other.base_, nullptr)),
-        len_(std::exchange(other.len_, 0)),
-        fd_(std::exchange(other.fd_, -1)) {}
-  ControlMapping& operator=(ControlMapping&& other) noexcept {
-    if (this != &other) {
-      reset();
-      base_ = std::exchange(other.base_, nullptr);
-      len_ = std::exchange(other.len_, 0);
-      fd_ = std::exchange(other.fd_, -1);
-    }
-    return *this;
-  }
-  ControlMapping(const ControlMapping&) = delete;
-  ControlMapping& operator=(const ControlMapping&) = delete;
-  ~ControlMapping() noexcept { reset(); }
-
-  /// @brief 返回映射为控制段布局的可写指针。
-  NamedControl* control() noexcept { return reinterpret_cast<NamedControl*>(base_); }
-  /// @brief 返回映射为控制段布局的只读指针。
-  const NamedControl* control() const noexcept {
-    return reinterpret_cast<const NamedControl*>(base_);
-  }
-
- private:
-  /// @brief 将已打开的 fd 以 MAP_SHARED|MAP_POPULATE 映射，失败时关闭 fd。
-  static Result<ControlMapping> map_fd(int fd) noexcept {
-    void* mapped = ::mmap(nullptr, kControlSize, PROT_READ | PROT_WRITE,
-                          shm_detail::populate_mmap_flags(), fd, 0);
-    if (mapped == MAP_FAILED) {
-      shm_detail::close_if_open(fd);
-      return salias::detail::unexpected(Error::PlatformFail);
-    }
-    return ControlMapping(static_cast<std::byte*>(mapped), kControlSize, fd);
-  }
-
-  ControlMapping(std::byte* base, std::size_t len, int fd) noexcept
-      : base_(base), len_(len), fd_(fd) {}
-
-  /// @brief 释放映射与 fd，置空成员，可重复调用（幂等）。
-  void reset() noexcept {
-    if (base_ != nullptr) {
-      static_cast<void>(::munmap(base_, len_));
-    }
-    shm_detail::close_if_open(fd_);
-    base_ = nullptr;
-    len_ = 0;
-    fd_ = -1;
-  }
-
-  std::byte* base_ = nullptr;  ///< mmap 基址，nullptr 表示未映射。
-  std::size_t len_ = 0;        ///< 映射长度。
-  int fd_ = -1;                ///< 文件描述符，-1 表示无效。
-};
 
 /// @brief 将 通道层错误映射为公共 API 层 Error。
 Error map_publish_error(channel::PublishError error) noexcept {
@@ -587,67 +389,6 @@ Result<ring::MagicRing> map_ring_from_fd(int fd, std::size_t capacity, HugePage 
   return std::move(ring).value();
 }
 
-/// 创建失败时只回收本次独占创建的名称。路径在创建前准备好，回滚不分配内存。
-Result<ring::MagicRing> create_named_ring(const std::string& path, std::size_t capacity,
-                                         NamedRingSpec spec) noexcept {
-  const bool huge = spec.backend == NamedRingBackend::Hugetlbfs;
-  const int fd = huge ? shm_detail::create_sized_file(path, capacity)
-                      : shm_detail::create_sized_shm(path, capacity);
-  if (fd < 0) return salias::detail::unexpected(Error::PlatformFail);
-  auto ring = map_ring_from_fd(fd, capacity, spec.huge);
-  if (!ring) shm_detail::unlink_by_backend(path, huge);
-  return ring;
-}
-
-/// @brief 以连接者身份打开已存在的某 producer ring 并映射。
-/// @param public_name hugetlbfs 公开名。
-/// @param shm_name PosixShm 名称。
-/// @param capacity ring 容量。
-/// @param spec 后端与 huge page 规格。
-/// @retval MagicRing 成功。
-/// @retval Error::NotFound 段不存在。
-Result<ring::MagicRing> open_named_ring(std::string_view public_name, const std::string& shm_name,
-                                        std::size_t capacity, NamedRingSpec spec) {
-  const int fd = spec.backend == NamedRingBackend::Hugetlbfs
-                     ? ::open(huge_ring_path(public_name).c_str(), O_RDWR | O_CLOEXEC)
-                     : ::shm_open(shm_name.c_str(), O_RDWR | shm_detail::kShmCloseOnExec, 0600);
-  if (fd < 0) {
-    return salias::detail::unexpected(Error::NotFound);
-  }
-  return map_ring_from_fd(fd, capacity, spec.huge);
-}
-
-/// @brief 连接端阻塞等待控制段就绪：先轮询 shm_open 成功，再轮询 ready==1。
-/// @param name 控制段 shm 名称。
-/// @retval ControlMapping 就绪后的映射。
-/// @retval Error::NotFound 超时仍未就绪。
-/// @note ready 以 acquire 内存序读取，与创建端 release 写入配对，保证可见性。
-Result<ControlMapping> open_control_when_ready(const std::string& name) {
-  Error open_error = Error::NotFound;
-  for (int attempt = 0; attempt < 100000; ++attempt) {
-    auto opened = ControlMapping::open(name);
-    if (opened) {
-      auto mapping = std::move(opened).value();
-      NamedControl* control = mapping.control();
-      for (int ready_attempt = 0; ready_attempt < 100000; ++ready_attempt) {
-        const auto status = std::atomic_ref(control->ready).load(std::memory_order_acquire);
-        if (status == kRetired) return salias::detail::unexpected(Error::NotFound);
-        if (status == kReady) {
-          return mapping;
-        }
-        std::this_thread::yield();
-      }
-      return salias::detail::unexpected(Error::NotFound);
-    }
-    open_error = opened.error();
-    if (open_error != Error::NotFound) {
-      return salias::detail::unexpected(open_error);
-    }
-    std::this_thread::yield();
-  }
-  return salias::detail::unexpected(open_error);
-}
-
 /// @brief 按 Mode 选定底层 SharedHybridMpscChannel 的 ordering 类型的别名。
 template <Mode M>
 using SharedChannel =
@@ -656,9 +397,11 @@ using SharedChannel =
 
 /// @brief 从控制段提取 channel 级共享状态（全局序列号、consumer sequences 等）。
 /// @param control 控制段引用。
+/// @param segment 生命周期管理器指针（用于在阻塞空等时低频复查创建者存活）。
 /// @return 填充好的 SharedControl，字段指针指向控制段内对应槽位。
 template <Mode M>
-typename SharedChannel<M>::SharedControl make_shared_control(NamedControl& control) {
+typename SharedChannel<M>::SharedControl make_shared_control(
+    NamedControl& control, const shm_detail::NamedSegment* segment) {
   typename SharedChannel<M>::SharedControl shared{};
   shared.global_seq = &control.global_sequence;
   shared.wait_word = &control.wait_word;
@@ -671,7 +414,13 @@ typename SharedChannel<M>::SharedControl make_shared_control(NamedControl& contr
           : platform::fence::ClaimFenceProtocol::kSeqCst;
   shared.num_producers = &control.num_producers;
   shared.num_consumers = &control.num_consumers;
-  shared.is_process_alive = is_registered_process_alive;
+  shared.pid_namespace = control.identity.pid_namespace;
+  shared.is_process_alive_in_ns = is_registered_process_alive;
+  shared.ready_word = &control.ready;
+  shared.creator_context = segment;
+  shared.is_creator_alive = [](const void* ctx) noexcept {
+    return ctx != nullptr && static_cast<const shm_detail::NamedSegment*>(ctx)->creator_alive();
+  };
   shared.publication_window = control.publication_window;
   shared.publish_in_header = control.profile == Profile::LowLatency;
   shared.publication_window_messages = control.publication_window_messages;
@@ -701,8 +450,8 @@ std::vector<typename SharedChannel<M>::ProducerSharedState> make_producer_states
     state.reservation_message_sequence =
         &control.producers[producer_id].reservation_message_sequence;
     state.claim_active = &control.producers[producer_id].claim_active;
-    state.producer_pid = &control.producers[producer_id].producer_pid;
-    state.producer_process_start = &control.producers[producer_id].producer_process_start;
+    state.owner = &control.producers[producer_id].owner;
+    state.recovery_required = &control.producers[producer_id].recovery_required;
     if constexpr (M != Mode::FifoSpsc) state.consumers.resize(control.num_consumers);
     for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
       auto& cursor = control.producers[producer_id].consumers[consumer_id];
@@ -776,46 +525,20 @@ class NamedChannelState {
     std::uint64_t token_ = 0;
   };
 
-  /// @brief 构造完整状态。
-  /// @param control 控制段映射。
-  /// @param channel 底层 channel 引擎。
-  /// @param control_name 控制段 shm 名称。
-  /// @param ring_names 各 ring 的清理用名称。
-  /// @param owns_names 是否为创建者（析构时清理共享段）。
-  /// @param hugetlbfs ring 是否走 hugetlbfs 后端。
-  NamedChannelState(ControlMapping control, SharedChannel<M> channel, std::string control_name,
-                    std::vector<std::string> ring_names, bool owns_names, bool hugetlbfs) noexcept
-      : control_(std::move(control)),
-        channel_(std::move(channel)),
-        control_name_(std::move(control_name)),
-        ring_names_(std::move(ring_names)),
-        owner_pid_(owns_names ? ::getpid() : 0),
-        hugetlbfs_(hugetlbfs) {}
+  struct ProducerLease {
+    std::uint32_t id = kInvalidEndpoint;
+    std::uint64_t token = 0;
+  };
 
-  NamedChannelState(NamedChannelState&& other) noexcept
-      : control_(std::move(other.control_)),
-        channel_(std::move(other.channel_)),
-        control_name_(std::move(other.control_name_)),
-        ring_names_(std::move(other.ring_names_)),
-        owner_pid_(std::exchange(other.owner_pid_, 0)),
-        hugetlbfs_(other.hugetlbfs_) {}
+  NamedChannelState(std::unique_ptr<shm_detail::NamedSegment> segment,
+                    SharedChannel<M> channel) noexcept
+      : segment_(std::move(segment)), channel_(std::move(channel)) {}
 
-  NamedChannelState& operator=(NamedChannelState&& other) noexcept {
-    if (this != &other) {
-      cleanup();
-      control_ = std::move(other.control_);
-      channel_ = std::move(other.channel_);
-      control_name_ = std::move(other.control_name_);
-      ring_names_ = std::move(other.ring_names_);
-      owner_pid_ = std::exchange(other.owner_pid_, 0);
-      hugetlbfs_ = other.hugetlbfs_;
-    }
-    return *this;
-  }
-
+  NamedChannelState(NamedChannelState&& other) noexcept = default;
+  NamedChannelState& operator=(NamedChannelState&& other) noexcept = default;
   NamedChannelState(const NamedChannelState&) = delete;
   NamedChannelState& operator=(const NamedChannelState&) = delete;
-  ~NamedChannelState() noexcept { cleanup(); }
+  ~NamedChannelState() noexcept = default;
 
   /// @brief 获取指定 producer 的发送端句柄。
   auto tx(std::uint32_t producer_id) noexcept { return channel_.tx(producer_id); }
@@ -826,7 +549,7 @@ class NamedChannelState {
 
   /// @brief 统计注册槽位中仍由原进程持有的订阅者数量。
   std::uint32_t connected_consumer_count() noexcept {
-    NamedControl* control = control_.control();
+    NamedControl* control = control_ptr();
     if (control == nullptr) {
       return 0;
     }
@@ -841,7 +564,7 @@ class NamedChannelState {
       const auto pid = std::atomic_ref<std::uint32_t>(slot.pid).load(std::memory_order_relaxed);
       const auto start_token =
           std::atomic_ref<std::uint64_t>(slot.process_start).load(std::memory_order_relaxed);
-      if (is_registered_process_alive(pid, start_token)) {
+      if (is_registered_process_alive(pid, start_token, control->identity.pid_namespace)) {
         ++connected;
       }
     }
@@ -849,46 +572,79 @@ class NamedChannelState {
   }
 
   std::size_t capacity() const noexcept {
-    const NamedControl* control = control_.control();
+    const NamedControl* control = control_ptr();
     return control == nullptr ? 0 : static_cast<std::size_t>(control->capacity);
   }
 
-  Profile profile() const noexcept { return control_.control()->profile; }
+  Profile profile() const noexcept { return control_ptr()->profile; }
 
   std::size_t publication_window() const noexcept {
-    return static_cast<std::size_t>(control_.control()->publication_window);
+    return static_cast<std::size_t>(control_ptr()->publication_window);
   }
 
-  /// 通过共享位图取得第一个空闲发布槽，与上一个所有者的 release 配对。
-  std::optional<std::uint32_t> acquire_producer_id() noexcept {
-    NamedControl* control = control_.control();
-    auto slots = std::atomic_ref(control->producer_slots);
-    const auto mask = (1u << control->num_producers) - 1;
-    auto busy = slots.load(std::memory_order_relaxed);
-    while (const auto available = ~busy & mask) {
-      const auto id = std::countr_zero(available);
-      if (slots.compare_exchange_weak(busy, busy | (1u << id), std::memory_order_acq_rel,
-                                      std::memory_order_relaxed)) {
-        auto& producer = control->producers[id];
-        const auto pid = static_cast<std::uint32_t>(::getpid());
-        std::atomic_ref(producer.producer_pid).store(pid, std::memory_order_relaxed);
-        std::atomic_ref(producer.producer_process_start)
-            .store(process_start_token(pid), std::memory_order_release);
-        return id;
-      }
+  bool alive() const noexcept { return segment_ != nullptr && segment_->alive(); }
+  bool ready() const noexcept { return segment_ != nullptr && segment_->ready(); }
+
+  /// FIFO 逐槽分配。Ordered 先确认所有环没有全序缺口，再分配发布槽。
+  Result<ProducerLease> acquire_producer() noexcept {
+    NamedControl* control = control_ptr();
+    if (control == nullptr) {
+      return salias::detail::unexpected(Error::BadConfig);
     }
-    return std::nullopt;
+    const std::uint64_t pid_ns = control->identity.pid_namespace;
+    const std::uint64_t self_ns = shm_detail::current_pid_namespace();
+    if (self_ns == 0 || pid_ns == 0 || pid_ns != self_ns) {
+      return salias::detail::unexpected(Error::RecoveryRequired);
+    }
+
+    constexpr bool ordered = kOrdering<M> == channel::Order::Ordered;
+    bool needs_cold_scan = false;
+    bool saw_recovery = false;
+    for (std::uint32_t id = 0; id < control->num_producers; ++id) {
+      auto& producer = control->producers[id];
+      if (std::atomic_ref(producer.recovery_required).load(std::memory_order_acquire) != 0) {
+        if constexpr (ordered) return salias::detail::unexpected(Error::RecoveryRequired);
+        saw_recovery = true;
+        continue;
+      }
+      if constexpr (!ordered) {
+        if (auto active = producer.owner.try_acquire_clean(pid_ns)) {
+          return ProducerLease{.id = id, .token = *active};
+        }
+      }
+      if (producer.owner.needs_recovery_scan(pid_ns)) needs_cold_scan = true;
+    }
+
+    if (needs_cold_scan) return acquire_after_barrier(*control);
+    if constexpr (ordered) return acquire_clean_ordered(*control);
+    return salias::detail::unexpected(saw_recovery ? Error::RecoveryRequired
+                                                   : Error::NoPublisherSlots);
   }
 
-  void release_producer(std::uint32_t id) noexcept {
-    std::atomic_ref(control_.control()->producer_slots)
-        .fetch_and(~(1u << id), std::memory_order_release);
+  void release_producer(std::uint32_t id, std::uint64_t token) noexcept {
+    NamedControl* control = control_ptr();
+    if (control != nullptr && id < control->num_producers) {
+      control->producers[id].owner.release(token, false);
+    }
+  }
+
+  void mark_producer_recovery_required(std::uint32_t id) noexcept {
+    NamedControl* control = control_ptr();
+    if (control != nullptr && id < control->num_producers) {
+      std::atomic_ref(control->producers[id].recovery_required)
+          .store(1, std::memory_order_release);
+    }
   }
 
   Result<ConsumerRegistration> acquire_consumer(bool egress) noexcept {
-    NamedControl* control = control_.control();
+    NamedControl* control = control_ptr();
     if (control == nullptr) {
       return salias::detail::unexpected(Error::BadConfig);
+    }
+    const std::uint64_t pid_ns = control->identity.pid_namespace;
+    const std::uint64_t self_ns = shm_detail::current_pid_namespace();
+    if (self_ns == 0 || pid_ns == 0 || pid_ns != self_ns) {
+      return salias::detail::unexpected(Error::RecoveryRequired);
     }
     auto gate = acquire_registration_gate(*control);
     if (!gate) {
@@ -898,7 +654,7 @@ class NamedChannelState {
     if (!enter_registration_barrier(*control)) {
       return salias::detail::unexpected(Error::PlatformFail);
     }
-    wait_for_claims(*control);
+    wait_for_claims();
 
     const auto pid = static_cast<std::uint32_t>(::getpid());
     const auto start = process_start_token(pid);
@@ -914,7 +670,7 @@ class NamedChannelState {
         const auto owner_pid = channel::consumer_registration::process_id(observed);
         const auto owner_start =
             std::atomic_ref<std::uint64_t>(slot.process_start).load(std::memory_order_relaxed);
-        if (is_registered_process_alive(owner_pid, owner_start)) {
+        if (is_registered_process_alive(owner_pid, owner_start, pid_ns)) {
           continue;
         }
         const auto generation = channel::consumer_registration::generation(observed);
@@ -1010,30 +766,42 @@ class NamedChannelState {
   };
 
   static Result<std::uint64_t> acquire_registration_gate(NamedControl& control) noexcept {
+    static std::atomic<std::uint64_t> next_generation{1};
+    std::uint64_t gen =
+        next_generation.fetch_add(1, std::memory_order_relaxed) &
+        channel::consumer_registration::kGenerationMask;
+    if (gen == 0) {
+      gen = next_generation.fetch_add(1, std::memory_order_relaxed) &
+            channel::consumer_registration::kGenerationMask;
+      if (gen == 0) gen = 1;
+    }
     const auto pid = static_cast<std::uint32_t>(::getpid());
+    const auto pid_ns = control.identity.pid_namespace;
     const auto preparing = channel::consumer_registration::make_token(
-        0, pid, channel::consumer_registration::kPreparing);
-    const auto active =
-        channel::consumer_registration::make_token(0, pid, channel::consumer_registration::kActive);
+        gen, pid, channel::consumer_registration::kPreparing);
+    const auto active = channel::consumer_registration::make_token(
+        gen, pid, channel::consumer_registration::kActive);
     auto gate = std::atomic_ref<std::uint64_t>(control.registration_gate);
+    auto start_ref = std::atomic_ref<std::uint64_t>(control.registration_gate_process_start);
     for (;;) {
       std::uint64_t expected = 0;
       if (gate.compare_exchange_weak(expected, preparing, std::memory_order_seq_cst,
                                      std::memory_order_acquire)) {
-        std::atomic_ref<std::uint64_t>(control.registration_gate_process_start)
-            .store(process_start_token(pid), std::memory_order_relaxed);
+        start_ref.store(process_start_token(pid), std::memory_order_release);
         gate.store(active, std::memory_order_seq_cst);
         return active;
       }
 
       const auto owner_pid = channel::consumer_registration::process_id(expected);
       const auto phase = expected & channel::consumer_registration::kPhaseMask;
-      const auto owner_start =
-          phase == channel::consumer_registration::kPreparing
-              ? 0
-              : std::atomic_ref<std::uint64_t>(control.registration_gate_process_start)
-                    .load(std::memory_order_relaxed);
-      if (!is_registered_process_alive(owner_pid, owner_start)) {
+      std::uint64_t owner_start = 0;
+      if (phase != channel::consumer_registration::kPreparing) {
+        owner_start = start_ref.load(std::memory_order_acquire);
+        if (gate.load(std::memory_order_acquire) != expected) {
+          continue;
+        }
+      }
+      if (!is_registered_process_alive(owner_pid, owner_start, pid_ns)) {
         static_cast<void>(gate.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
                                                        std::memory_order_relaxed));
         continue;
@@ -1058,28 +826,81 @@ class NamedChannelState {
     return platform::fence::heavy_fence();
   }
 
-  static void wait_for_claims(NamedControl& control) noexcept {
-    for (std::uint32_t producer_id = 0; producer_id < control.num_producers; ++producer_id) {
-      auto& producer = control.producers[producer_id];
-      auto active = std::atomic_ref<std::uint32_t>(producer.claim_active);
-      for (;;) {
-        const auto token = active.load(std::memory_order_seq_cst);
-        if (token == 0) {
-          break;
-        }
-        const auto producer_pid = static_cast<std::uint32_t>(
-            std::atomic_ref<std::uint32_t>(producer.producer_pid).load(std::memory_order_relaxed));
-        const auto producer_start = std::atomic_ref<std::uint64_t>(producer.producer_process_start)
-                                        .load(std::memory_order_relaxed);
-        if (!is_registered_process_alive(producer_pid, producer_start)) {
-          auto stale = token;
-          static_cast<void>(active.compare_exchange_strong(stale, 0, std::memory_order_acq_rel,
-                                                           std::memory_order_relaxed));
-          continue;
-        }
-        std::this_thread::yield();
+  void wait_for_claims() const noexcept {
+    while (!channel_.try_quiesce_claims()) std::this_thread::yield();
+  }
+
+  static Result<ProducerLease> acquire_clean_ordered(NamedControl& control) noexcept {
+    for (std::uint32_t id = 0; id < control.num_producers; ++id) {
+      auto& owner = control.producers[id].owner;
+      if (auto active = owner.try_acquire_clean(control.identity.pid_namespace)) {
+        return ProducerLease{.id = id, .token = *active};
       }
     }
+    return salias::detail::unexpected(Error::NoPublisherSlots);
+  }
+
+  static bool can_resume_producer(NamedProducerSlot& producer) noexcept {
+    if (std::atomic_ref(producer.recovery_required).load(std::memory_order_acquire)) return false;
+    if (std::atomic_ref(producer.claim_active).load(std::memory_order_acquire)) return false;
+    const auto reserved =
+        std::atomic_ref(producer.reservation_position).load(std::memory_order_acquire);
+    const auto visible =
+        std::atomic_ref(producer.visible_producer_pos).load(std::memory_order_acquire);
+    if (reserved != visible) return false;
+    if constexpr (kOrdering<M> == channel::Order::Fifo) {
+      const auto local = std::atomic_ref(producer.local_sequence).load(std::memory_order_acquire);
+      return local == std::atomic_ref(producer.reservation_sequence).load(std::memory_order_acquire);
+    }
+    return true;
+  }
+
+  Result<ProducerLease> acquire_after_barrier(NamedControl& control) noexcept {
+    auto gate = acquire_registration_gate(control);
+    if (!gate) return salias::detail::unexpected(gate.error());
+    RegistrationGateGuard gate_guard(&control, *gate);
+    if (!enter_registration_barrier(control)) {
+      return salias::detail::unexpected(Error::PlatformFail);
+    }
+    wait_for_claims();
+
+    constexpr bool ordered = kOrdering<M> == channel::Order::Ordered;
+    const auto pid_ns = control.identity.pid_namespace;
+    bool saw_recovery = false;
+    for (std::uint32_t id = 0; id < control.num_producers; ++id) {
+      auto& producer = control.producers[id];
+      auto recovery = std::atomic_ref(producer.recovery_required);
+      if (recovery.load(std::memory_order_acquire)) {
+        if constexpr (ordered) return salias::detail::unexpected(Error::RecoveryRequired);
+        saw_recovery = true;
+        continue;
+      }
+      if constexpr (ordered) {
+        if (!producer.owner.needs_recovery_scan(pid_ns)) continue;
+      }
+      auto claimed = producer.owner.acquire(pid_ns);
+      if (!claimed) {
+        if (claimed.error() == Error::NoPublisherSlots) continue;
+        if constexpr (ordered) return salias::detail::unexpected(claimed.error());
+        saw_recovery = true;
+        continue;
+      }
+      if (claimed->takeover && !can_resume_producer(producer)) {
+        recovery.store(1, std::memory_order_release);
+        producer.owner.release(claimed->token, true);
+        if constexpr (ordered) return salias::detail::unexpected(Error::RecoveryRequired);
+        saw_recovery = true;
+        continue;
+      }
+      if constexpr (!ordered) {
+        return ProducerLease{.id = id, .token = producer.owner.activate(claimed->token)};
+      }
+      // 已验证的空闲槽可以归还，后面的死亡写者仍可能留下未提交预留。
+      producer.owner.release(claimed->token);
+    }
+    if constexpr (ordered) return acquire_clean_ordered(control);
+    return salias::detail::unexpected(saw_recovery ? Error::RecoveryRequired
+                                                   : Error::NoPublisherSlots);
   }
 
   static void clear_consumer_cursors(NamedControl& control, std::uint32_t consumer_id,
@@ -1097,7 +918,7 @@ class NamedChannelState {
   }
 
   void release_consumer(std::uint32_t consumer_id, std::uint64_t token) noexcept {
-    NamedControl* control = control_.control();
+    NamedControl* control = control_ptr();
     if (control == nullptr || consumer_id >= control->num_consumers ||
         (token & channel::consumer_registration::kPhaseMask) !=
             channel::consumer_registration::kActive) {
@@ -1113,7 +934,7 @@ class NamedChannelState {
       // 保持注册原样（消费者继续有效）比在缺失屏障时读写游标安全。
       return;
     }
-    wait_for_claims(*control);
+    wait_for_claims();
 
     auto& slot = control->consumers[consumer_id];
     auto state = std::atomic_ref<std::uint64_t>(slot.state);
@@ -1139,33 +960,19 @@ class NamedChannelState {
                 std::memory_order_release);
   }
 
-  /// @brief 创建者析构时清理全部共享段（控制段 + 各 ring），连接者不清理。
-  void cleanup() noexcept {
-    if (owner_pid_ == 0 || owner_pid_ != ::getpid()) {
-      return;
-    }
-    std::atomic_ref(control_.control()->ready).store(kRetired, std::memory_order_release);
-    for (const auto& ring_name : ring_names_) {
-      shm_detail::unlink_by_backend(ring_name, hugetlbfs_);
-    }
-    static_cast<void>(::shm_unlink(control_name_.c_str()));
-    owner_pid_ = 0;
+  NamedControl* control_ptr() noexcept {
+    return segment_ == nullptr ? nullptr : reinterpret_cast<NamedControl*>(segment_->base());
+  }
+  const NamedControl* control_ptr() const noexcept {
+    return segment_ == nullptr ? nullptr : reinterpret_cast<const NamedControl*>(segment_->base());
   }
 
-  ControlMapping control_;
+  // segment_ 必须先于 channel_ 声明，确保析构时先销毁引用控制段的 channel_ 再解除映射。
+  std::unique_ptr<shm_detail::NamedSegment> segment_;
   SharedChannel<M> channel_;
-  std::string control_name_;
-  std::vector<std::string> ring_names_;
-  pid_t owner_pid_ = 0;
-  bool hugetlbfs_ = false;
 };
 
 /// @brief 创建者建立具名 channel：校验配置→建控制段与各 producer ring→写元数据→发布 ready。
-/// @param config channel 配置。
-/// @retval NamedChannelState 创建成功（owns_names=true）。
-/// @retval Error::BadConfig 配置非法。
-/// @retval Error::PlatformFail 共享段创建/映射失败。
-/// @note 任意 ring 创建失败时回滚已建段；最后以 release 内存序写 ready=1 唤醒连接端。
 template <Mode M>
 Result<NamedChannelState<M>> create_named_state(const Config& config,
                                                 detail::SchemaDescriptor schema, bool egress) {
@@ -1174,7 +981,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
   // Ordered 共用全局序号，其他环可同时领先。FIFO 仅需对比本环的序号。
   const std::uint32_t sequence_domains =
       kOrdering<M> == channel::Order::Ordered ? config.num_producers : 1;
-  if (!shm_detail::valid_name(config.name) ||
+  if (!shm_detail::valid_name(config.name) || !shm_detail::valid_shm_options(config.shm_options) ||
       !is_valid_ring_capacity(capacity) || config.num_producers == 0 ||
       config.num_producers > kMaxProducers || config.num_consumers == 0 ||
       config.num_consumers > kMaxLocalConsumers || (!kFanout<M> && config.num_consumers != 1) ||
@@ -1191,44 +998,31 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
   }
 #endif
 
-  std::string control_name = control_shm_name(config.name);
-  const NamedRingSpec ring_spec = named_ring_spec_for(config.huge);
-  auto control_mapping = ControlMapping::create(control_name);
-  if (!control_mapping) {
-    return salias::detail::unexpected(control_mapping.error());
+  auto segment = shm_detail::NamedSegment::create(
+      config.name, reliable_layout(), config.shm_options, config.huge, config.num_producers, false);
+  if (!segment) {
+    return salias::detail::unexpected(segment.error());
   }
 
-  std::vector<ring::MagicRing> rings;
-  std::vector<std::string> cleanup_names;
-  auto cleanup_created_names = [&]() noexcept {
-    for (const auto& cleanup_name : cleanup_names) {
-      shm_detail::unlink_by_backend(cleanup_name, ring_spec.backend == NamedRingBackend::Hugetlbfs);
-    }
-    static_cast<void>(::shm_unlink(control_name.c_str()));
-  };
-
   try {
+    std::vector<ring::MagicRing> rings;
     rings.reserve(config.num_producers);
-    cleanup_names.reserve(config.num_producers);
-    // 逐个创建 per-producer ring；任一失败则回滚已创建的 ring 与控制段。
+    // 逐个创建 per-producer ring；任一失败由 segment 析构自动回滚本次独占创建的段。
     for (std::uint32_t producer_id = 0; producer_id < config.num_producers; ++producer_id) {
-      const std::string shm_name = ring_shm_name(config.name, producer_id);
-      const std::string public_name = ring_public_name(config.name, producer_id);
-      std::string cleanup_name = ring_cleanup_name(public_name, shm_name, ring_spec);
-      auto ring = create_named_ring(cleanup_name, capacity, ring_spec);
+      auto fd = (*segment)->create_data_fd(producer_id, capacity);
+      if (!fd) {
+        return salias::detail::unexpected(fd.error());
+      }
+      auto ring = map_ring_from_fd(*fd, capacity, config.huge);
       if (!ring) {
-        cleanup_created_names();
         return salias::detail::unexpected(ring.error());
       }
-      cleanup_names.push_back(std::move(cleanup_name));
       rings.push_back(std::move(ring).value());
     }
 
-    // 新建段已由系统零填充。不要非原子覆盖正在被连接进程轮询的 ready。
-    auto* control = ::new (control_mapping->control()) NamedControl;
-    // 写入 channel 元数据；随后以 release 写 ready，对连接端形成发布屏障。
-    control->magic = kNamedMagic;
-    control->version = kNamedVersion;
+    // NamedSegment::create 已写入 magic、version、identity 并发布 kStageInitializing，
+    // 其余字节已由系统零填充，此处直接写入通道元数据而不覆盖正在轮询的 ready 与 identity。
+    auto* control = reinterpret_cast<NamedControl*>((*segment)->base());
     control->mode = static_cast<std::uint32_t>(M);
     control->flags = shm_detail::encode_huge_flags(config.huge);
     control->capacity = capacity;
@@ -1250,37 +1044,26 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
         static_cast<std::uint8_t>(platform::fence::select_channel_protocol());
 
     SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
-                             make_shared_control<M>(*control));
-    // release 写 ready=1：与 open_control_when_ready 的 acquire 读配对，保证元数据可见。
-    std::atomic_ref(control->ready).store(kReady, std::memory_order_release);
-    return NamedChannelState<M>(std::move(control_mapping).value(), std::move(channel),
-                                std::move(control_name), std::move(cleanup_names), true,
-                                ring_spec.backend == NamedRingBackend::Hugetlbfs);
+                             make_shared_control<M>(*control, segment->get()));
+    (*segment)->publish_ready();
+    return NamedChannelState<M>(std::move(*segment), std::move(channel));
   } catch (const std::bad_alloc&) {
-    cleanup_created_names();
     return salias::detail::unexpected(Error::OutOfMemory);
   }
 }
 
 /// @brief 以连接者身份挂载已存在的具名 channel：等待 ready→校验元数据→打开各 ring。
-/// @param name channel 名称。
-/// @retval NamedChannelState 连接成功（owns_names=false，不清理共享段）。
-/// @retval Error::NotFound 控制段不存在或未就绪。
-/// @retval Error::VersionMismatch magic/version 不匹配。
-/// @retval Error::BadConfig 元数据非法或与请求模式不符。
-/// @note 连接者不做任何 unlink，仅映射；owns_names 恒为 false。
 template <Mode M>
 Result<NamedChannelState<M>> connect_named_state(std::string_view name,
                                                  detail::SchemaDescriptor schema) {
   if (!shm_detail::valid_name(name)) {
     return salias::detail::unexpected(Error::BadConfig);
   }
-  const std::string control_name = control_shm_name(name);
-  auto control_mapping = open_control_when_ready(control_name);
-  if (!control_mapping) {
-    return salias::detail::unexpected(control_mapping.error());
+  auto segment = shm_detail::NamedSegment::connect(name, reliable_layout(), false);
+  if (!segment) {
+    return salias::detail::unexpected(segment.error());
   }
-  NamedControl* control = control_mapping->control();
+  auto* control = reinterpret_cast<NamedControl*>((*segment)->base());
   if (control->magic != kNamedMagic || control->version != kNamedVersion) {
     return salias::detail::unexpected(Error::VersionMismatch);
   }
@@ -1300,6 +1083,7 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
   if (control->mode != static_cast<std::uint32_t>(M) ||
       !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
       control->num_producers > kMaxProducers || (kSingleProducer<M> && control->num_producers != 1) ||
+      control->num_producers != (*segment)->identity().lanes ||
       control->num_local_consumers == 0 || control->num_local_consumers > kMaxLocalConsumers ||
       (!kFanout<M> && control->num_local_consumers != 1) ||
       control->num_consumers < control->num_local_consumers ||
@@ -1311,34 +1095,35 @@ Result<NamedChannelState<M>> connect_named_state(std::string_view name,
     return salias::detail::unexpected(Error::BadConfig);
   }
   const auto ring_spec = named_ring_spec_from_flags(control->flags);
-  if (!ring_spec || !is_valid_huge_capacity(control->capacity, ring_spec->huge)) {
+  if (!ring_spec || control->flags != (*segment)->identity().flags ||
+      !is_valid_huge_capacity(control->capacity, ring_spec->huge)) {
     return salias::detail::unexpected(Error::BadConfig);
   }
 
   std::vector<ring::MagicRing> rings;
-  std::vector<std::string> ring_names;
   rings.reserve(control->num_producers);
-  ring_names.reserve(control->num_producers);
   for (std::uint32_t producer_id = 0; producer_id < control->num_producers; ++producer_id) {
-    const std::string shm_name = ring_shm_name(name, producer_id);
-    const std::string public_name = ring_public_name(name, producer_id);
-    auto ring = open_named_ring(public_name, shm_name, control->capacity, *ring_spec);
+    auto fd = (*segment)->open_data_fd(producer_id, control->capacity);
+    if (!fd) {
+      return salias::detail::unexpected(fd.error());
+    }
+    auto ring = map_ring_from_fd(*fd, control->capacity, ring_spec->huge);
     if (!ring) {
       return salias::detail::unexpected(ring.error());
     }
-    ring_names.push_back(ring_cleanup_name(public_name, shm_name, *ring_spec));
     rings.push_back(std::move(ring).value());
   }
 
   // 同名重建必须先退役旧控制段。禁止旧控制段与新映射混用。
-  if (std::atomic_ref(control->ready).load(std::memory_order_acquire) != kReady) {
+  if (!(*segment)->ready()) {
     return salias::detail::unexpected(Error::NotFound);
   }
+  if (!(*segment)->creator_alive()) {
+    return salias::detail::unexpected(Error::SessionLost);
+  }
   SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
-                           make_shared_control<M>(*control));
-  return NamedChannelState<M>(std::move(control_mapping).value(), std::move(channel), control_name,
-                              std::move(ring_names), false,
-                              ring_spec->backend == NamedRingBackend::Hugetlbfs);
+                           make_shared_control<M>(*control, segment->get()));
+  return NamedChannelState<M>(std::move(*segment), std::move(channel));
 }
 
 /// @brief channel 模式特征，统一 create/connect 的入口分发。
@@ -1377,19 +1162,27 @@ struct PublisherEndpoint {
   // make_shared 已分配完端点内存再取槽，构造剩余步骤均不抛异常。
   explicit PublisherEndpoint(std::shared_ptr<ChannelState<M>> owner) noexcept
       : state(std::move(owner)),
-        producer_id(state->channel.acquire_producer_id().value_or(kInvalidEndpoint)),
+        lease(state->channel.acquire_producer()),
+        producer_id(lease ? lease->id : kInvalidEndpoint),
+        owner_token(lease ? lease->token : 0),
         pid(::getpid()),
         tx(state->channel.tx(producer_id)) {}
 
   ~PublisherEndpoint() noexcept {
     // 只有完整提交的最后一个副本能移交槽位。fork 子进程不得归还父进程的槽。
-    if (producer_id != kInvalidEndpoint && pid == ::getpid() && tx.all_committed()) {
-      state->channel.release_producer(producer_id);
+    if (producer_id != kInvalidEndpoint && pid == ::getpid()) {
+      if (tx.all_committed()) {
+        state->channel.release_producer(producer_id, owner_token);
+      } else {
+        state->channel.mark_producer_recovery_required(producer_id);
+      }
     }
   }
 
   std::shared_ptr<ChannelState<M>> state;
+  Result<typename ChannelState<M>::State::ProducerLease> lease;
   std::uint32_t producer_id;
+  std::uint64_t owner_token;
   pid_t pid;
   Tx tx;
 };
@@ -1486,7 +1279,10 @@ Result<Publisher<M>> Channel<M, RawPayloadSchema>::publisher() noexcept {
   if (!state_) return salias::detail::unexpected(Error::BadConfig);
   try {
     auto endpoint = std::make_shared<PublisherEndpoint<M>>(state_);
-    if (endpoint->producer_id == kInvalidEndpoint) return salias::detail::unexpected(Error::NoPublisherSlots);
+    if (endpoint->producer_id == kInvalidEndpoint) {
+      return salias::detail::unexpected(endpoint->lease ? Error::NoPublisherSlots
+                                                        : endpoint->lease.error());
+    }
     return Publisher<M>(std::move(endpoint));
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
@@ -1512,6 +1308,11 @@ Profile Channel<M, RawPayloadSchema>::profile() const noexcept {
 template <Mode M>
 std::size_t Channel<M, RawPayloadSchema>::publication_window() const noexcept {
   return state_ ? state_->channel.publication_window() : 0;
+}
+
+template <Mode M>
+bool Channel<M, RawPayloadSchema>::alive() const noexcept {
+  return state_ != nullptr && state_->channel.alive();
 }
 
 template <Mode M>
@@ -1690,6 +1491,16 @@ Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_for(
   return send_batch_impl(payloads, *deadline);
 }
 
+template <Mode M>
+bool Publisher<M, RawPayloadSchema>::alive() const noexcept {
+  return endpoint_ != nullptr && endpoint_->state != nullptr && endpoint_->state->channel.alive();
+}
+
+template <Mode M>
+bool Publisher<M, RawPayloadSchema>::ready() const noexcept {
+  return endpoint_ != nullptr && endpoint_->state != nullptr && endpoint_->state->channel.ready();
+}
+
 // 两种批次都在申请前检查长度。整个批次只读取一次时钟，重试剩余消息由调用方决定。
 template <Mode M>
 Result<std::size_t> Publisher<M, RawPayloadSchema>::send_batch_impl(
@@ -1829,11 +1640,26 @@ Message Subscriber<M, RawPayloadSchema>::recv() noexcept {
 }
 
 template <Mode M>
+Result<Message> Subscriber<M, RawPayloadSchema>::recv_result() noexcept {
+  if (endpoint_ == nullptr) {
+    return detail::unexpected(Error::BadConfig);
+  }
+  Error exit_error = Error::Ok;
+  auto message = endpoint_->rx.template recv_payload<false>(0, nullptr, &exit_error);
+  if (message.next_position != message.position) {
+    return message;
+  }
+  return detail::unexpected(exit_error == Error::Ok ? Error::BadConfig : exit_error);
+}
+
+template <Mode M>
 Result<Message> Subscriber<M, RawPayloadSchema>::recv_until_error(
     const std::atomic<Error>& error) noexcept {
   if (!endpoint_) return detail::unexpected(Error::BadConfig);
-  auto message = endpoint_->rx.template recv_payload<false>(0, &error);
+  Error exit_error = Error::Ok;
+  auto message = endpoint_->rx.template recv_payload<false>(0, &error, &exit_error);
   if (message.next_position != message.position) return message;
+  if (exit_error != Error::Ok) return detail::unexpected(exit_error);
   const auto reason = error.load(std::memory_order_acquire);
   return detail::unexpected(reason == Error::Ok ? Error::BadConfig : reason);
 }
@@ -1844,6 +1670,35 @@ Message Subscriber<M, RawPayloadSchema>::recv_fixed(std::uint32_t payload_size) 
     return {};
   }
   return endpoint_->rx.template recv_payload<true>(payload_size);
+}
+
+template <Mode M>
+Result<Message> Subscriber<M, RawPayloadSchema>::recv_fixed_result(
+    std::uint32_t payload_size) noexcept {
+  if (endpoint_ == nullptr) {
+    return detail::unexpected(Error::BadConfig);
+  }
+  Error exit_error = Error::Ok;
+  auto message = endpoint_->rx.template recv_payload<true>(payload_size, nullptr, &exit_error);
+  if (message.next_position != message.position) {
+    return message;
+  }
+  return detail::unexpected(exit_error == Error::Ok ? Error::BadConfig : exit_error);
+}
+
+template <Mode M>
+bool Subscriber<M, RawPayloadSchema>::alive() const noexcept {
+  return endpoint_ != nullptr && endpoint_->state != nullptr && endpoint_->state->channel.alive();
+}
+
+template <Mode M>
+bool Subscriber<M, RawPayloadSchema>::ready() const noexcept {
+  return endpoint_ != nullptr && endpoint_->state != nullptr && endpoint_->state->channel.ready();
+}
+
+template <Mode M>
+bool Subscriber<M, RawPayloadSchema>::has_readable_message() const noexcept {
+  return ready() && endpoint_->rx.has_readable_message();
 }
 
 template <Mode M>

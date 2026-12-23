@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <limits>
 #if defined(__linux__)
 #include <pthread.h>
 #include <sched.h>
@@ -23,6 +24,7 @@ inline bool pin_current_thread_to_cpu(int cpu_index) noexcept {
   CPU_SET(cpu_index, &set);
   return ::pthread_setaffinity_np(::pthread_self(), sizeof(set), &set) == 0;
 #elif defined(__APPLE__)
+  if (cpu_index == std::numeric_limits<int>::max()) return false;
   thread_affinity_policy_data_t policy{cpu_index + 1};
   const thread_t thread = ::mach_thread_self();
   const kern_return_t rc =

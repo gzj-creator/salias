@@ -214,6 +214,9 @@ class Channel<M, Schema, Transport::Both>
   [[nodiscard]] std::size_t publication_window() const noexcept {
     return state_ ? state_->shm_channel.publication_window() : 0u;
   }
+  [[nodiscard]] bool alive() const noexcept {
+    return state_ ? state_->shm_channel.alive() : false;
+  }
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -244,7 +247,8 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
     if (config.shm.name.empty()) return unexpected(Error::BadConfig);
     if (config.drive_mode == BothDriveMode::ExternalBridge) return unexpected(Error::BadConfig);
     const auto slot = config.ingress ? detail::FixedBridgeSlot::Ingress : detail::FixedBridgeSlot::Egress;
-    auto shm_ch = ShmChan::create_reserved(config.shm.name, config.shm.huge, slot);
+    auto shm_ch =
+        ShmChan::create_reserved(config.shm.name, config.shm.huge, slot, config.shm.shm_options);
     if (!shm_ch) return unexpected(shm_ch.error());
 
     try {
@@ -307,6 +311,9 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   static constexpr std::size_t capacity_slots() noexcept { return CapacitySlotCount; }
   static constexpr std::size_t producer_count() noexcept { return ProducerCount; }
   static constexpr std::size_t consumer_count() noexcept { return ConsumerCount; }
+  [[nodiscard]] bool alive() const noexcept {
+    return state_ ? state_->shm_channel.alive() : false;
+  }
 };
 
 }  // namespace salias

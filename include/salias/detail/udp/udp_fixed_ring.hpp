@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <span>
 
@@ -241,9 +242,12 @@ class UdpFixedRxRing {
     }
 
     // 超出接收窗口的包裁切至可用窗口上限，防止覆盖未消费槽
-    const std::uint64_t window_end = consumed_head_ + CapacitySlots;
+    const std::uint64_t window_end =
+        consumed_head_ <= std::numeric_limits<std::uint64_t>::max() - CapacitySlots
+            ? consumed_head_ + CapacitySlots
+            : std::numeric_limits<std::uint64_t>::max();
     if (start_seq >= window_end) return false;
-    if (start_seq + count > window_end) {
+    if (count > window_end - start_seq) {
       count = static_cast<std::size_t>(window_end - start_seq);
     }
 

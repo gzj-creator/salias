@@ -53,12 +53,17 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
     return shm_sub_.expired_messages();
   }
 
-  Message recv() noexcept {
-    if (terminal_) return shm_sub_.recv_until_error(*terminal_).value_or(Message{});
-    if (!inline_ingress_ || !hooks_) return shm_sub_.recv();
+  Message recv() noexcept { return recv_result().value_or(Message{}); }
+
+  [[nodiscard]] Result<Message> recv_result() noexcept {
+    if (terminal_) {
+      return shm_sub_.recv_until_error(*terminal_);
+    }
+    if (!inline_ingress_ || !hooks_) return shm_sub_.recv_result();
     for (;;) {
       if (auto msg = try_recv()) return *msg;
-      if (!hooks_->bridge_status()) return {};
+      if (!shm_sub_.alive()) return unexpected(Error::SessionLost);
+      if (auto status = hooks_->bridge_status(); !status) return unexpected(status.error());
       hooks_->wait_input();
     }
   }
@@ -67,8 +72,15 @@ class Subscriber<M, RawPayloadSchema, Transport::Both> {
   Result<T> recv_copy() noexcept {
     if (terminal_) return shm_sub_.template copy_until_error<T>(*terminal_);
     if (!inline_ingress_ || !hooks_) return shm_sub_.template recv_copy<T>();
-    return detail::both::wait_copy<T>(*hooks_, [&] { return try_recv_copy<T>(); });
+    return detail::both::wait_copy<T>(*hooks_, [&]() -> Result<std::optional<T>> {
+      auto r = try_recv_copy<T>();
+      if (!r || *r) return r;
+      if (!shm_sub_.alive()) return unexpected(Error::SessionLost);
+      return r;
+    });
   }
+
+  [[nodiscard]] bool alive() const noexcept { return shm_sub_.alive(); }
 
   void release(const Message& message) noexcept { shm_sub_.release(message); }
 
@@ -133,8 +145,15 @@ class Subscriber<M, Schema, Transport::Both> {
       return shm_sub_.subscriber_.template copy_until_error<T>(*terminal_);
     }
     if (!inline_ingress_ || !hooks_) return shm_sub_.recv_copy();
-    return detail::both::wait_copy<T>(*hooks_, [&] { return try_recv_copy(); });
+    return detail::both::wait_copy<T>(*hooks_, [&]() -> Result<std::optional<T>> {
+      auto r = try_recv_copy();
+      if (!r || *r) return r;
+      if (!shm_sub_.alive()) return unexpected(Error::SessionLost);
+      return r;
+    });
   }
+
+  [[nodiscard]] bool alive() const noexcept { return shm_sub_.alive(); }
 
   [[nodiscard]] std::uint64_t expired_messages() const noexcept {
     return shm_sub_.expired_messages();

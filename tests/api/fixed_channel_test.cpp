@@ -2,6 +2,7 @@
  * @file tests/api/fixed_channel_test.cpp
  * @brief 固定 schema 具名 Fast Ring 快速通道的拓扑、生命周期和跨进程测试。
  */
+#include "ipc/shm_lifecycle.hpp"
 #include "salias/fixed_channel.hpp"
 
 #include <fcntl.h>
@@ -95,12 +96,21 @@ TEST(FixedChannelTest, CreateUsesExpectedControlAndRingShmNames) {
   for (int shift = 60; shift >= 0; shift -= 4) {
     base.push_back(hex_digits[(hash >> shift) & 0x0fu]);
   }
-  for (const char* suffix : {"-c", "-r"}) {
-    const std::string path = base + suffix;
-    const int fd = ::shm_open(path.c_str(), O_RDONLY, 0);
-    ASSERT_GE(fd, 0) << path;
-    EXPECT_EQ(::close(fd), 0);
-  }
+  const std::string control_path = base + "-c";
+  const int fd = ::shm_open(control_path.c_str(), O_RDONLY, 0);
+  ASSERT_GE(fd, 0) << control_path;
+  auto* ptr = static_cast<std::byte*>(::mmap(nullptr, 256, PROT_READ, MAP_SHARED, fd, 0));
+  EXPECT_EQ(::close(fd), 0);
+  ASSERT_NE(ptr, MAP_FAILED);
+  salias::shm_detail::Identity id{};
+  std::memcpy(&id, ptr + salias::shm_detail::kIdentityOffset, sizeof(id));
+  EXPECT_EQ(::munmap(ptr, 256), 0);
+  ASSERT_NE(id.instance, 0u);
+  const std::string ring_path =
+      salias::shm_detail::data_shm_name_for(salias::shm_detail::Family::Fixed, id.instance, 0);
+  const int ring_fd = ::shm_open(ring_path.c_str(), O_RDONLY, 0);
+  ASSERT_GE(ring_fd, 0) << ring_path;
+  EXPECT_EQ(::close(ring_fd), 0);
 }
 
 TEST(FixedChannelTest, SpscNamedCreateConnectSchemaAndClaimPaths) {
@@ -111,7 +121,7 @@ TEST(FixedChannelTest, SpscNamedCreateConnectSchemaAndClaimPaths) {
   ASSERT_TRUE(created) << static_cast<int>(created.error());
   auto duplicate = Channel::create(name);
   ASSERT_FALSE(duplicate);
-  EXPECT_EQ(duplicate.error(), salias::Error::PlatformFail);
+  EXPECT_EQ(duplicate.error(), salias::Error::AlreadyExists);
 
   auto connected = Channel::connect(name);
   ASSERT_TRUE(connected) << static_cast<int>(connected.error());

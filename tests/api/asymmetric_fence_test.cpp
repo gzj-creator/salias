@@ -505,13 +505,13 @@ TEST(AsymmetricFenceProtocolTest, RejectsLegacyVersionAndUnknownProtocol) {
   ASSERT_TRUE(created.has_value());
 
   const std::string name = config.name;
-  for (const auto version : {15, 16}) {
+  for (const auto version : {15, 16, 17}) {
     ASSERT_TRUE(patch_control_byte(name, kVersionOffset, version));
     auto legacy = salias::Channel<salias::Mode::FifoMpsc>::connect(name);
     ASSERT_FALSE(legacy.has_value());
     EXPECT_EQ(legacy.error(), salias::Error::VersionMismatch);
   }
-  ASSERT_TRUE(patch_control_byte(name, kVersionOffset, 17));
+  ASSERT_TRUE(patch_control_byte(name, kVersionOffset, 18));
 
   ASSERT_TRUE(patch_control_byte(name, kClaimFenceProtocolOffset, 2));
   auto unknown = salias::Channel<salias::Mode::FifoMpsc>::connect(name);

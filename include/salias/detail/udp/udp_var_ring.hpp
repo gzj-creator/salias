@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -284,9 +285,12 @@ class UdpVarRxRing {
       src_off += static_cast<std::size_t>(dup);
     }
 
-    const std::uint64_t window_end = consumed_head_ + capacity_;
+    const std::uint64_t window_end =
+        consumed_head_ <= std::numeric_limits<std::uint64_t>::max() - capacity_
+            ? consumed_head_ + capacity_
+            : std::numeric_limits<std::uint64_t>::max();
     if (stream_pos >= window_end) return false;
-    if (stream_pos + len > window_end) {
+    if (len > window_end - stream_pos) {
       len = static_cast<std::size_t>(window_end - stream_pos);
     }
 

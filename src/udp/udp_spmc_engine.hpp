@@ -357,9 +357,20 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
       read_cursors(acked, sent, committed);
     }
 
-    // 4. Tail-Loss PTO 探测：存在在途未确认数据时周期发送 24B 零净荷尾位置信标
-    if (sent > acked && last_tx_ns_ != 0 && (now_ns - last_tx_ns_ >= rtt_.pto_ns())) {
-      (void)send_tail_probe(sent, now_ns);
+    // 4. Tail-Loss PTO 探测：存在在途未确认数据时周期发送 24B 零净荷尾位置信标。
+    // 开启 slow_consumer_timeout 时独立于正常发包节拍定期发尾探测，避免稳态小流量下零延迟订阅者不回 SM 被误驱逐。
+    if (sent <= acked) {
+      last_ack_probe_ns_ = 0;
+    } else {
+      // acked 只反映最慢端的进度，不能推迟其他订阅者依赖的探测。
+      if (last_ack_probe_ns_ == 0) last_ack_probe_ns_ = now_ns;
+      const bool idle_pto_due = last_tx_ns_ != 0 && (now_ns - last_tx_ns_ >= rtt_.pto_ns());
+      const bool ack_probe_due = slow_timeout_ns_ > 0 &&
+                                 (now_ns - last_ack_probe_ns_ >= ack_probe_interval_ns());
+      if (idle_pto_due || ack_probe_due) {
+        (void)send_tail_probe(sent, now_ns);
+        last_ack_probe_ns_ = now_ns;
+      }
     }
     return {};
   }
@@ -385,7 +396,12 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     } else if (discovering_members()) {
       target = last_hello_ns_ + kDiscoveryIntervalNs;
     }
-    if (sent > acked) target = std::min(target, last_tx_ns_ + rtt_.pto_ns());
+    if (sent > acked) {
+      target = std::min(target, last_tx_ns_ + rtt_.pto_ns());
+      if (slow_timeout_ns_ > 0 && last_ack_probe_ns_ != 0) {
+        target = std::min(target, last_ack_probe_ns_ + ack_probe_interval_ns());
+      }
+    }
     if (target == std::numeric_limits<std::uint64_t>::max()) return std::chrono::milliseconds{10};
     const auto now = now_monotonic_ns();
     return std::chrono::nanoseconds(target > now ? target - now : 0);
@@ -617,7 +633,13 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
     return {};
   }
 
+  [[nodiscard]] std::uint64_t ack_probe_interval_ns() const noexcept {
+    if (slow_timeout_ns_ == 0) return rtt_.pto_ns();
+    return std::min(rtt_.pto_ns(), std::max<std::uint64_t>(slow_timeout_ns_ / 4, 400'000ull));
+  }
+
   std::uint64_t slow_timeout_ns_ = 0;
+  std::uint64_t last_ack_probe_ns_ = 0;
   RemoteConsumerTable consumers_{};
   std::array<RemoteConsumerTable::EvictedPeer, RemoteConsumerTable::kMaxRemoteConsumers>
       evicted_peers_{};

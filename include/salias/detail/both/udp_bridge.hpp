@@ -106,7 +106,11 @@ class EgressEngine : public BridgeState {
   std::uint16_t effective_mtu_bytes() const noexcept final { return udp::udp_tx_mtu(tx_.get()); }
   EndpointAddress local_endpoint() const noexcept final { return udp::udp_local_endpoint(tx_.get()); }
   int native_handle() const noexcept final { return udp::udp_tx_native_handle(tx_.get()); }
+  virtual bool has_local_work() const noexcept = 0;
   std::chrono::nanoseconds timeout_impl() const noexcept final {
+    // 严格模式等待握手时沿用网络定时器。背压重试间隔由 BridgeState 统一处理。
+    const bool can_read = failed() ? drain_local_on_error() : !strict() || udp::udp_tx_ready(tx_.get());
+    if (can_read && has_local_work()) return {};
     return udp::udp_tx_next_timeout(tx_.get());
   }
 };
@@ -163,14 +167,22 @@ class VarEgressEngine : public EgressEngine {
         udp_ring_(pub_bind.ring) {}
 
  private:
+  bool has_local_work() const noexcept override {
+    return pending_.has_value() || raw_reader(shm_sub_).has_readable_message();
+  }
+
   bool drive() noexcept override {
+    auto& reader = raw_reader(shm_sub_);
+    if (!reader.ready()) return fail_session_lost();
     if (failed() && !drain_local_on_error()) return false;
     if (!failed()) {
       auto control = udp::step_udp_tx(tx_.get(), false);
-      if (!can_read_local(control, udp::udp_tx_ready(tx_.get()))) return false;
+      if (!can_read_local(control, udp::udp_tx_ready(tx_.get()))) {
+        (void)check_idle(reader);
+        return false;
+      }
     }
 
-    auto& reader = raw_reader();
     bool did_work = false;
     for (std::size_t i = 0; i < kMaxStepBatch; ++i) {
       if (!pending_) pending_ = reader.try_recv();
@@ -194,16 +206,21 @@ class VarEgressEngine : public EgressEngine {
       pending_.reset();
       did_work = true;
     }
-    if (did_work) reader.flush_batch();
+    if (did_work) {
+      idle_checks_ = 0;
+      reader.flush_batch();
+    } else if (!check_idle(reader)) {
+      return false;
+    }
     if (failed() || !udp_ring_->unsent_bytes()) return did_work;
     auto flushed = udp::step_udp_tx(tx_.get(), true, udp::ControlPoll::AlreadyPolled);
     if (!flushed) return fail(flushed.error());
     return did_work;
   }
 
-  Subscriber<M, RawPayloadSchema>& raw_reader() noexcept {
-    if constexpr (std::same_as<Schema, RawPayloadSchema>) return shm_sub_;
-    else return shm_sub_.subscriber_;
+  static auto& raw_reader(auto& subscriber) noexcept {
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) return subscriber;
+    else return subscriber.subscriber_;
   }
 
   bool stage(std::span<const std::byte> payload, std::optional<std::uint64_t> expiry) noexcept {
@@ -250,10 +267,14 @@ class VarIngressEngine : public IngressEngine {
 
  private:
   bool drive() noexcept override {
+    if (!shm_pub_.ready()) return fail_session_lost();
     if (failed()) return false;
     auto pumped = udp::pump_udp_rx(rx_.get());
     if (!pumped) return fail(pumped.error());
-    if (!admitted(udp::udp_rx_ready(rx_.get()))) return false;
+    if (!admitted(udp::udp_rx_ready(rx_.get()))) {
+      (void)check_idle(shm_pub_);
+      return false;
+    }
     // 已借用但因 SHM 背压挂起的帧不会再计入接收环的可读前缀。
     const std::uint64_t now_ns = (!*pumped && pending_ && pending_->expires_at_monotonic_ns)
                                      ? udp::udp_monotonic_now_ns() : *pumped;
@@ -311,6 +332,11 @@ class VarIngressEngine : public IngressEngine {
       pending_.reset();
       ++count;
       empty = 0;
+    }
+    if (count != 0) {
+      idle_checks_ = 0;
+    } else if (!check_idle(shm_pub_)) {
+      return false;
     }
     return count != 0;
   }
@@ -387,17 +413,31 @@ class FixedEgressEngine : public EgressEngine {
       : EgressEngine(policy), shm_sub_(std::move(shm_sub)) {}
 
  private:
+  bool has_local_work() const noexcept override {
+    if (!shm_sub_.ready() || (strict() && !ring_.has_space())) return false;
+    // 在本地游标副本上探测，避免查询超时在桥上留下未释放的借用。
+    auto cursor = shm_sub_.consumer_;
+    return cursor.try_read().has_value();
+  }
+
   bool drive() noexcept override {
+    if (!shm_sub_.ready()) return fail_session_lost();
     if (failed() && !drain_local_on_error()) return false;
     if (!failed()) {
       auto control = udp::step_udp_tx(tx_.get(), false);
-      if (!can_read_local(control, udp::udp_tx_ready(tx_.get()))) return false;
+      if (!can_read_local(control, udp::udp_tx_ready(tx_.get()))) {
+        (void)check_idle(shm_sub_);
+        return false;
+      }
     }
     auto& reader = shm_sub_.consumer_;
     bool did_work = false;
     for (std::size_t i = 0; i < kMaxStepBatch; ++i) {
       // 私有发送环只有本线程写入。先查窗口，避免阻塞时持有未释放的 SHM 借用。
-      if (strict() && !ring_.has_space()) break;
+      if (strict() && !ring_.has_space()) {
+        (void)finish_frame(Error::BackPressured);
+        break;
+      }
       auto bytes = reader.try_read();
       if (!bytes) {
         if (bytes.error() != ring::FastRingError::Empty) fail(map_fixed_ring_error(bytes.error()));
@@ -412,7 +452,12 @@ class FixedEgressEngine : public EgressEngine {
       if (!reader.release(false)) return fail(Error::BadConfig);
       did_work = true;
     }
-    if (did_work && !reader.flush_release()) return fail(Error::BadConfig);
+    if (did_work) {
+      idle_checks_ = 0;
+      if (!reader.flush_release()) return fail(Error::BadConfig);
+    } else if (!check_idle(shm_sub_)) {
+      return false;
+    }
     if (failed() || !ring_.unsent_slots()) return did_work;
     auto flushed = udp::step_udp_tx(tx_.get(), true, udp::ControlPoll::AlreadyPolled);
     if (!flushed) return fail(flushed.error());
@@ -454,10 +499,14 @@ class FixedIngressEngine : public IngressEngine {
 
  private:
   bool drive() noexcept override {
+    if (!shm_pub_.ready()) return fail_session_lost();
     if (failed()) return false;
     auto pumped = udp::pump_udp_rx(rx_.get());
     if (!pumped) return fail(pumped.error());
-    if (!admitted(udp::udp_rx_ready(rx_.get()))) return false;
+    if (!admitted(udp::udp_rx_ready(rx_.get()))) {
+      (void)check_idle(shm_pub_);
+      return false;
+    }
 
     // 每批只收包一次。严格背压时保持当前槽，直到 SHM 成功提交后才归还窗口。
     std::size_t empty = 0;
@@ -497,6 +546,11 @@ class FixedIngressEngine : public IngressEngine {
         if (!burst) next_ = index;
         break;
       }
+    }
+    if (count != 0) {
+      idle_checks_ = 0;
+    } else if (!check_idle(shm_pub_)) {
+      return false;
     }
     return count != 0;
   }

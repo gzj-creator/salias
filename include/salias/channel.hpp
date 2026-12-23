@@ -106,6 +106,9 @@ class Channel<M, RawPayloadSchema> {
   /// @return 每个发布环的有效在途字节上限。已移出的句柄返回 0。
   [[nodiscard]] std::size_t publication_window() const noexcept;
 
+  /// @return 共享控制段仍处于就绪状态且创建进程未确认死亡时返回 true。
+  [[nodiscard]] bool alive() const noexcept;
+
  private:
   friend struct detail::both::EgressAccess;
   Result<Subscriber<M>> open_subscriber(bool egress) noexcept;
@@ -172,6 +175,7 @@ class Channel<M, Schema> {
   [[nodiscard]] std::size_t publication_window() const noexcept {
     return channel_.publication_window();
   }
+  [[nodiscard]] bool alive() const noexcept { return channel_.alive(); }
 
  private:
   friend struct detail::both::EgressAccess;

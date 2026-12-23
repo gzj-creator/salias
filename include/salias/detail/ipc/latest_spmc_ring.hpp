@@ -165,6 +165,9 @@ class LatestSpmcRing {
         : base_(base),
           pos_(base ? latest_detail::load(base, kTail) : 0),
           scratch_(base != nullptr) {}
+    Producer(std::byte* base, std::uint64_t pos) noexcept(
+        PayloadSize <= latest_detail::kInlineScratchLimit)
+        : base_(base), pos_(pos), scratch_(base != nullptr) {}
 
     latest_detail::Result<void> try_push(latest_detail::ReadBytes bytes) noexcept {
       if (!base_) return salias::detail::unexpected(FastRingError::InvalidArgument);
@@ -251,6 +254,43 @@ class LatestSpmcRing {
 
   Producer producer() const noexcept(PayloadSize <= latest_detail::kInlineScratchLimit) {
     return Producer(write_);
+  }
+  latest_detail::Result<Producer> open_producer(bool takeover) const
+      noexcept(PayloadSize <= latest_detail::kInlineScratchLimit) {
+    if (!write_) return salias::detail::unexpected(FastRingError::InvalidArgument);
+    if (!takeover) return Producer(write_);
+
+    const auto t = latest_detail::load(write_, kTail);
+    if (t > (UINT64_MAX - 2u) / 2u) {
+      return salias::detail::unexpected(FastRingError::RecoveryRequired);
+    }
+    if (t > 0 && latest_detail::load(write_ + slot(t - 1), 0) != 2u * (t - 1) + 2u) {
+      return salias::detail::unexpected(FastRingError::RecoveryRequired);
+    }
+
+    const auto seq = latest_detail::load(write_ + slot(t), 0);
+    const auto even = 2u * t + 2u;
+    const auto odd = 2u * t + 1u;
+    if (seq == even) {
+      const auto next = t + 1u;
+      const auto next_seq = latest_detail::load(write_ + slot(next), 0);
+      const auto expected_next =
+          next < CapacitySlotCount ? std::uint64_t{0} : 2u * (next - CapacitySlotCount) + 2u;
+      if (next_seq != expected_next) {
+        return salias::detail::unexpected(FastRingError::RecoveryRequired);
+      }
+      fast_ring_detail::atomic_at(write_, kTail).store(next, std::memory_order_release);
+      return Producer(write_, next);
+    }
+    if (seq == odd) {
+      return Producer(write_, t);
+    }
+    const auto expected_old =
+        t < CapacitySlotCount ? std::uint64_t{0} : 2u * (t - CapacitySlotCount) + 2u;
+    if (seq != expected_old) {
+      return salias::detail::unexpected(FastRingError::RecoveryRequired);
+    }
+    return Producer(write_, t);
   }
   Consumer consumer() const noexcept { return Consumer(read_); }
 

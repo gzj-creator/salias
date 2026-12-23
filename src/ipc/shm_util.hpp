@@ -2,6 +2,7 @@
 
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <array>
@@ -15,6 +16,30 @@
 #include "salias/config.hpp"
 
 namespace salias::shm_detail {
+
+inline std::optional<mode_t> shm_mode(ShmPermissions permissions) noexcept {
+  switch (permissions) {
+    case ShmPermissions::OwnerOnly:
+      return mode_t{0600};
+    case ShmPermissions::GroupReadOnly:
+      return mode_t{0640};
+    case ShmPermissions::GroupReadWrite:
+      return mode_t{0660};
+    case ShmPermissions::PublicReadOnly:
+      return mode_t{0644};
+    case ShmPermissions::PublicReadWrite:
+      return mode_t{0666};
+  }
+  return std::nullopt;
+}
+
+inline bool valid_on_existing(OnExisting on_existing) noexcept {
+  return on_existing == OnExisting::Exclusive || on_existing == OnExisting::RecreateIfStale;
+}
+
+inline bool valid_shm_options(ShmOptions options) noexcept {
+  return shm_mode(options.permissions).has_value() && valid_on_existing(options.on_existing);
+}
 
 // 所有具名通道采用同一套 ASCII 规则，不受进程 locale 影响。
 inline bool valid_name(std::string_view name) noexcept {

@@ -37,9 +37,14 @@ struct LatestLayout {
 // 具名控制段和每个映射由端点共同保活。只读连接只能取只读视图。
 class LatestSharedSegment {
  public:
+  struct WriterLease {
+    std::uint64_t token = 0;
+    bool takeover = false;
+  };
   static Result<std::shared_ptr<LatestSharedSegment>> open(std::string_view name,
                                                            LatestLayout layout, OpenMode mode,
-                                                           std::optional<HugePage> create);
+                                                           std::optional<HugePage> create,
+                                                           ShmOptions options = {});
   ~LatestSharedSegment();
   LatestSharedSegment(const LatestSharedSegment&) = delete;
   LatestSharedSegment& operator=(const LatestSharedSegment&) = delete;
@@ -48,8 +53,10 @@ class LatestSharedSegment {
   std::span<const std::span<const std::byte>> data() const noexcept;
   std::span<const std::span<std::byte>> writable_data() const noexcept;
   void publish_ready() noexcept;
-  Result<std::uint32_t> acquire(std::size_t lane) noexcept;
-  void release(std::size_t lane, std::uint32_t pid) noexcept;
+  bool alive() const noexcept;
+  Result<WriterLease> acquire(std::size_t lane) noexcept;
+  std::uint64_t activate(std::size_t lane, std::uint64_t claiming_token) noexcept;
+  void release(std::size_t lane, std::uint64_t token, bool retry = false) noexcept;
 
  private:
   LatestSharedSegment();
@@ -61,13 +68,13 @@ template <class Ring>
 struct LatestWriter {
   std::shared_ptr<LatestSharedSegment> segment;
   std::size_t lane;
-  std::uint32_t pid;
+  std::uint64_t token;
   typename Ring::Producer producer;
 
-  LatestWriter(std::shared_ptr<LatestSharedSegment> owner, std::size_t index, std::uint32_t id,
+  LatestWriter(std::shared_ptr<LatestSharedSegment> owner, std::size_t index, std::uint64_t held,
                typename Ring::Producer writer) noexcept
-      : segment(std::move(owner)), lane(index), pid(id), producer(std::move(writer)) {}
-  ~LatestWriter() { segment->release(lane, pid); }
+      : segment(std::move(owner)), lane(index), token(held), producer(std::move(writer)) {}
+  ~LatestWriter() { segment->release(lane, token, false); }
 };
 
 template <class Schema>
@@ -200,6 +207,9 @@ class LatestPublisher {
              })
   Result<void> try_publish(std::size_t size, Writer&& writer) noexcept {
     return publish(writer, size);
+  }
+  [[nodiscard]] bool alive() const noexcept {
+    return state_ != nullptr && state_->segment != nullptr && state_->segment->alive();
   }
 
  private:
@@ -341,6 +351,7 @@ class LatestSubscriber {
       return consumer_.lagged_messages();
     }
   }
+  [[nodiscard]] bool alive() const noexcept { return owner_ != nullptr && owner_->alive(); }
 
  private:
   LatestSubscriber(std::shared_ptr<detail::LatestSharedSegment> owner,
@@ -434,15 +445,17 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   using Subscriber = LatestSubscriber<Ring, Schema>;
 
   /// 创建读写映射。每个发布者独占一个从 0 开始的索引。
-  static Result<LatestChannel> create(std::string_view name, HugePage huge = HugePage::None) {
-    return open(name, OpenMode::ReadWrite, huge);
+  static Result<LatestChannel> create(std::string_view name, HugePage huge = HugePage::None,
+                                      ShmOptions options = {}) {
+    return open(name, OpenMode::ReadWrite, huge, options);
   }
   /// 默认只读。跨进程发布须显式选择 ReadWrite。
   static Result<LatestChannel> connect(std::string_view name, OpenMode mode = OpenMode::ReadOnly) {
-    return open(name, mode, std::nullopt);
+    return open(name, mode, std::nullopt, {});
   }
   static constexpr std::size_t capacity() noexcept { return Capacity; }
   static constexpr std::size_t producer_count() noexcept { return ProducerCount; }
+  [[nodiscard]] bool alive() const noexcept { return segment_ != nullptr && segment_->alive(); }
   Result<Publisher> publisher() noexcept
     requires kSingle
   {
@@ -467,11 +480,11 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   LatestChannel(std::shared_ptr<Segment> segment, Ring ring)
       : segment_(std::move(segment)), ring_(std::move(ring)) {}
   static Result<LatestChannel> open(std::string_view name, OpenMode mode,
-                                    std::optional<HugePage> huge) {
+                                    std::optional<HugePage> huge, ShmOptions options) {
     constexpr detail::LatestLayout layout{Format::schema, Topology, Capacity, ProducerCount,
                                           Ring::required_storage_size()};
     try {
-      auto segment = Segment::open(name, layout, mode, huge);
+      auto segment = Segment::open(name, layout, mode, huge, options);
       if (!segment) return salias::detail::unexpected(segment.error());
       auto attach = [&](auto storage, auto... data) {
         if constexpr (std::is_const_v<typename decltype(storage)::element_type>) {
@@ -500,19 +513,25 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   }
   Result<Publisher> open_publisher(std::size_t index) noexcept {
     if (!segment_ || index >= ProducerCount) return salias::detail::unexpected(Error::BadConfig);
-    auto pid = segment_->acquire(index);
-    if (!pid) return salias::detail::unexpected(pid.error());
+    auto lease = segment_->acquire(index);
+    if (!lease) return salias::detail::unexpected(lease.error());
     try {
       auto producer = [&] {
         if constexpr (kSingle)
-          return ring_.producer();
+          return ring_.open_producer(lease->takeover);
         else
-          return ring_.producer(index).value();
+          return ring_.open_producer(index, lease->takeover);
       }();
-      return Publisher(
-          std::make_shared<detail::LatestWriter<Ring>>(segment_, index, *pid, std::move(producer)));
+      if (!producer) {
+        segment_->release(index, lease->token, lease->takeover);
+        return salias::detail::unexpected(detail::map_fixed_ring_error(producer.error()));
+      }
+      auto writer = std::make_shared<detail::LatestWriter<Ring>>(segment_, index, lease->token,
+                                                                 std::move(*producer));
+      writer->token = segment_->activate(index, lease->token);
+      return Publisher(std::move(writer));
     } catch (const std::bad_alloc&) {
-      segment_->release(index, *pid);
+      segment_->release(index, lease->token, lease->takeover);
       return salias::detail::unexpected(Error::OutOfMemory);
     }
   }

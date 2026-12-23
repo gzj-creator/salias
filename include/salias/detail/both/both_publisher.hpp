@@ -74,12 +74,26 @@ class BridgeState {
   [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
     return dropped_remote_.load(std::memory_order_relaxed);
   }
-  [[nodiscard]] bool drain_local_on_error() const noexcept { return drain_local_; }
+  [[nodiscard]] bool drain_local_on_error() const noexcept {
+    return drain_local_ && !shm_lost_.load(std::memory_order_acquire);
+  }
+  bool fail_session_lost() noexcept {
+    shm_lost_.store(true, std::memory_order_release);
+    return fail(Error::SessionLost);
+  }
 
  protected:
   explicit BridgeState(BothBackpressurePolicy policy, bool egress) noexcept
       : strict_(policy == BothBackpressurePolicy::StrictReliable),
         drain_local_(egress && !strict_) {}
+
+  template <class Endpoint>
+  bool check_idle(const Endpoint& endpoint) noexcept {
+    if (++idle_checks_ < 256u) return true;
+    idle_checks_ = 0;
+    return endpoint.alive() || fail_session_lost();
+  }
+  std::uint32_t idle_checks_ = 0;
 
   bool strict() const noexcept { return strict_; }
   bool failed() const noexcept { return error_.load(std::memory_order_relaxed) != Error::Ok; }
@@ -124,6 +138,7 @@ class BridgeState {
   bool backpressured_ = false;
   bool strict_;
   bool drain_local_;
+  std::atomic<bool> shm_lost_{false};
   std::atomic<bool> ready_{false};
   std::atomic<Error> error_{Error::Ok};
   std::atomic<std::uint64_t> forwarded_{0};
@@ -229,6 +244,7 @@ class Publisher<M, RawPayloadSchema, Transport::Both> {
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
     return hooks_ ? hooks_->next_timeout() : std::chrono::nanoseconds::zero();
   }
+  [[nodiscard]] bool alive() const noexcept { return shm_pub_.alive(); }
 
  private:
   Publisher(Publisher<M, RawPayloadSchema, Transport::Ipc> shm_pub,
@@ -298,6 +314,7 @@ class Publisher<M, Schema, Transport::Both> {
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
     return hooks_ ? hooks_->next_timeout() : std::chrono::nanoseconds::zero();
   }
+  [[nodiscard]] bool alive() const noexcept { return shm_pub_.alive(); }
 
  private:
   Publisher(Publisher<M, Schema, Transport::Ipc> shm_pub,
