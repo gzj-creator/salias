@@ -1,6 +1,6 @@
 # 通用通道的变长帧
 
-[帧头](../src/core/frame/header.hpp)按 8 字节对齐。前 4 字节为正文长度，后 4 字节为元数据。
+[帧头](../src/common/frame/header.hpp)按 8 字节对齐。前 4 字节为正文长度，后 4 字节为元数据。
 元数据的低 8 位存标志，高 24 位保存序号的低位。读端核对提交位、目标序号和帧长。
 全序多发布者在创建时还需排除能让其他环领先完整 24 位周期的窗口。
 
@@ -12,8 +12,11 @@
 
 空正文也是有效消息。停止标记依赖提交位，不能只看正文长度。
 生产端先写正文和有效期，再发布连续前缀。双映射让跨环尾正文保持连续。
-变长 Latest 使用独立的 8 字节长度字和对齐正文，见[通道实现](9-L5-channel.md)。
+持久可靠通道在预留时写入带长度和序号的未提交帧头。中断的等长批次由首帧的 `1u << 5` 标志识别。
+无法回退的缺口在恢复时设置 `FLAG_PADDING` 和 `FLAG_COMMITTED`，保留原帧长、有效期布局及序号。
+读者跳过整帧，无需读取正文或有效期。详见[接管协议](9-L5-channel.md#持久通道的预留与接管)。
+变长 Latest 使用独立的描述符环和对齐正文，见[通道实现](9-L5-channel.md)。
 固定槽使用单独的完成序号，详见[固定槽布局](fast-ring-architecture.md)。
 
-[长度计算](../src/core/frame/codec.hpp) · [序号](../src/core/frame/sequence.hpp) ·
-[帧测试](../tests/frame/codec_test.cpp) · [窗口与回绕测试](../tests/api/profile_test.cpp)
+[长度计算](../src/common/frame/codec.hpp) · [序号](../src/common/frame/sequence.hpp) ·
+[帧测试](../tests/common/frame/codec_test.cpp) · [窗口与回绕测试](../tests/api/profile_test.cpp)

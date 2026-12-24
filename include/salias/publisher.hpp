@@ -206,7 +206,7 @@ class Publisher<M, RawPayloadSchema> {
   Result<std::size_t> send_batch_for(std::span<const std::span<const std::byte>> payloads,
                                       std::chrono::nanoseconds ttl) noexcept;
 
-  /// @return 底层通道实例仍就绪且创建进程未确认死亡时返回 true。
+  /// 持久通道检查就绪状态，Scoped 还要求创建进程未确认死亡。
   [[nodiscard]] bool alive() const noexcept;
 
  private:

@@ -131,6 +131,7 @@ class FastSpscRing {
     explicit Producer(std::byte* storage) noexcept : storage_(storage) {
       consumed_cache_ = fast_ring_detail::atomic_at(storage_, fast_spsc_detail::kConsumedOffset)
                             .load(std::memory_order_acquire);
+      published_ = fast_ring_detail::committed_tail<Layout, CapacitySlotCount>(storage_, consumed_cache_);
     }
 
     ClaimResult try_claim() noexcept {

@@ -171,6 +171,40 @@ void operator delete(void* memory) noexcept { std::free(memory); }
 void operator delete(void* memory, std::size_t) noexcept { std::free(memory); }
 
 int main() {
+  // 持久通道接管时可分配端点状态，收发、零拷贝提交和批量读取均不分配。
+  {
+    using Schema = salias::Schema<std::uint64_t, 423, 1>;
+    using Reliable = salias::Channel<salias::Mode::FifoSpsc, Schema>;
+    using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Schema, 8>;
+    using Recent = salias::LatestChannel<salias::LatestTopology::Spsc, Schema, 8>;
+    const auto name = "alloc-persistent-" + std::to_string(::getpid());
+    constexpr salias::ShmOptions options{.lifetime = salias::ShmLifetime::Persistent};
+    auto check = [&]<class Channel>(salias::Result<Channel> opened) {
+      if (!opened) return false;
+      auto pub = opened->publisher().value();
+      auto sub = opened->subscriber().value();
+      const auto before = allocation_count.load(std::memory_order_relaxed);
+      std::uint64_t expected = 0;
+      bool valid = true;
+      for (std::uint64_t i = 0; i < 8192; i += 2) {
+        if (!pub.send(i)) return false;
+        auto claim = pub.try_claim();
+        const auto next = i + 1;
+        if (!claim) return false;
+        std::memcpy(claim->payload().data(), &next, sizeof(next));
+        if (!pub.commit(std::move(*claim))) return false;
+        if (sub.poll([&](const std::uint64_t& v) noexcept { valid &= v == expected++; }) != 2) {
+          return false;
+        }
+      }
+      const auto after = allocation_count.load(std::memory_order_relaxed);
+      return Channel::unlink(name) && valid && before == after;
+    };
+    if (!check(Reliable::open_or_create({.name = name, .shm_options = options}))) return 40;
+    if (!check(Fixed::open_or_create(name, salias::HugePage::None, options))) return 41;
+    if (!check(Recent::open_or_create(name, salias::HugePage::None, options))) return 42;
+  }
+
   // 固定端点直接持有本地游标，打开端点、预留、提交和接收都无需额外分配。
   {
     using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc,
@@ -320,6 +354,13 @@ int main() {
   for (auto profile : {salias::Profile::Throughput, salias::Profile::LowLatency}) {
     salias::Config cfg{.name = "allocations-order-" + std::to_string(::getpid()), .profile = profile};
     if (!allocation_free_commits(cfg)) return 18;
+    {
+      auto persistent = cfg;
+      persistent.num_producers = 2;
+      persistent.shm_options.lifetime = salias::ShmLifetime::Persistent;
+      const bool valid = allocation_free_commits(persistent);
+      if (!salias::Channel<salias::Mode::OrderedMpsc>::unlink(cfg.name) || !valid) return 43;
+    }
     auto owner = salias::Channel<salias::Mode::FifoMpsc>::create(cfg).value();
     {
       FailureInjection failure(0);

@@ -113,11 +113,11 @@ struct alignas(kCacheLineGuard) NamedProducerSlot {
   std::uint64_t reservation_position = 0;  ///< 当前 producer 已预留到的写尾。
   std::uint64_t reservation_sequence = 0;  ///< reservation_position 对应的下一序列号。
   std::uint64_t reservation_message_sequence = 0;  ///< producer 已预留消息数。
-  std::byte hot_pad[kCacheLineGuard - 5 * sizeof(std::uint64_t)]{};  ///< 隔离发布热游标。
+  alignas(64) channel::hybrid_detail::ReservationLog reservations{};  ///< 持久通道预留快照。
 
   alignas(kCacheLineGuard) shm_detail::WriterSlot owner{};  ///< 带代次的原子发布槽所有权令牌与启动标识。
   std::uint32_t claim_active = 0;       ///< claim 正在更新 reservation 时置位。
-  std::uint32_t recovery_required = 0;  ///< 写者死在临界区或留下未提交预留时置位。
+  std::uint32_t recovery_required = 0;  ///< 无法安全移交发布槽时置位。
   std::byte coordination_pad[kCacheLineGuard - (sizeof(shm_detail::WriterSlot) +
                                                 2 * sizeof(std::uint32_t))]{};
   std::array<NamedConsumerCursorSlot, kConsumerSlots> consumers{};  ///< 各 consumer 游标。
@@ -148,13 +148,14 @@ struct alignas(kCacheLineGuard) NamedControl {
   std::uint32_t schema_flags = 0;         ///< bit 0 表示绑定了固定消息 schema。
   std::uint8_t claim_fence_protocol = 0;  ///< claim 屏障协议（0=seq_cst，1=membarrier）。
   Profile profile = Profile::Throughput;
-  std::byte header_pad0[6]{};             ///< 对齐 registration_gate_generation 至偏移 112。
+  std::uint8_t bridge_slot = 0;  ///< 重开时区分纯 IPC、入站桥和出站桥。
+  std::byte header_pad0[5]{};             ///< 对齐 registration_gate_generation 至偏移 112。
   std::uint64_t registration_gate_generation = 0;  ///< 跨进程单调递增的注册门世代号。
   std::byte header_pad[shm_detail::kIdentityOffset - 120]{};  ///< 对齐至统一身份偏移 128。
   shm_detail::Identity identity{};  ///< 创建者身份、实例 ID、命名空间与后端摘要。
   std::byte pad[2 * kCacheLineGuard - (shm_detail::kIdentityOffset + sizeof(shm_detail::Identity))]{};
 
-  alignas(kCacheLineGuard) std::uint64_t global_sequence = 0;  ///< 全局单调序列号。
+  alignas(kCacheLineGuard) std::uint64_t global_sequence = 0;  ///< 持久多写者全序的低 16 位选择各环快照。
   alignas(kCacheLineGuard) std::uint32_t producer_slots = 0;  ///< 预留对齐字段（v18 由每槽 WriterSlot 表达）。
   alignas(kCacheLineGuard) std::uint32_t num_producers = 0;  ///< 预设 producer 总数。
   alignas(kCacheLineGuard) std::uint32_t num_consumers = 0;  ///< 启用的订阅槽总数，含出站桥。
@@ -195,7 +196,8 @@ static_assert(offsetof(NamedProducerSlot, local_sequence) == 8);
 static_assert(offsetof(NamedProducerSlot, reservation_position) == 16);
 static_assert(offsetof(NamedProducerSlot, reservation_sequence) == 24);
 static_assert(offsetof(NamedProducerSlot, reservation_message_sequence) == 32);
-static_assert(offsetof(NamedProducerSlot, hot_pad) == 40);
+static_assert(offsetof(NamedProducerSlot, reservations) == 64);
+static_assert(kMaxProducers == channel::hybrid_detail::ReservationLog::kLanes);
 static_assert(offsetof(NamedProducerSlot, owner) == 128);
 static_assert(offsetof(NamedProducerSlot, claim_active) == 144);
 static_assert(offsetof(NamedProducerSlot, recovery_required) == 148);
@@ -222,6 +224,7 @@ static_assert(offsetof(NamedControl, schema_version) == 96);
 static_assert(offsetof(NamedControl, schema_flags) == 100);
 static_assert(offsetof(NamedControl, claim_fence_protocol) == 104);
 static_assert(offsetof(NamedControl, profile) == 105);
+static_assert(offsetof(NamedControl, bridge_slot) == 106);
 static_assert(offsetof(NamedControl, registration_gate_generation) == 112);
 static_assert(offsetof(NamedControl, identity) == shm_detail::kIdentityOffset);
 static_assert(offsetof(NamedControl, global_sequence) == 256);
@@ -246,6 +249,7 @@ constexpr shm_detail::Layout reliable_layout() noexcept {
       .version = kNamedVersion,
       .magic_size = sizeof(std::uint32_t),
       .version_offset = offsetof(NamedControl, version),
+      .flags_offset = offsetof(NamedControl, flags),
       .ready_offset = offsetof(NamedControl, ready),
       .wait_word_offset = offsetof(NamedControl, wait_word),
       .min_length = kControlSize,
@@ -335,7 +339,8 @@ NamedRingSpec named_ring_spec_for(HugePage huge) noexcept {
 /// @retval NamedRingSpec 解析成功。
 /// @note 拒绝任何未知位，保证未来扩展时旧端点不会误用新标志。
 std::optional<NamedRingSpec> named_ring_spec_from_flags(std::uint32_t flags) noexcept {
-  const auto huge = shm_detail::decode_huge_flags(flags);
+  const auto huge = shm_detail::decode_huge_flags(
+      flags & ~(shm_detail::kPersistentFlag | shm_detail::kRecoverableFlag));
   if (!huge) return std::nullopt;
   return named_ring_spec_for(*huge);
 }
@@ -424,11 +429,16 @@ typename SharedChannel<M>::SharedControl make_shared_control(
   shared.pid_namespace = control.identity.pid_namespace;
   shared.is_process_alive_in_ns = is_registered_process_alive;
   shared.ready_word = &control.ready;
-  shared.creator_context = segment;
-  shared.is_creator_alive = [](const void* ctx) noexcept {
-    return ctx != nullptr && static_cast<const shm_detail::NamedSegment*>(ctx)->creator_alive();
-  };
+  if (segment->identity().persistent()) {
+    shared.gate_process_start = &control.registration_gate_process_start;
+  } else {
+    shared.creator_context = segment;
+    shared.is_creator_alive = [](const void* ctx) noexcept {
+      return static_cast<const shm_detail::NamedSegment*>(ctx)->creator_alive();
+    };
+  }
   shared.publication_window = control.publication_window;
+  shared.fixed_size = static_cast<std::uint32_t>(control.fixed_payload_size);
   shared.publish_in_header = control.profile == Profile::LowLatency;
   shared.publication_window_messages = control.publication_window_messages;
   if constexpr (kOrdering<M> == channel::Order::Ordered) {
@@ -459,6 +469,7 @@ std::vector<typename SharedChannel<M>::ProducerSharedState> make_producer_states
     state.claim_active = &control.producers[producer_id].claim_active;
     state.owner = &control.producers[producer_id].owner;
     state.recovery_required = &control.producers[producer_id].recovery_required;
+    if (control.identity.persistent()) state.reservations = &control.producers[producer_id].reservations;
     if constexpr (M != Mode::FifoSpsc) state.consumers.resize(control.num_consumers);
     for (std::uint32_t consumer_id = 0; consumer_id < control.num_consumers; ++consumer_id) {
       auto& cursor = control.producers[producer_id].consumers[consumer_id];
@@ -480,8 +491,7 @@ std::vector<typename SharedChannel<M>::ProducerSharedState> make_producer_states
 }
 
 /// @brief 具名 channel 的运行时状态：持有控制段映射、底层 channel 与共享段名称，负责清理。
-/// @details owner_pid_ 区分创建者（析构时 unlink 共享段）与连接者（仅 munmap）；
-/// hugetlbfs_ 决定 ring 清理走 unlink 还是 shm_unlink。仅 move 语义。
+/// @details NamedSegment 管理控制段及所有数据段的生命周期。
 /// @tparam M channel 模式。
 template <Mode M>
 class NamedChannelState {
@@ -589,11 +599,25 @@ class NamedChannelState {
     return static_cast<std::size_t>(control_ptr()->publication_window);
   }
 
+  void publish_ready() noexcept { segment_->publish_ready(); }
   bool alive() const noexcept { return segment_ != nullptr && segment_->alive(); }
   bool ready() const noexcept { return segment_ != nullptr && segment_->ready(); }
 
+  // Only an Ordered stream with multiple lanes can block a healthy writer
+  // behind a dead peer. Probe on sustained stalls, outside the delivery loop.
+  void bind_recovery(typename SharedChannel<M>::Rx& rx) noexcept {
+    if constexpr (kOrdering<M> == channel::Order::Ordered) {
+      if (segment_->identity().persistent() && channel_.order_word()) {
+        rx.on_ordered_stall(this, [](void* context) noexcept {
+          static_cast<NamedChannelState*>(context)->try_unblock_ordered();
+        });
+      }
+    }
+  }
+
   /// FIFO 逐槽分配。Ordered 先确认所有环没有全序缺口，再分配发布槽。
   Result<ProducerLease> acquire_producer() noexcept {
+    if (!ready()) return salias::detail::unexpected(Error::SessionLost);
     NamedControl* control = control_ptr();
     if (control == nullptr) {
       return salias::detail::unexpected(Error::BadConfig);
@@ -605,6 +629,7 @@ class NamedChannelState {
     }
 
     constexpr bool ordered = kOrdering<M> == channel::Order::Ordered;
+    if (control->identity.persistent()) return acquire_after_barrier(*control);
     bool needs_cold_scan = false;
     bool saw_recovery = false;
     for (std::uint32_t id = 0; id < control->num_producers; ++id) {
@@ -623,7 +648,7 @@ class NamedChannelState {
     }
 
     if (needs_cold_scan) return acquire_after_barrier(*control);
-    if constexpr (ordered) return acquire_clean_ordered(*control);
+    if constexpr (ordered) return acquire_clean_slot(*control);
     return salias::detail::unexpected(saw_recovery ? Error::RecoveryRequired
                                                    : Error::NoPublisherSlots);
   }
@@ -644,6 +669,7 @@ class NamedChannelState {
   }
 
   Result<ConsumerRegistration> acquire_consumer(bool egress) noexcept {
+    if (!ready()) return salias::detail::unexpected(Error::SessionLost);
     NamedControl* control = control_ptr();
     if (control == nullptr) {
       return salias::detail::unexpected(Error::BadConfig);
@@ -662,6 +688,20 @@ class NamedChannelState {
       return salias::detail::unexpected(Error::PlatformFail);
     }
     wait_for_claims();
+
+    // The selector is stable under the gate, even if an earlier writer was
+    // interrupted in the middle of a claim or another takeover.
+    const bool persistent = control->identity.persistent();
+    auto* order = channel_.order_word();
+    std::array<channel::hybrid_detail::ReservationLog::Cursor, kMaxProducers> cursors;
+    std::uint64_t total = 0;
+    if (persistent) {
+      if (!channel_.recover_abandoned()) return salias::detail::unexpected(Error::RecoveryRequired);
+      for (std::uint32_t i = 0; i < control->num_producers; ++i) {
+        cursors[i] = control->producers[i].reservations.read(order, i);
+        total += cursors[i].messages;
+      }
+    }
 
     const auto pid = static_cast<std::uint32_t>(::getpid());
     const auto start = process_start_token(pid);
@@ -714,6 +754,7 @@ class NamedChannelState {
           .store(0, std::memory_order_seq_cst);
       const auto ordered_sequence = [&] {
         if constexpr (kOrdering<M> == channel::Order::Ordered) {
+          if (persistent) return total;
           return std::atomic_ref<std::uint64_t>(control->global_sequence)
               .load(std::memory_order_acquire);
         }
@@ -724,21 +765,20 @@ class NamedChannelState {
         auto& cursor = producer.consumers[consumer_id];
         const auto cursor_generation = std::atomic_ref<std::uint64_t>(cursor.generation);
         cursor_generation.store(generation, std::memory_order_relaxed);
-        const auto position = std::atomic_ref<std::uint64_t>(producer.reservation_position)
-                                  .load(std::memory_order_acquire);
+        const auto position = persistent ? cursors[producer_id].position
+            : std::atomic_ref(producer.reservation_position).load(std::memory_order_acquire);
+        const auto messages = persistent ? cursors[producer_id].messages
+            : std::atomic_ref(producer.reservation_message_sequence).load(std::memory_order_relaxed);
         auto sequence = ordered_sequence;
         if constexpr (kOrdering<M> == channel::Order::Fifo) {
-          sequence = std::atomic_ref<std::uint64_t>(producer.reservation_sequence)
-                         .load(std::memory_order_relaxed);
+          sequence = persistent ? messages
+              : std::atomic_ref(producer.reservation_sequence).load(std::memory_order_relaxed);
         }
         std::atomic_ref<std::uint64_t>(cursor.position)
             .store(position, std::memory_order_relaxed);
         std::atomic_ref<std::uint64_t>(cursor.sequence)
             .store(sequence, std::memory_order_relaxed);
-        std::atomic_ref<std::uint64_t>(cursor.message_sequence)
-            .store(std::atomic_ref<std::uint64_t>(producer.reservation_message_sequence)
-                       .load(std::memory_order_relaxed),
-                   std::memory_order_relaxed);
+        std::atomic_ref(cursor.message_sequence).store(messages, std::memory_order_relaxed);
       }
       if constexpr (kOrdering<M> == channel::Order::Ordered) {
         std::atomic_ref<std::uint64_t>(control->consumer_sequences[consumer_id].value)
@@ -773,7 +813,8 @@ class NamedChannelState {
     std::uint64_t token_;
   };
 
-  static Result<std::uint64_t> acquire_registration_gate(NamedControl& control) noexcept {
+  static Result<std::uint64_t> acquire_registration_gate(NamedControl& control,
+                                                         bool try_once = false) noexcept {
     auto shared_gen = std::atomic_ref<std::uint64_t>(control.registration_gate_generation);
     std::uint64_t gen = (shared_gen.fetch_add(1, std::memory_order_relaxed) + 1u) &
                         channel::consumer_registration::kGenerationMask;
@@ -799,20 +840,9 @@ class NamedChannelState {
         return active;
       }
 
-      const auto owner_pid = channel::consumer_registration::process_id(expected);
-      const auto phase = expected & channel::consumer_registration::kPhaseMask;
-      std::uint64_t owner_start = 0;
-      if (phase != channel::consumer_registration::kPreparing) {
-        owner_start = start_ref.load(std::memory_order_acquire);
-        if (gate.load(std::memory_order_acquire) != expected) {
-          continue;
-        }
-      }
-      if (!is_registered_process_alive(owner_pid, owner_start, pid_ns)) {
-        static_cast<void>(gate.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
-                                                       std::memory_order_relaxed));
+      if (channel::consumer_registration::retry_abandoned_gate(gate, start_ref, expected, pid_ns))
         continue;
-      }
+      if (try_once) return salias::detail::unexpected(Error::BackPressured);
       std::this_thread::yield();
     }
   }
@@ -837,7 +867,22 @@ class NamedChannelState {
     while (!channel_.try_quiesce_claims()) std::this_thread::yield();
   }
 
-  static Result<ProducerLease> acquire_clean_ordered(NamedControl& control) noexcept {
+  void try_unblock_ordered() noexcept {
+    if (!ready()) return;
+    auto& control = *control_ptr();
+    for (std::uint32_t i = 0; i < control.num_producers; ++i) {
+      if (!control.producers[i].owner.needs_recovery_scan(control.identity.pid_namespace)) continue;
+      auto gate = acquire_registration_gate(control, true);
+      if (!gate) return;
+      RegistrationGateGuard guard(&control, *gate);
+      if (enter_registration_barrier(control) && channel_.try_quiesce_claims()) {
+        (void)channel_.recover_abandoned();
+      }
+      return;
+    }
+  }
+
+  static Result<ProducerLease> acquire_clean_slot(NamedControl& control) noexcept {
     for (std::uint32_t id = 0; id < control.num_producers; ++id) {
       auto& owner = control.producers[id].owner;
       if (auto active = owner.try_acquire_clean(control.identity.pid_namespace)) {
@@ -871,6 +916,10 @@ class NamedChannelState {
     }
     wait_for_claims();
 
+    if (control.identity.persistent()) {
+      if (!channel_.recover_abandoned()) return salias::detail::unexpected(Error::RecoveryRequired);
+      return acquire_clean_slot(control);
+    }
     constexpr bool ordered = kOrdering<M> == channel::Order::Ordered;
     const auto pid_ns = control.identity.pid_namespace;
     bool saw_recovery = false;
@@ -905,7 +954,7 @@ class NamedChannelState {
       // 已验证的空闲槽可以归还，后面的死亡写者仍可能留下未提交预留。
       producer.owner.release(claimed->token);
     }
-    if constexpr (ordered) return acquire_clean_ordered(control);
+    if constexpr (ordered) return acquire_clean_slot(control);
     return salias::detail::unexpected(saw_recovery ? Error::RecoveryRequired
                                                    : Error::NoPublisherSlots);
   }
@@ -980,10 +1029,97 @@ class NamedChannelState {
   SharedChannel<M> channel_;
 };
 
+template <Mode M>
+Error check_protocol(const NamedControl& control, detail::SchemaDescriptor schema) noexcept {
+  if (control.fixed_payload_size != schema.payload_size || control.schema_id != schema.schema_id ||
+      control.schema_version != schema.version || control.schema_flags != (schema.typed ? 1u : 0u)) {
+    return Error::SchemaMismatch;
+  }
+  if (control.mode != static_cast<std::uint32_t>(M) ||
+      control.num_producers != control.identity.lanes) {
+    return Error::BadConfig;
+  }
+  return Error::Ok;
+}
+
+/// 连接和原段重开共用协议校验。重开时还需匹配创建配置与桥接方向。
+template <Mode M>
+Result<NamedChannelState<M>> attach_named_state(std::unique_ptr<shm_detail::NamedSegment> segment,
+                                                detail::SchemaDescriptor schema,
+                                                const Config* config = nullptr,
+                                                detail::ShmBridgeSlot bridge = detail::ShmBridgeSlot::None) {
+  const bool egress = bridge == detail::ShmBridgeSlot::Egress;
+  auto* control = reinterpret_cast<NamedControl*>(segment->base());
+  const auto error = check_protocol<M>(*control, schema);
+  if (error != Error::Ok) return salias::detail::unexpected(error);
+  if (config && (control->capacity != config->capacity ||
+                 control->num_producers != config->num_producers ||
+                 control->num_local_consumers != config->num_consumers ||
+                 control->num_consumers != config->num_consumers + (egress ? 1u : 0u) ||
+                 control->bridge_slot != static_cast<std::uint8_t>(bridge) ||
+                 control->profile != config->profile ||
+                 control->publication_window != detail::ipc_publication_window(*config) ||
+                 control->publication_window_messages != config->publication_window_messages)) {
+    return salias::detail::unexpected(Error::BadConfig);
+  }
+  const std::uint32_t sequence_domains =
+      kOrdering<M> == channel::Order::Ordered ? control->num_producers : 1;
+
+  // 未知协议值必须显式拒绝：否则本端可能不发 heavy fence，却与依赖它的发布端通信。
+  if (control->claim_fence_protocol >
+      static_cast<std::uint8_t>(platform::fence::ClaimFenceProtocol::kMembarrier)) {
+    return salias::detail::unexpected(Error::BadConfig);
+  }
+  if (!is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
+      control->num_producers > kMaxProducers || (kSingleProducer<M> && control->num_producers != 1) ||
+      control->num_local_consumers == 0 || control->num_local_consumers > kMaxLocalConsumers ||
+      (!kFanout<M> && control->num_local_consumers != 1) ||
+      control->num_consumers < control->num_local_consumers ||
+      control->num_consumers > control->num_local_consumers + 1u ||
+      !valid_frame_budget(control->capacity, control->publication_window,
+                          control->profile, schema.payload_size) ||
+      !channel::hybrid_detail::sequence_low_window_fits(
+          sequence_domains, control->publication_window)) {
+    return salias::detail::unexpected(Error::BadConfig);
+  }
+  const auto ring_spec = named_ring_spec_from_flags(control->flags);
+  if (!ring_spec || control->flags != segment->identity().flags ||
+      !is_valid_huge_capacity(control->capacity, ring_spec->huge)) {
+    return salias::detail::unexpected(Error::BadConfig);
+  }
+
+  std::vector<ring::MagicRing> rings;
+  rings.reserve(control->num_producers);
+  for (std::uint32_t producer_id = 0; producer_id < control->num_producers; ++producer_id) {
+    auto fd = segment->open_data_fd(producer_id, control->capacity);
+    if (!fd) {
+      return salias::detail::unexpected(fd.error());
+    }
+    auto ring = map_ring_from_fd(*fd, control->capacity, ring_spec->huge);
+    if (!ring) {
+      return salias::detail::unexpected(ring.error());
+    }
+    rings.push_back(std::move(ring).value());
+  }
+
+  // 同名重建必须先退役旧控制段。禁止旧控制段与新映射混用。
+  if (!segment->ready()) {
+    return salias::detail::unexpected(Error::NotFound);
+  }
+  if (!segment->creator_alive()) {
+    return salias::detail::unexpected(Error::SessionLost);
+  }
+  SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
+                           make_shared_control<M>(*control, segment.get()));
+  return NamedChannelState<M>(std::move(segment), std::move(channel));
+}
+
 /// @brief 创建者建立具名 channel：校验配置→建控制段与各 producer ring→写元数据→发布 ready。
 template <Mode M>
 Result<NamedChannelState<M>> create_named_state(const Config& config,
-                                                detail::SchemaDescriptor schema, bool egress) {
+                                                detail::SchemaDescriptor schema, bool open_existing,
+                                                detail::ShmBridgeSlot bridge) {
+  const bool egress = bridge == detail::ShmBridgeSlot::Egress;
   const auto capacity = config.capacity;
   const auto window = detail::ipc_publication_window(config);
   // Ordered 共用全局序号，其他环可同时领先。FIFO 仅需对比本环的序号。
@@ -1007,9 +1143,14 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
 #endif
 
   auto segment = shm_detail::NamedSegment::create(
-      config.name, reliable_layout(), config.shm_options, config.huge, config.num_producers, false);
+      config.name, reliable_layout(), config.shm_options, config.huge, config.num_producers, false,
+      open_existing);
   if (!segment) {
     return salias::detail::unexpected(segment.error());
+  }
+
+  if (!(*segment)->newly_created()) {
+    return attach_named_state<M>(std::move(*segment), schema, &config, bridge);
   }
 
   try {
@@ -1032,7 +1173,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
     // 其余字节已由系统零填充，此处直接写入通道元数据而不覆盖正在轮询的 ready 与 identity。
     auto* control = reinterpret_cast<NamedControl*>((*segment)->base());
     control->mode = static_cast<std::uint32_t>(M);
-    control->flags = shm_detail::encode_huge_flags(config.huge);
+    control->flags = (*segment)->identity().flags;
     control->capacity = capacity;
     control->fixed_payload_size = schema.payload_size;
     control->schema_id = schema.schema_id;
@@ -1041,6 +1182,7 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
     control->num_producers = config.num_producers;
     control->num_local_consumers = config.num_consumers;
     control->num_consumers = config.num_consumers + (egress ? 1u : 0u);
+    control->bridge_slot = static_cast<std::uint8_t>(bridge);
     control->profile = config.profile;
     control->publication_window = window;
     if (config.profile == Profile::LowLatency) {
@@ -1053,85 +1195,10 @@ Result<NamedChannelState<M>> create_named_state(const Config& config,
 
     SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
                              make_shared_control<M>(*control, segment->get()));
-    (*segment)->publish_ready();
     return NamedChannelState<M>(std::move(*segment), std::move(channel));
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
   }
-}
-
-/// @brief 以连接者身份挂载已存在的具名 channel：等待 ready→校验元数据→打开各 ring。
-template <Mode M>
-Result<NamedChannelState<M>> connect_named_state(std::string_view name,
-                                                 detail::SchemaDescriptor schema) {
-  if (!shm_detail::valid_name(name)) {
-    return salias::detail::unexpected(Error::BadConfig);
-  }
-  auto segment = shm_detail::NamedSegment::connect(name, reliable_layout(), false);
-  if (!segment) {
-    return salias::detail::unexpected(segment.error());
-  }
-  auto* control = reinterpret_cast<NamedControl*>((*segment)->base());
-  if (control->magic != kNamedMagic || control->version != kNamedVersion) {
-    return salias::detail::unexpected(Error::VersionMismatch);
-  }
-  if (control->fixed_payload_size != schema.payload_size ||
-      control->schema_id != schema.schema_id || control->schema_version != schema.version ||
-      control->schema_flags != (schema.typed ? 1u : 0u)) {
-    return salias::detail::unexpected(Error::SchemaMismatch);
-  }
-  const std::uint32_t sequence_domains =
-      kOrdering<M> == channel::Order::Ordered ? control->num_producers : 1;
-
-  // 未知协议值必须显式拒绝：否则本端可能不发 heavy fence，却与依赖它的发布端通信。
-  if (control->claim_fence_protocol >
-      static_cast<std::uint8_t>(platform::fence::ClaimFenceProtocol::kMembarrier)) {
-    return salias::detail::unexpected(Error::BadConfig);
-  }
-  if (control->mode != static_cast<std::uint32_t>(M) ||
-      !is_valid_ring_capacity(control->capacity) || control->num_producers == 0 ||
-      control->num_producers > kMaxProducers || (kSingleProducer<M> && control->num_producers != 1) ||
-      control->num_producers != (*segment)->identity().lanes ||
-      control->num_local_consumers == 0 || control->num_local_consumers > kMaxLocalConsumers ||
-      (!kFanout<M> && control->num_local_consumers != 1) ||
-      control->num_consumers < control->num_local_consumers ||
-      control->num_consumers > control->num_local_consumers + 1u ||
-      !valid_frame_budget(control->capacity, control->publication_window,
-                          control->profile, schema.payload_size) ||
-      !channel::hybrid_detail::sequence_low_window_fits(
-          sequence_domains, control->publication_window)) {
-    return salias::detail::unexpected(Error::BadConfig);
-  }
-  const auto ring_spec = named_ring_spec_from_flags(control->flags);
-  if (!ring_spec || control->flags != (*segment)->identity().flags ||
-      !is_valid_huge_capacity(control->capacity, ring_spec->huge)) {
-    return salias::detail::unexpected(Error::BadConfig);
-  }
-
-  std::vector<ring::MagicRing> rings;
-  rings.reserve(control->num_producers);
-  for (std::uint32_t producer_id = 0; producer_id < control->num_producers; ++producer_id) {
-    auto fd = (*segment)->open_data_fd(producer_id, control->capacity);
-    if (!fd) {
-      return salias::detail::unexpected(fd.error());
-    }
-    auto ring = map_ring_from_fd(*fd, control->capacity, ring_spec->huge);
-    if (!ring) {
-      return salias::detail::unexpected(ring.error());
-    }
-    rings.push_back(std::move(ring).value());
-  }
-
-  // 同名重建必须先退役旧控制段。禁止旧控制段与新映射混用。
-  if (!(*segment)->ready()) {
-    return salias::detail::unexpected(Error::NotFound);
-  }
-  if (!(*segment)->creator_alive()) {
-    return salias::detail::unexpected(Error::SessionLost);
-  }
-  SharedChannel<M> channel(std::move(rings), make_producer_states<M>(*control),
-                           make_shared_control<M>(*control, segment->get()));
-  return NamedChannelState<M>(std::move(*segment), std::move(channel));
 }
 
 /// @brief channel 模式特征，统一 create/connect 的入口分发。
@@ -1140,12 +1207,15 @@ template <Mode M>
 struct ChannelTraits {
   using State = NamedChannelState<M>;  ///< 该模式对应的具名状态类型。
   /// @brief 创建具名 channel。
-  static Result<State> create(const Config& config, detail::SchemaDescriptor schema, bool egress) {
-    return create_named_state<M>(config, schema, egress);
+  static Result<State> create(const Config& config, detail::SchemaDescriptor schema, bool open_existing,
+                              detail::ShmBridgeSlot bridge) {
+    return create_named_state<M>(config, schema, open_existing, bridge);
   }
   /// @brief 连接已存在的具名 channel。
   static Result<State> connect(std::string_view name, detail::SchemaDescriptor schema) {
-    return connect_named_state<M>(name, schema);
+    auto segment = shm_detail::NamedSegment::connect(name, reliable_layout());
+    if (!segment) return salias::detail::unexpected(segment.error());
+    return attach_named_state<M>(std::move(*segment), schema);
   }
 };
 
@@ -1208,6 +1278,7 @@ struct SubscriberEndpoint {
       : state(std::move(state_value)),
         registration(std::move(registration)),
         rx(state->channel.rx(this->registration.consumer_id(), this->registration.token())) {
+    state->channel.bind_recovery(rx);
     if (state->channel.profile() == Profile::LowLatency) {
       for (std::size_t i = 0; i < rx.poll_lanes(); ++i) rx.bind_poll_lane(i, lanes[i]);
     }
@@ -1243,18 +1314,48 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config) {
 }
 
 template <Mode M>
-Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
-    const Config& config, detail::SchemaDescriptor schema, bool egress) {
+Result<Channel<M>> Channel<M, RawPayloadSchema>::open_or_create(const Config& config) {
+  return create_with_schema(config, detail::kRawPayloadSchema, true);
+}
+
+template <Mode M>
+Result<void> Channel<M, RawPayloadSchema>::unlink(std::string_view name) {
+  return unlink_with_schema(name, detail::kRawPayloadSchema);
+}
+
+template <Mode M>
+Result<void> Channel<M, RawPayloadSchema>::unlink_with_schema(
+    std::string_view name, detail::SchemaDescriptor schema) {
   try {
-    if (!is_valid_huge_capacity(config.capacity, config.huge)) return salias::detail::unexpected(Error::BadConfig);
-    auto named = ChannelTraits<M>::create(config, schema, egress);
-    if (!named) {
-      return salias::detail::unexpected(named.error());
-    }
-    return Channel(std::make_shared<ChannelState<M>>(std::move(named).value()));
+    return shm_detail::NamedSegment::unlink(name, reliable_layout(), [schema](const std::byte* base) {
+      return check_protocol<M>(*reinterpret_cast<const NamedControl*>(base), schema);
+    });
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
   }
+}
+
+template <Mode M>
+Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
+    const Config& config, detail::SchemaDescriptor schema, bool open_existing,
+    detail::ShmBridgeSlot bridge) {
+  try {
+    if (!is_valid_huge_capacity(config.capacity, config.huge)) return salias::detail::unexpected(Error::BadConfig);
+    auto named = ChannelTraits<M>::create(config, schema, open_existing, bridge);
+    if (!named) {
+      return salias::detail::unexpected(named.error());
+    }
+    auto state = std::make_shared<ChannelState<M>>(std::move(*named));
+    if (bridge == detail::ShmBridgeSlot::None) state->channel.publish_ready();
+    return Channel(std::move(state));
+  } catch (const std::bad_alloc&) {
+    return salias::detail::unexpected(Error::OutOfMemory);
+  }
+}
+
+template <Mode M>
+void Channel<M, RawPayloadSchema>::publish_ready() noexcept {
+  state_->channel.publish_ready();
 }
 
 /// @brief 静态工厂：连接已存在的具名 channel。

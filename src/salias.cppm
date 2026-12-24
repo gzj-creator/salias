@@ -35,6 +35,7 @@ using ::salias::Publisher;
 using ::salias::RawPayloadSchema;
 using ::salias::Result;
 using ::salias::Schema;
+using ::salias::ShmLifetime;
 using ::salias::ShmOptions;
 using ::salias::ShmPermissions;
 using ::salias::Subscriber;

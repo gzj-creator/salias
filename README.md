@@ -4,8 +4,9 @@ salias 是一个 C++23 消息库，支持同机共享内存、跨机 UDP 和连�
 同机进程通过名称连接，无需单独运行消息服务。
 只用 **mcpp** 构建和管理依赖，支持头文件和 `import salias;` 两种写法。
 
-**从 v7.0.0 升级到 v8.0.1**　原 `LatestMpmcChannel` 迁移到 `LatestChannel`。
-三种共享内存通道的布局均已变化。请先排空消息并停止旧进程，统一重编并重建通道。
+**升级到 v8.1.0**　请统一重编库、模块和下游应用。从 v8.0.x 升级时，先排空并重建旧版
+`Channel` 的 Both 桥接通道和非 SPSC 的 `FixedChannel`。从 v7.0.0 升级还需将
+`LatestMpmcChannel` 迁移到 `LatestChannel`，并重建所有共享内存通道。
 详见[迁移表](doc/migration/channel-api-convergence.md)。
 
 ## 快速开始
@@ -50,7 +51,31 @@ int main() {
 
 拆成两个进程时，创建端保留 `Quotes::create({.name = "quotes"})` 和订阅代码，
 发布端用 `Quotes::connect("quotes")` 取得通道后调用相同的 `publisher()` 和 `send()`。
-连接方自动读取创建方选择的协议和窗口。[跨进程示例](example/simple/README.md)包含启动顺序和错误处理。
+连接方自动读取创建方选择的协议和窗口。[跨进程示例](example/ipc/simple/README.md)包含启动顺序和错误处理。
+
+## 发布端重启后继续使用原通道
+
+默认的 `ShmLifetime::Scoped` 随创建方最后一个句柄释放。需要由发布端建段、订阅端跨发布进程重启继续读时，
+发布端首次启动和后续重启都可以使用同一段代码。
+
+```cpp
+auto channel = Quotes::open_or_create({
+    .name = "quotes",
+    .shm_options = {.lifetime = salias::ShmLifetime::Persistent},
+});
+if (!channel) return 1;
+auto pub = channel->publisher();
+if (!pub) return 2;  // 按 pub.error() 区分槽位占用和需要恢复的情况
+```
+
+订阅端用 `Quotes::connect("quotes")` 和 `subscriber()` 注册一次。发布进程在写入途中退出时，
+新发布端取得 `publisher()` 后可继续发送。原订阅端保留游标，只读完整提交的消息，无需重连。
+FIFO 通常直接复用未提交的尾部。已有后续提交或已分配跨发布者全局序号时，订阅端自动跳过缺口。
+
+仅在业务下线、停止发布并排空消息后调用 `Quotes::unlink("quotes")`。
+共享内存只在本机系统保留它期间有效，机器重启后可能丢失。已有段的身份或元数据无法验证时，
+请检查 `RecoveryRequired` 的原因，避免自动删段。
+参见[三类通道的恢复边界](doc/11-L7-api.md#持久共享内存)。
 
 ## 选哪种通道
 
@@ -107,8 +132,10 @@ using RecentBytes = salias::LatestChannel<salias::LatestTopology::Spmc, salias::
 ```bash
 mcpp build --release
 mcpp test
+mcpp test --profile release persistent_recovery_test
 mcpp run --release --features examples salias_example_simple_fifo_mpsc
 mcpp run --release --features benchmarks salias_bench_channel_stress
+mcpp run --release --features benchmarks salias_bench_channel_stress -- --compare-lifetimes
 mcpp run --release --features benchmarks salias_latest_ring_bench
 ```
 
@@ -135,6 +162,11 @@ bash checks/verify.sh --ipc
 Aeron 1.52.0 仅供 Linux 对照工具使用，从仓库自带的源码归档构建。
 
 ## 性能与文档
+
+`salias_bench_channel_stress --compare-lifetimes` 交替测量 Scoped 和 Persistent。
+每种配置预热一轮、计时十轮，报告每条 64 B 消息的平均耗时。建段、申请端点和清理都在计时区间外。
+多写者 Ordered 需要原子分配全局序号。若业务允许攒批，可比较 `ordered_2p_64b_poll` 和
+`ordered_2p_64b_batch8_poll`，后者用 `send_batch` 一次预留最多 8 条消息。
 
 [合并后的同机对照](doc/v7-integration.md)分别给出公开固定槽接口、底层 Fast Ring、通用 FIFO
 和 Aeron 的数据，并用相同负载比较 v6.2.1 和 v7.0.0。历史结果可在

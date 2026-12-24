@@ -429,6 +429,7 @@ TEST(ShmLifecycleTest, ConcurrentRecreateHasExactlyOneWinner) {
 
   constexpr int kContenders = 4;
   Pipe go_pipe;
+  Pipe release;
   std::vector<pid_t> pids;
   std::vector<int> result_fds;
   for (int i = 0; i < kContenders; ++i) {
@@ -439,17 +440,20 @@ TEST(ShmLifecycleTest, ConcurrentRecreateHasExactlyOneWinner) {
     if (pid == 0) {
       ::close(res_pipe[0]);
       go_pipe.close_write();
+      release.close_write();
       char ch = 0;
       if (::read(go_pipe.fds[0], &ch, 1) != 1) ::_exit(10);
-      auto r = Reliable::create({
-          .name = name,
-          .capacity = 16384,
-          .shm_options = {.on_existing = OnExisting::RecreateIfStale},
-      });
-      const std::uint8_t code = r ? 0u : static_cast<std::uint8_t>(r.error());
-      static_cast<void>(::write(res_pipe[1], &code, 1));
-      // Keep the winning channel alive until parent closes pipe so others observe AlreadyExists.
-      std::this_thread::sleep_for(std::chrono::milliseconds{80});
+      {
+        auto r = Reliable::create({
+            .name = name,
+            .capacity = 16384,
+            .shm_options = {.on_existing = OnExisting::RecreateIfStale},
+        });
+        const std::uint8_t code = r ? 0u : static_cast<std::uint8_t>(r.error());
+        static_cast<void>(::write(res_pipe[1], &code, 1));
+        // Keep the winner alive until all results arrive, then run its Scoped destructor.
+        if (r) release.wait_byte();
+      }
       ::_exit(0);
     }
     ::close(res_pipe[1]);
@@ -468,6 +472,7 @@ TEST(ShmLifecycleTest, ConcurrentRecreateHasExactlyOneWinner) {
     if (code == 0) ++winners;
     else if (code == static_cast<std::uint8_t>(Error::AlreadyExists)) ++already_exists;
   }
+  release.close_write();
   for (pid_t pid : pids) {
     wait_child_status(pid);
   }
@@ -1162,13 +1167,15 @@ TEST(ShmLifecycleTest, EdgeCasesStoppedProcessPidReuseNamespaceUidForkLegacyAndF
     if (child == 0) {
       ready.close_read();
       hold.close_write();
-      auto ch = Reliable::create({.name = name, .capacity = 16384});
-      auto lat = Latest::create(name);
-      if (!ch || !lat) ::_exit(2);
-      auto lp = lat->publisher();
-      if (!lp) ::_exit(3);
-      ready.signal_byte('R');
-      hold.wait_byte();
+      {
+        auto ch = Reliable::create({.name = name, .capacity = 16384});
+        auto lat = Latest::create(name);
+        if (!ch || !lat) ::_exit(2);
+        auto lp = lat->publisher();
+        if (!lp) ::_exit(3);
+        ready.signal_byte('R');
+        hold.wait_byte();
+      }
       ::_exit(0);
     }
     ready.close_write();
@@ -1374,6 +1381,7 @@ TEST(ShmLifecycleTest, PermissionsEnumMappingDefaultsInvalidEnumAndUmaskInvarian
   const ShmOptions defaults{};
   EXPECT_EQ(defaults.permissions, ShmPermissions::OwnerOnly);
   EXPECT_EQ(defaults.on_existing, OnExisting::Exclusive);
+  EXPECT_EQ(defaults.lifetime, salias::ShmLifetime::Scoped);
   EXPECT_EQ(Config{}.shm_options.permissions, ShmPermissions::OwnerOnly);
   EXPECT_EQ(Config{}.shm_options.on_existing, OnExisting::Exclusive);
 
@@ -1837,5 +1845,396 @@ TEST(ShmLifecycleTest, MainThreadPthreadExitWithSurvivingWorkerRemainsAlive) {
   EXPECT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
 }
 #endif
+
+
+constexpr ShmOptions kPersistent{.lifetime = salias::ShmLifetime::Persistent};
+
+template <class Channel>
+struct PersistentName {
+  std::string name = unique_name("persistent");
+  ~PersistentName() { (void)Channel::unlink(name); }
+};
+
+// The creator is the actual writer. Keep the original subscriber alive through
+// its death, including an interval longer than the blocking liveness probe.
+template <class Channel, class Open>
+void check_creator_restart(Open open) {
+  PersistentName<Channel> resource;
+  const auto& name = resource.name;
+  Pipe status;
+  Pipe command;
+  const auto pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    status.close_read();
+    command.close_write();
+    auto ch = open(name);
+    if (!ch) ::_exit(2);
+    auto pub = ch->publisher();
+    if (!pub) ::_exit(3);
+    status.signal_byte();
+    if (!command.wait_byte() || !pub->send(Tick{41, 410})) ::_exit(4);
+    status.signal_byte();
+    command.wait_byte();
+    ::_exit(0);
+  }
+  status.close_write();
+  command.close_read();
+  ASSERT_TRUE(status.wait_byte());
+  auto reader = Channel::connect(name).value();
+  auto sub = reader.subscriber().value();
+  auto contender = open(name).value();
+  EXPECT_EQ(contender.publisher().error(), Error::NoPublisherSlots);
+  command.signal_byte();
+  ASSERT_TRUE(status.wait_byte());
+  ASSERT_EQ(::kill(pid, SIGKILL), 0);
+  ASSERT_TRUE(WIFSIGNALED(wait_child_status(pid)));
+  EXPECT_TRUE(reader.alive());
+  EXPECT_TRUE(sub.alive());
+  EXPECT_TRUE(Channel::connect(name));
+  auto first = sub.try_recv_copy().value();
+  ASSERT_TRUE(first);
+  EXPECT_EQ(first->seq, 41u);
+
+  auto restarted = open(name).value();
+  auto writer = restarted.publisher().value();
+  if constexpr (requires { sub.recv_copy(); }) {
+    std::thread waiting([&] {
+      auto received = sub.recv_copy();
+      ASSERT_TRUE(received);
+      EXPECT_EQ(received->seq, 42u);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds{45});
+    EXPECT_TRUE(writer.send(Tick{42, 420}));
+    waiting.join();
+  } else {
+    ASSERT_TRUE(writer.send(Tick{42, 420}));
+    auto received = sub.try_recv_copy().value();
+    ASSERT_TRUE(received);
+    EXPECT_EQ(received->seq, 42u);
+  }
+  ASSERT_TRUE(Channel::unlink(name));
+  EXPECT_FALSE(reader.alive());
+  EXPECT_FALSE(sub.alive());
+  EXPECT_FALSE(writer.alive());
+  EXPECT_EQ(restarted.publisher().error(), Error::SessionLost);
+  EXPECT_EQ(reader.subscriber().error(), Error::SessionLost);
+  EXPECT_EQ(Channel::unlink(name).error(), Error::NotFound);
+}
+
+TEST(ShmPersistenceTest, CreatorWriterKilledOriginalReaderContinuesAllFamilies) {
+  using Reliable = salias::Channel<Mode::FifoSpsc, TickSchema>;
+  using Ordered = salias::Channel<Mode::OrderedMpmc, TickSchema>;
+  using Fixed = salias::FixedChannel<FixedTopology::Spsc, TickSchema, 8>;
+  using Latest = salias::LatestChannel<LatestTopology::Spmc, TickSchema, 8>;
+  check_creator_restart<Reliable>([](const std::string& name) {
+    return Reliable::open_or_create({.name = name, .capacity = 16384, .shm_options = kPersistent});
+  });
+  check_creator_restart<Ordered>([](const std::string& name) {
+    return Ordered::open_or_create({.name = name, .capacity = 16384,
+                                    .profile = salias::Profile::LowLatency, .shm_options = kPersistent});
+  });
+  check_creator_restart<Fixed>([](const std::string& name) {
+    return Fixed::open_or_create(name, HugePage::None, kPersistent);
+  });
+  check_creator_restart<Latest>([](const std::string& name) {
+    return Latest::open_or_create(name, HugePage::None, kPersistent);
+  });
+}
+
+TEST(ShmPersistenceTest, CloseAllReopenCheckConfigurationAndWakeOnUnlink) {
+  using Chan = salias::Channel<Mode::FifoMpsc>;
+  using Other = salias::Channel<Mode::FifoMpsc, TickSchema>;
+  using Ordered = salias::Channel<Mode::OrderedMpsc>;
+  PersistentName<Chan> resource;
+  const auto& name = resource.name;
+  const auto control = shm::control_shm_name_for(shm::Family::Reliable, name);
+  const Config cfg{.name = name, .capacity = 16384, .num_producers = 2,
+                   .publication_window_messages = 4, .shm_options = kPersistent};
+  ASSERT_TRUE(Chan::create(cfg));
+  auto old = read_control_identity(control);
+  EXPECT_TRUE(old.persistent());
+  EXPECT_EQ(Chan::create(cfg).error(), Error::AlreadyExists);
+  EXPECT_EQ(Other::unlink(name).error(), Error::SchemaMismatch);
+  EXPECT_EQ(Ordered::unlink(name).error(), Error::BadConfig);
+  EXPECT_EQ(Other::open_or_create(cfg).error(), Error::SchemaMismatch);
+  for (auto mutate : std::array<void (*)(Config&), 8>{
+           [](Config& c) { c.capacity *= 2; },
+           [](Config& c) { c.num_producers = 1; },
+           [](Config& c) { c.profile = salias::Profile::LowLatency; },
+           [](Config& c) { c.publication_window = 8192; },
+           [](Config& c) { c.publication_window_messages = 0; },
+           [](Config& c) { c.shm_options.permissions = ShmPermissions::GroupReadWrite; },
+           [](Config& c) { c.shm_options.lifetime = salias::ShmLifetime::Scoped; },
+           [](Config& c) { c.shm_options.lifetime = static_cast<salias::ShmLifetime>(99); }}) {
+    auto mismatch = cfg;
+    mutate(mismatch);
+    EXPECT_EQ(Chan::open_or_create(mismatch).error(), Error::BadConfig);
+  }
+  auto reader = Chan::connect(name).value();
+  auto sub = reader.subscriber().value();
+  auto ch = Chan::open_or_create(cfg).value();
+  EXPECT_EQ(read_control_identity(control), old);
+  EXPECT_EQ(ch.connected_consumer_count(), 1u);
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(pub.send(Tick{91, 910}));
+  std::thread blocked([&] {
+    auto result = sub.recv_copy<Tick>();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result->seq, 91u);
+    EXPECT_EQ(sub.recv_result().error(), Error::SessionLost);
+  });
+  std::this_thread::sleep_for(std::chrono::milliseconds{5});
+  EXPECT_TRUE(Chan::unlink(name));
+  blocked.join();
+  EXPECT_FALSE(ch.alive());
+  for (std::size_t i = 0; i < old.lanes; ++i) {
+    EXPECT_EQ(::shm_open(shm::data_shm_name_for(old.family, old.instance, i).c_str(), O_RDONLY, 0), -1);
+  }
+  auto replacement = Chan::open_or_create(cfg).value();
+  EXPECT_NE(read_control_identity(control).instance, old.instance);
+  EXPECT_FALSE(sub.alive());
+  EXPECT_TRUE(replacement.alive());
+  EXPECT_EQ(replacement.connected_consumer_count(), 0u);
+  ASSERT_TRUE(Chan::unlink(name));
+  auto scoped = Chan::create({.name = name, .capacity = 16384}).value();
+  EXPECT_EQ(Chan::unlink(name).error(), Error::BadConfig);
+  EXPECT_TRUE(scoped.alive());
+}
+
+TEST(ShmPersistenceTest, StalePolicyCannotEraseAnInterruptedOrderedReservation) {
+  using Chan = salias::Channel<Mode::OrderedMpsc>;
+  PersistentName<Chan> resource;
+  const auto& name = resource.name;
+  Config cfg{.name = name, .capacity = 16384, .num_producers = 2, .shm_options = kPersistent};
+  run_and_kill_child(SIGKILL, [&](Pipe& ready, Pipe& hold) {
+    auto ch = Chan::create(cfg);
+    if (!ch) ::_exit(2);
+    auto pub = ch->publisher();
+    if (!pub) ::_exit(3);
+    auto claim = pub->try_claim(sizeof(Tick));
+    if (!claim) ::_exit(4);
+    ready.signal_byte();
+    hold.wait_byte();
+  });
+  const auto ctl = shm::control_shm_name_for(shm::Family::Reliable, name);
+  const auto old = read_control_identity(ctl);
+  cfg.shm_options.on_existing = OnExisting::RecreateIfStale;
+  EXPECT_EQ(Chan::create(cfg).error(), Error::AlreadyExists);
+  auto resumed = Chan::open_or_create(cfg).value();
+  EXPECT_TRUE(resumed.publisher());
+  cfg.shm_options.lifetime = salias::ShmLifetime::Scoped;
+  EXPECT_EQ(Chan::create(cfg).error(), Error::AlreadyExists);
+  EXPECT_EQ(read_control_identity(ctl), old);
+  ASSERT_TRUE(Chan::unlink(name));
+  EXPECT_FALSE(resumed.alive());
+}
+
+TEST(ShmPersistenceTest, RejectsLegacyPersistentRingsWithoutReplacingThem) {
+  using Ch = salias::Channel<Mode::OrderedMpsc>;
+  PersistentName<Ch> resource;
+  Config cfg{.name = resource.name, .capacity = 16384, .num_producers = 2, .shm_options = kPersistent};
+  ASSERT_TRUE(Ch::create(cfg));
+  const auto ctl = shm::control_shm_name_for(shm::Family::Reliable, cfg.name);
+  const auto original = read_control_identity(ctl);
+  ASSERT_NE(original.flags & shm::kRecoverableFlag, 0u);
+  // Simulate the earlier v18 layout with no recoverable cursors. Both flag
+  // words agree, so an ordinary control/identity consistency check would pass.
+  auto legacy = original;
+  legacy.flags &= ~shm::kRecoverableFlag;
+  constexpr auto flags_offset = 12u;
+  ASSERT_TRUE(patch_control_bytes(ctl, flags_offset, &legacy.flags, sizeof(legacy.flags)));
+  ASSERT_TRUE(patch_control_bytes(ctl, shm::kIdentityOffset, &legacy, sizeof(legacy)));
+  EXPECT_EQ(Ch::connect(cfg.name).error(), Error::VersionMismatch);
+  cfg.shm_options.on_existing = OnExisting::RecreateIfStale;
+  EXPECT_EQ(Ch::open_or_create(cfg).error(), Error::VersionMismatch);
+  EXPECT_EQ(Ch::create(cfg).error(), Error::AlreadyExists);
+  EXPECT_EQ(read_control_identity(ctl), legacy);
+  EXPECT_TRUE(Ch::unlink(cfg.name));
+}
+
+template <FixedTopology topology>
+void check_fixed_positions() {
+  using Chan = salias::FixedChannel<topology, TickSchema, 8>;
+  auto writer = [](Chan& c) {
+    if constexpr (Chan::producer_count() == 1) return c.publisher();
+    else return c.publisher(1);
+  };
+  auto reader = [](Chan& c) {
+    if constexpr (Chan::consumer_count() == 1) return c.subscriber();
+    else return c.subscriber(1);
+  };
+  PersistentName<Chan> resource;
+  const auto& name = resource.name;
+  auto open = [&] { return Chan::open_or_create(name, HugePage::None, kPersistent).value(); };
+  std::uint64_t next = 0;
+  for (std::size_t fill = 0; fill <= Chan::capacity_slots(); ++fill) {
+    SCOPED_TRACE(fill);
+    {
+      auto ch = open();
+      auto pub = writer(ch).value();
+      auto second = Chan::connect(name).value();
+      EXPECT_EQ(writer(second).error(), Error::NoPublisherSlots);
+      for (std::size_t i = 0; i < fill; ++i) ASSERT_TRUE(pub.send(Tick{next + i, 1}));
+    }
+    auto ch = open();
+    auto pub = writer(ch).value();
+    auto sub = reader(ch).value();
+    EXPECT_EQ(reader(ch).error(), Error::NoSubscriberSlots);
+    for (std::size_t i = fill; i < Chan::capacity_slots(); ++i) {
+      ASSERT_TRUE(pub.send(Tick{next + i, 2}));
+    }
+    EXPECT_EQ(pub.send(Tick{}).error(), Error::BackPressured);
+    for (std::size_t i = 0; i < Chan::capacity_slots(); ++i) {
+      auto msg = sub.try_recv_copy().value();
+      ASSERT_TRUE(msg);
+      EXPECT_EQ(msg->seq, next + i);
+      EXPECT_EQ(msg->checksum, i < fill ? 1u : 2u);
+    }
+    if constexpr (Chan::consumer_count() > 1) {
+      EXPECT_EQ(pub.send(Tick{}).error(), Error::BackPressured);
+      auto slow = ch.subscriber(0).value();
+      EXPECT_EQ(slow.poll([](const Tick&) noexcept {}), Chan::capacity_slots());
+    }
+    next += Chan::capacity_slots();
+  }
+  ASSERT_TRUE(Chan::unlink(name));
+}
+
+TEST(ShmPersistenceTest, FixedRecoversEveryFillAndIndependentCursorsAcrossWraps) {
+  check_fixed_positions<FixedTopology::Spsc>();
+  check_fixed_positions<FixedTopology::Mpsc>();
+  check_fixed_positions<FixedTopology::Spmc>();
+  check_fixed_positions<FixedTopology::Mpmc>();
+}
+
+TEST(ShmLifecycleTest, FixedRejectsDifferentTopologyWithIdenticalRingSize) {
+  using Spmc = salias::FixedChannel<FixedTopology::Spmc, TickSchema, 8, 1, 1>;
+  using Spsc = salias::FixedChannel<FixedTopology::Spsc, TickSchema, 8>;
+  static_assert(Spmc::Ring::required_storage_size() == Spsc::Ring::required_storage_size());
+  for (auto options : {ShmOptions{}, kPersistent}) {
+    SCOPED_TRACE(options.lifetime == salias::ShmLifetime::Scoped ? "Scoped" : "Persistent");
+    PersistentName<Spmc> resource;
+    const auto& name = resource.name;
+    auto owner = Spmc::create(name, HugePage::None, options);
+    ASSERT_TRUE(owner);
+    EXPECT_EQ(Spsc::connect(name), salias::unexpected(Error::BadConfig));
+    EXPECT_EQ(Spsc::open_or_create(name, HugePage::None, options),
+              salias::unexpected(Error::BadConfig));
+    EXPECT_TRUE(Spmc::connect(name));
+    EXPECT_TRUE(Spmc::open_or_create(name, HugePage::None, options));
+  }
+}
+
+TEST(ShmPersistenceTest, FixedClaimAndDeadConsumerDoNotCorruptCommittedPrefix) {
+  using Chan = salias::FixedChannel<FixedTopology::Spsc, TickSchema, 8>;
+  using Other = salias::FixedChannel<FixedTopology::Spmc, TickSchema, 8, 1, 1>;
+  PersistentName<Chan> resource;
+  const auto& name = resource.name;
+  run_and_kill_child(SIGKILL, [&](Pipe& ready, Pipe& hold) {
+    auto ch = Chan::create(name, HugePage::None, kPersistent).value();
+    auto sub = ch.subscriber().value();
+    auto pub = ch.publisher().value();
+    if (!pub.send(Tick{1, 1}) || !sub.try_recv_copy().value() || !pub.send(Tick{2, 2})) ::_exit(2);
+    auto claim = pub.try_claim().value();
+    std::memset(claim.payload().data(), 0xff, claim.payload().size());
+    ready.signal_byte();
+    hold.wait_byte();
+  });
+  EXPECT_EQ(Other::unlink(name).error(), Error::BadConfig);
+  auto ch = Chan::open_or_create(name, HugePage::None, kPersistent).value();
+  auto sub = ch.subscriber().value();
+  {
+    auto held = ch.publisher().value().try_claim().value();
+    EXPECT_EQ(ch.publisher().error(), Error::NoPublisherSlots);
+    EXPECT_FALSE(held.payload().empty());
+  }
+  auto pub = ch.publisher().value();
+  ASSERT_TRUE(pub.send(Tick{3, 3}));
+  EXPECT_EQ(sub.try_recv_copy().value().value().seq, 2u);
+  EXPECT_EQ(sub.try_recv_copy().value().value().seq, 3u);
+  EXPECT_FALSE(sub.try_recv_copy().value());
+}
+
+TEST(ShmPersistenceTest, ConcurrentOpenOrCreateDoesNotReinitializeOrDuplicateFixedLeases) {
+  using Chan = salias::FixedChannel<FixedTopology::Spsc, TickSchema, 8>;
+  PersistentName<Chan> resource;
+  constexpr int count = 8;
+  std::array<std::optional<Chan::Publisher>, count> held;
+  std::array<std::thread, count> threads;
+  for (int i = 0; i < count; ++i) {
+    threads[i] = std::thread([&, i] {
+      auto opened = Chan::open_or_create(resource.name, HugePage::None, kPersistent);
+      ASSERT_TRUE(opened);
+      auto pub = opened->publisher();
+      if (pub) {
+        ASSERT_TRUE(pub->send(Tick{17, 1}));
+        held[i].emplace(std::move(*pub));
+      } else {
+        EXPECT_EQ(pub.error(), Error::NoPublisherSlots);
+      }
+    });
+  }
+  for (auto& thread : threads) thread.join();
+  EXPECT_EQ(std::count_if(held.begin(), held.end(), [](auto& p) { return p.has_value(); }), 1);
+  auto sub = Chan::connect(resource.name).value().subscriber().value();
+  EXPECT_EQ(sub.try_recv_copy().value().value().seq, 17u);
+}
+
+TEST(ShmPersistenceTest, RawLatestReopensWritableAndUnlinksEveryLane) {
+  using Chan = salias::LatestChannel<LatestTopology::Mpmc, RawPayloadSchema, 16384, 2>;
+  using Wrong = salias::LatestChannel<LatestTopology::Mpmc, RawPayloadSchema, 32768, 2>;
+  PersistentName<Chan> resource;
+  const auto& name = resource.name;
+  ASSERT_TRUE(Chan::create(name, HugePage::None, kPersistent));
+  auto sub = Chan::connect(name).value().subscriber().value();
+  const auto id = read_control_identity(shm::control_shm_name_for(shm::Family::Latest, name));
+  EXPECT_EQ(Wrong::unlink(name).error(), Error::BadConfig);
+  EXPECT_EQ(Wrong::open_or_create(name, HugePage::None, kPersistent).error(), Error::BadConfig);
+  for (int i = 0; i < 64; ++i) {
+    auto w = Chan::open_or_create(name, HugePage::None, kPersistent).value();
+    auto pub = w.publisher(i % 2).value();
+    std::array<std::byte, 1024> input{};
+    input.front() = input.back() = static_cast<std::byte>(i);
+    ASSERT_TRUE(pub.send(input));
+    std::array<std::byte, 1024> dst{};
+    EXPECT_EQ(sub.try_recv_copy(dst).value().value(), input.size());
+    EXPECT_EQ(dst, input);
+  }
+  ASSERT_TRUE(Chan::unlink(name));
+  EXPECT_FALSE(sub.alive());
+  for (std::size_t i = 0; i <= id.lanes; ++i) {
+    EXPECT_EQ(::shm_open(shm::data_shm_name_for(id.family, id.instance, i).c_str(), O_RDONLY, 0), -1);
+  }
+}
+
+TEST(ShmPersistenceTest, InterruptedCreateAndUnlinkAreRecoverable) {
+  using Chan = salias::Channel<Mode::FifoMpsc>;
+  for (auto point : {shm::FaultPoint::AfterControlOpen, shm::FaultPoint::AfterInitPublish,
+                     shm::FaultPoint::AfterFirstDataCreate,
+                     shm::FaultPoint::DuringRetireAfterFirstDataUnlink}) {
+    PersistentName<Chan> resource;
+    Config cfg{.name = resource.name, .capacity = 16384, .num_producers = 2, .shm_options = kPersistent};
+    const bool removing = point == shm::FaultPoint::DuringRetireAfterFirstDataUnlink;
+    if (removing) {
+      ASSERT_TRUE(Chan::create(cfg));
+    }
+    run_and_kill_child(SIGKILL, [&](Pipe& ready, Pipe& hold) {
+      g_target_fault = point;
+      g_fault_ready_fd = ready.fds[1];
+      g_fault_hold_fd = hold.fds[0];
+      shm::set_fault_hook_for_testing(pipe_fault_hook);
+      if (removing) (void)Chan::unlink(cfg.name);
+      else (void)Chan::open_or_create(cfg);
+      ::_exit(9);
+    });
+    if (removing) {
+      ASSERT_TRUE(Chan::unlink(cfg.name));
+    }
+    auto opened = Chan::open_or_create(cfg);
+    ASSERT_TRUE(opened);
+    ASSERT_TRUE(opened->publisher());
+  }
+}
 
 }  // namespace

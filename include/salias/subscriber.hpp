@@ -25,7 +25,7 @@
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
 namespace detail::both {
-struct EgressAccess;
+struct BridgeAccess;
 template <Mode, class> class VarEgressEngine;
 }
 
@@ -108,7 +108,7 @@ class Subscriber<M, RawPayloadSchema> {
   /**
    * @brief 阻塞等待直到有一条已提交消息可读，或通道退役/失效时返回明确错误。
    * @retval Message 可读消息的借用视图，处理后须调用 release()。
-   * @retval Error::SessionLost 通道已退役或创建进程已退出。
+   * @retval Error::SessionLost 通道已退役或 Scoped 通道的创建进程已退出。
    * @retval Error::BadConfig 当前端点无效。
    */
   [[nodiscard]] Result<Message> recv_result() noexcept;
@@ -118,7 +118,7 @@ class Subscriber<M, RawPayloadSchema> {
    * @tparam T 可按对象表示复制的固定大小消息类型。
    * @return 本地拥有的 T；不可恢复错误直接返回。
    * @retval Error::PayloadSizeMismatch 首条收到的消息长度不匹配；该消息已释放。
-   * @retval Error::SessionLost 通道已退役或创建进程已退出。
+   * @retval Error::SessionLost 通道已退役或 Scoped 通道的创建进程已退出。
    * @retval Error::BadConfig 当前端点无效。
    * @note 与 try_recv_copy() 一样不分配堆内存，返回值脱离共享 ring 生命周期有效。
    */
@@ -131,7 +131,7 @@ class Subscriber<M, RawPayloadSchema> {
     return copy_received<T>(*message);
   }
 
-  /// @return 底层通道实例仍就绪且创建进程未确认死亡时返回 true。
+  /// 持久通道检查就绪状态，Scoped 还要求创建进程未确认死亡。
   [[nodiscard]] bool alive() const noexcept;
 
   /**
@@ -309,7 +309,7 @@ class Subscriber<M, Schema> {
  private:
   bool ready() const noexcept { return subscriber_.ready(); }
   template <Mode, class, Transport> friend class Subscriber;
-  friend struct detail::both::EgressAccess;
+  friend struct detail::both::BridgeAccess;
   template <Mode, class> friend class detail::both::VarEgressEngine;
   explicit Subscriber(Subscriber<M, RawPayloadSchema> subscriber) noexcept
       : subscriber_(std::move(subscriber)) {}

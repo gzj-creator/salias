@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -52,6 +53,13 @@ inline constexpr std::uint32_t kStageReady = 1;
 inline constexpr std::uint32_t kStageRetired = 2;
 inline constexpr std::uint32_t kStageInitializing = 3;
 
+// Kept outside the huge-page encoding so older implementations reject persistent
+// instances even during stale recovery. Scoped instances keep their wire image.
+inline constexpr std::uint32_t kPersistentFlag = 1u << 3;
+// Reliable rings with recoverable reservations are incompatible with earlier
+// persistent rings. Old implementations reject this bit before mapping data.
+inline constexpr std::uint32_t kRecoverableFlag = 1u << 4;
+
 // Offset 128 is reserved in each control layout. The public name identifies the control
 // object only. A fresh instance number keeps a late attach away from replacement data.
 struct Identity {
@@ -67,6 +75,11 @@ struct Identity {
   std::uint32_t flags = 0;
   Family family = Family::Reliable;
   std::uint32_t raw = 0;
+  bool persistent() const noexcept { return (flags & kPersistentFlag) != 0; }
+  std::optional<HugePage> huge() const noexcept {
+    const auto allowed = persistent() && family == Family::Reliable ? kRecoverableFlag : 0u;
+    return decode_huge_flags(flags & ~(kPersistentFlag | allowed));
+  }
   bool operator==(const Identity&) const = default;
 };
 inline constexpr std::size_t kIdentityOffset = 128;
@@ -78,6 +91,7 @@ struct Layout {
   std::uint32_t version = 0;
   std::size_t magic_size = 8;
   std::size_t version_offset = 8;
+  std::size_t flags_offset = 0;
   std::size_t ready_offset = 0;
   std::size_t wait_word_offset = std::numeric_limits<std::size_t>::max();
   std::size_t min_length = 0;
@@ -96,18 +110,23 @@ enum class FaultPoint : std::uint8_t {
   AfterInitPublish,
   AfterFirstDataCreate,
   DuringRetireAfterFirstDataUnlink,
+  BeforeRecoveredTailPublish,
 };
 using FaultHook = void (*)(FaultPoint) noexcept;
 void set_fault_hook_for_testing(FaultHook hook) noexcept;
+void before_recovered_tail_publish() noexcept;
 void set_next_instance_for_testing(std::uint64_t instance) noexcept;
 
 class NamedSegment {
  public:
   static Result<std::unique_ptr<NamedSegment>> create(std::string_view name, Layout layout,
                                                       ShmOptions options, HugePage huge,
-                                                      std::uint32_t lanes, bool raw = false);
+                                                      std::uint32_t lanes, bool raw,
+                                                      bool open_existing);
   static Result<std::unique_ptr<NamedSegment>> connect(std::string_view name, Layout layout,
                                                        bool read_only = false);
+  using Check = std::function<Error(const std::byte*)>;
+  static Result<void> unlink(std::string_view name, Layout layout, const Check& check);
   ~NamedSegment();
   NamedSegment(const NamedSegment&) = delete;
   NamedSegment& operator=(const NamedSegment&) = delete;
@@ -116,11 +135,12 @@ class NamedSegment {
   Result<int> create_data_fd(std::size_t index, std::size_t size);
   Result<int> open_data_fd(std::size_t index, std::size_t size) const;
   void publish_ready() noexcept;
-  // Cold path: checks ready state AND probes creator process liveness.
+  bool newly_created() const noexcept { return owner_; }
+  // Persistent channels stay live independently of the original creator.
   bool alive() const noexcept;
-  // Hot-safe check: pure atomic load of ready == kStageReady.
+  // One atomic load. A local bridge may bind during initialization.
   bool ready() const noexcept;
-  // Cold path: probes creator process liveness only (even if ready == kStageReady).
+  // Cold path: checks creator liveness for scoped segments only.
   bool creator_alive() const noexcept;
   std::byte* base() const noexcept { return base_; }
   std::size_t length() const noexcept { return mapped_; }

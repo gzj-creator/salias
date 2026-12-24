@@ -92,6 +92,12 @@ static_assert(requires(Raw& c, Pub& p, Sub& s, Fixed& fc, Fixed::Publisher& fp,
   { ls.alive() } -> std::same_as<bool>;
   { Fixed::create("x", salias::HugePage::None, opts) } -> std::same_as<salias::Result<Fixed>>;
   { LS::create("x", salias::HugePage::None, opts) } -> std::same_as<salias::Result<LS>>;
+  { Raw::open_or_create({.name = "x", .shm_options = opts}) } -> std::same_as<salias::Result<Raw>>;
+  { Fixed::open_or_create("x", salias::HugePage::None, opts) } -> std::same_as<salias::Result<Fixed>>;
+  { LS::open_or_create("x", salias::HugePage::None, opts) } -> std::same_as<salias::Result<LS>>;
+  { Raw::unlink("x") } -> std::same_as<salias::Result<void>>;
+  { Fixed::unlink("x") } -> std::same_as<salias::Result<void>>;
+  { LS::unlink("x") } -> std::same_as<salias::Result<void>>;
 });
 }  // namespace
 

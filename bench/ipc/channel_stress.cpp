@@ -1,6 +1,7 @@
 // 通用、类型化和 Latest 通道压力测试。预热一轮，按整轮时间计算每次操作的成本。
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -10,6 +11,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -60,10 +62,23 @@ bool roundtrip(const std::string& name, int round) {
   return true;
 }
 
-template <salias::Mode Mode>
-bool four_producers(const std::string& name, int round) {
-  auto channel = salias::Channel<Mode>::create({.name = name, .num_producers = kProducers});
+enum class Workload { Single, Poll, BatchPoll };
+
+template <salias::Mode Mode, std::uint32_t Producers = kProducers,
+          Workload Delivery = Workload::Single>
+bool concurrent_producers(const std::string& name, int round, bool persistent = false) {
+  using Channel = salias::Channel<Mode>;
+  auto channel = Channel::create({
+      .name = name, .num_producers = Producers,
+      .shm_options = {.lifetime = persistent ? salias::ShmLifetime::Persistent
+                                             : salias::ShmLifetime::Scoped},
+  });
   if (!channel) return false;
+  struct Cleanup {
+    const std::string& name;
+    bool persistent;
+    ~Cleanup() { if (persistent) (void)Channel::unlink(name); }
+  } cleanup{name, persistent};
   auto subscriber = channel->subscriber();
   if (!subscriber) return false;
 
@@ -71,56 +86,93 @@ bool four_producers(const std::string& name, int round) {
   // 避免消费者停止后发布者一直等待背压解除。
   std::atomic<std::uint32_t> ready{0};
   std::atomic<bool> start{false}, failed{false};
-  std::array<std::jthread, kProducers> workers;
-  for (std::uint32_t id = 0; id < kProducers; ++id) {
+  std::array<std::jthread, Producers> workers;
+  for (std::uint32_t id = 0; id < Producers; ++id) {
     auto publisher = channel->publisher();
     if (!publisher) return false;
     workers[id] = std::jthread([&, id, pub = std::move(*publisher)](std::stop_token stop) mutable {
+      constexpr std::uint32_t batch = Delivery == Workload::BatchPoll ? 8 : 1;
+      std::array<Payload, batch> bodies{};
+      std::array<std::span<const std::byte>, batch> views;
+      for (std::uint32_t i = 0; i < batch; ++i) {
+        bodies[i].producer = id;
+        views[i] = std::as_bytes(std::span{&bodies[i], 1});
+      }
       ++ready;
       while (!start.load(std::memory_order_acquire)) {
         if (stop.stop_requested()) return;
         std::this_thread::yield();
       }
       for (std::uint32_t seq = 0; seq < kMessages;) {
-        const Payload body{id, seq};
-        const auto sent = pub.send(std::as_bytes(std::span{&body, 1}));
-        if (sent) {
-          ++seq;
-        } else if (sent.error() != salias::Error::BackPressured) {
+        salias::Error error;
+        if constexpr (Delivery == Workload::BatchPoll) {
+          const auto count = std::min(batch, kMessages - seq);
+          for (std::uint32_t i = 0; i < count; ++i) bodies[i].sequence = seq + i;
+          auto sent = pub.send_batch(std::span{views}.first(count));
+          if (sent) {
+            seq += static_cast<std::uint32_t>(*sent);
+            continue;
+          }
+          error = sent.error();
+        } else {
+          bodies[0].sequence = seq;
+          auto sent = pub.send(views[0]);
+          if (sent) {
+            ++seq;
+            continue;
+          }
+          error = sent.error();
+        }
+        if (error != salias::Error::BackPressured) {
           failed.store(true);
           return;
-        } else {
-          if (stop.stop_requested()) return;
-          std::this_thread::yield();
         }
+        if (stop.stop_requested()) return;
+        std::this_thread::yield();
       }
     });
   }
-  while (ready.load() != kProducers) std::this_thread::yield();
-  std::array<std::uint32_t, kProducers> next{};
-  const auto begin = Clock::now();
-  const auto deadline = begin + std::chrono::seconds(30);
-  start.store(true, std::memory_order_release);
-  for (std::uint32_t received = 0, empty = 0; received < kMessages * kProducers;) {
-    auto message = subscriber->try_recv();
-    if (!message) {
-      if (failed.load() || (++empty % 4096 == 0 && Clock::now() > deadline)) return false;
-      std::this_thread::yield();
-      continue;
-    }
-    const auto id = message->producer_id;
-    if (id >= kProducers || next[id] >= kMessages || !matches(*message, id, next[id]) ||
-        (Mode == salias::Mode::OrderedMpsc && message->sequence != received)) {
+  while (ready.load() != Producers) std::this_thread::yield();
+  std::array<std::uint32_t, Producers> next{};
+  std::uint32_t received = 0;
+  const auto consume = [&](const salias::Message& message) noexcept {
+    const auto id = message.producer_id;
+    if (id >= Producers || next[id] >= kMessages || !matches(message, id, next[id]) ||
+        (Mode == salias::Mode::OrderedMpsc && message.sequence != received)) {
       return false;
     }
     ++next[id];
-    subscriber->release(*message);
     ++received;
+    return true;
+  };
+  const auto begin = Clock::now();
+  const auto deadline = begin + std::chrono::seconds(30);
+  start.store(true, std::memory_order_release);
+  std::uint32_t empty = 0;
+  while (received < kMessages * Producers) {
+    if constexpr (Delivery != Workload::Single) {
+      bool valid = true;
+      const auto n = subscriber->poll([&](const salias::Message& msg) noexcept {
+        valid &= consume(msg);
+      });
+      if (!valid) return false;
+      if (n > 0) continue;
+    } else if (auto message = subscriber->try_recv()) {
+      if (!consume(*message)) return false;
+      subscriber->release(*message);
+      continue;
+    }
+    if (failed.load() || (++empty % 4096 == 0 && Clock::now() > deadline)) return false;
+    std::this_thread::yield();
   }
   const auto elapsed = Clock::now() - begin;
   for (auto& worker : workers) worker.join();
-  report(Mode == salias::Mode::FifoMpsc ? "fifo_4p_64b" : "ordered_4p_64b", round,
-         kMessages * kProducers, elapsed);
+  std::string label = Mode == salias::Mode::FifoMpsc ? "fifo_" : "ordered_";
+  label += std::to_string(Producers) + "p_64b";
+  if constexpr (Delivery == Workload::BatchPoll) label += "_batch8";
+  if constexpr (Delivery != Workload::Single) label += "_poll";
+  if constexpr (Producers == 2) label += persistent ? "_persistent" : "_scoped";
+  report(label, round, kMessages * Producers, elapsed);
   return !failed.load();
 }
 // 以每次完整交付为单位。字节通道显式指定复制类型，类型化通道使用 schema。
@@ -305,13 +357,73 @@ bool latest_raw(const std::string& name, int round) {
   return reader.skipped_messages() == kMessages - kMessages / window;
 }
 
+// 同一可执行文件、相同的收发循环。建段、接管、分配端点、清理均在计时区间外。
+template <class Channel>
+bool lifetime_roundtrip(const std::string& name, std::string label, int round, bool persistent) {
+  const salias::ShmOptions options{
+      .lifetime = persistent ? salias::ShmLifetime::Persistent : salias::ShmLifetime::Scoped};
+  auto ch = [&] {
+    if constexpr (requires { Channel::open_or_create(salias::Config{}); }) {
+      return Channel::open_or_create({.name = name, .shm_options = options});
+    } else {
+      return Channel::open_or_create(name, salias::HugePage::None, options);
+    }
+  }();
+  if (!ch) return false;
+  auto measure = [&] {
+    auto pub = ch->publisher();
+    auto sub = ch->subscriber();
+    if (!pub || !sub) return false;
+    constexpr auto count = 16 * kMessages;
+    const auto begin = Clock::now();
+    for (std::uint32_t seq = 0; seq < count; ++seq) {
+      if (!pub->send(Payload{0, seq})) return false;
+      auto msg = sub->try_recv_copy();
+      if (!msg || !*msg || (**msg).sequence != seq) return false;
+    }
+    const auto elapsed = Clock::now() - begin;
+    report(label + (persistent ? "_persistent" : "_scoped"), round, count, elapsed);
+    return true;
+  };
+  const bool ok = measure();
+  if (persistent && !Channel::unlink(name)) return false;
+  return ok;
+}
+
+bool compare_lifetimes(const std::string& name) {
+  using Schema = salias::Schema<Payload, 0x535452455353, 1>;
+  using Reliable = salias::Channel<salias::Mode::FifoSpsc, Schema>;
+  using Ordered = salias::Channel<salias::Mode::OrderedMpsc, Schema>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Schema, 1024>;
+  using Latest = salias::LatestChannel<salias::LatestTopology::Spsc, Schema, 1024>;
+  for (int round = 0; round <= 10; ++round) {
+    for (bool persistent : {round % 2 == 0, round % 2 != 0}) {
+      if (!lifetime_roundtrip<Reliable>(name, "fifo", round, persistent) ||
+          !lifetime_roundtrip<Ordered>(name, "ordered", round, persistent) ||
+          !concurrent_producers<salias::Mode::FifoMpsc, 2>(name, round, persistent) ||
+          !concurrent_producers<salias::Mode::OrderedMpsc, 2>(name, round, persistent) ||
+          !concurrent_producers<salias::Mode::FifoMpsc, 2, Workload::Poll>(name, round, persistent) ||
+          !concurrent_producers<salias::Mode::OrderedMpsc, 2, Workload::Poll>(name, round, persistent) ||
+          !concurrent_producers<salias::Mode::OrderedMpsc, 2, Workload::BatchPoll>(
+              name, round, persistent) ||
+          !lifetime_roundtrip<Fixed>(name, "fixed", round, persistent) ||
+          !lifetime_roundtrip<Latest>(name, "latest", round, persistent)) return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   const auto name = "salias-stress-" + std::to_string(::getpid());
+  if (argc == 2 && std::string_view(argv[1]) == "--compare-lifetimes") {
+    return compare_lifetimes(name) ? 0 : 1;
+  }
+  if (argc != 1) return 2;
   for (int round = 0; round <= 3; ++round) {
-    if (!roundtrip(name, round) || !four_producers<salias::Mode::FifoMpsc>(name, round) ||
-        !four_producers<salias::Mode::OrderedMpsc>(name, round) ||
+    if (!roundtrip(name, round) || !concurrent_producers<salias::Mode::FifoMpsc>(name, round) ||
+        !concurrent_producers<salias::Mode::OrderedMpsc>(name, round) ||
         !copies<64, false>(name, round) || !copies<64, true>(name, round) ||
         !copies<256, false>(name, round) || !copies<256, true>(name, round) ||
         !copies<1024, false>(name, round) || !copies<1024, true>(name, round) ||

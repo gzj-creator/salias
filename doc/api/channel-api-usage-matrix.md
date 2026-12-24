@@ -4,6 +4,7 @@
 
 | 能力 | 示例或基准 | 主要验证 |
 |---|---|---|
+| 持久共享内存、写入中断与接管 | [发布端重启](../../README.md#发布端重启后继续使用原通道)、`bench/ipc/channel_stress.cpp --compare-lifetimes` | `tests/ipc/channel/persistent_recovery_test.cpp`、`tests/ipc/channel/shm_lifecycle_test.cpp`、`tests/both/both_transport_test.cpp` |
 | 变长 FIFO 和 Ordered | `example/simple/{fifo,ordered}_mpsc.cpp` | `tests/api/channel_api_test.cpp`、`tests/channel/shared_reliable_channel_test.cpp` |
 | 单发布者 `FifoSpsc`、`FifoSpmc` | `checks/modules/import.cpp` | `tests/api/profile_test.cpp`、`tests/api/public_surface_test.cpp` |
 | Throughput、LowLatency、批量轮询和同步写入 | `example/simple/fifo_mpsc_subscriber.cpp`、`bench/receiver_scan.cpp` | `tests/api/profile_test.cpp`、`tests/api/poll_storage_contract_test.cpp` |

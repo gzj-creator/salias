@@ -8,16 +8,19 @@
 | 类型 | 创建 | 连接时核对 |
 |---|---|---|
 | `Channel<Mode, Schema>` | `create({.name = "orders"})`，可用 `Config::shm_options` 配置权限与 stale 重建 | v18、模式、类型、容量、窗口、发布协议、创建者身份 |
-| `FixedChannel<Topology, Schema, Slots, Producers, Consumers>` | `create("ticks")`，可传 `HugePage` 与 `ShmOptions` | 固定控制段 v3、桥槽字段、槽布局、参与者数量、类型、创建者身份 |
+| `FixedChannel<Topology, Schema, Slots, Producers, Consumers>` | `create("ticks")`，可传 `HugePage` 与 `ShmOptions` | 固定控制段 v3、拓扑、桥槽字段、槽布局、参与者数量、类型、创建者身份 |
 | `LatestChannel<LatestTopology, Schema, Capacity, Producers>` | `create("recent")`，可传 `HugePage` 与 `ShmOptions` | Latest v2、拓扑、类型、容量、发布者数、创建者身份 |
 
 三者都用 `connect(name)` 连接。名称为 1 至 128 个 ASCII 字母、数字或 `-_.`。
-创建者独占名称，最后一个持有创建方状态的对象销毁时移除名称。连接端只解除本地映射。
+`ShmOptions::lifetime` 默认 `ShmLifetime::Scoped`。最后一个持有创建方状态的对象销毁时移除名称。
+连接端只解除本地映射。选择 `ShmLifetime::Persistent` 后，发布成功的通道保留至显式清理。
+两种生命周期都支持 `open_or_create`。重开时若在纯 IPC、Both 入站桥和 Both 出站桥之间切换，
+会返回 `BadConfig`。本机进程要接入已有的 Both 通道时，可用 `Transport::Ipc` 的 `connect(name)`。
 `ShmOptions::permissions` 默认 `ShmPermissions::OwnerOnly`（`0600`），可选 `GroupReadOnly`（`0640`）、
 `GroupReadWrite`（`0660`）、`PublicReadOnly`（`0644`）和 `PublicReadWrite`（`0666`）。
-`ShmOptions::on_existing` 默认 `OnExisting::Exclusive`（名称已占用返回 `AlreadyExists`）；
-选择 `OnExisting::RecreateIfStale` 时，确认同账号原创建进程已退出后退役旧实例并创建空通道。
-同名重建前旧控制段会退役，连接端在打开数据段后再次检查状态；若创建者已死则返回 `SessionLost`。
+`ShmOptions::on_existing` 默认 `OnExisting::Exclusive`，此时 `create` 遇到同名就绪通道会返回 `AlreadyExists`。
+选择 `OnExisting::RecreateIfStale` 时，确认同账号原创建进程已退出后可回收 Scoped 实例并创建空通道。
+此选项不会回收已就绪的持久通道。连接端在打开数据段后再次检查状态，Scoped 创建进程已死时返回 `SessionLost`。
 连接操作允许有限等待，未找到或未就绪返回 `NotFound`。应用应在接收端完成注册后再发送需交付的第一条消息。
 
 `create`、`connect`、`publisher()` 和 `subscriber()` 都返回 `salias::Result<T>`，
@@ -25,20 +28,75 @@
 `*result` 读取成功值。常见错误包括
 `BadConfig`、`VersionMismatch`、`SchemaMismatch`、`PlatformFail`、`OutOfMemory`、
 `NoPublisherSlots`、`NoSubscriberSlots`、`AlreadyExists`、`PermissionDenied`、`RecoveryRequired` 和 `SessionLost`。
-通道与端点提供 `alive()` 查询实例是否仍就绪且创建者未确认退出；通用订阅端另提供 `recv_result()`，
-在通道退役或创建者退出时返回 `SessionLost`（`recv()` 返回空消息，`recv_copy()` 返回 `SessionLost`）。通用通道可用
+通道与端点的 `alive()` 查询实例是否就绪，Scoped 还检查创建者存活。通用订阅端的 `recv_result()`
+在通道退役或 Scoped 创建者退出时返回 `SessionLost`（`recv()` 返回空消息，`recv_copy()` 返回 `SessionLost`）。通用通道可用
 `connected_consumer_count()` 查询当前进程身份仍有效的注册数量。
 
 - 通用通道的发布槽数为 1 至 16，订阅槽数为 1 至 8。SPSC 和 MPSC 只能有一个订阅槽。
   端点副本共享同一个槽和游标，每个端点及其副本须串行使用。多个并行写者应各申请一次。
-  最后一个副本销毁时归还订阅槽，正常完成全部提交后也归还发布槽。进程异常退出时，不能假定
-  发布槽或全序缺口会自动恢复。若写者留下未提交预留，需协调所有进程重建通道。
+  最后一个副本销毁时归还订阅槽，正常完成全部提交后也归还发布槽。Scoped 写者异常退出并留下
+  未提交预留时，接管可能返回 `RecoveryRequired`。需要跨写者崩溃继续交付时请选择持久模式。
 - 通用通道的新订阅从注册时的预留尾开始，跳过此前已预留的消息。不要通过反复新建订阅端轮询。
   新发布者取得已归还的环后延续序号。跨进程切换写者时，即使对端很早就已连接，也从最新进度继续。
 - 固定槽端点只可移动。每个索引由一个执行线程独占，参与者在发送前全部就位。
   单一参与者省略索引，多参与者用从 0 开始的索引，例如 `publisher(1)`。
-  应用负责索引唯一性和进程协调。不能在运行中重新打开同一索引接替已有读写者。
+  Scoped 由应用保证索引唯一性。持久模式下每个索引由库独占，端点关闭或确认进程退出后可接管。
 - `fork` 后子进程应重新 `connect` 和取得自己的端点。仅销毁继承的对象不会释放父进程的注册或名称。
+
+## 持久共享内存
+
+同一账号的发布进程可反复调用 `open_or_create`，参数与各自的 `create` 一致。
+创建、重开、清理使用同一名称锁。所有管理进程应使用相同的 `SALIAS_RUNTIME_DIR`，使用大页时还要指向同一个
+`SALIAS_HUGETLBFS_DIR`。新端点申请和接管要求 PID 命名空间可核对。其他账号按权限用 `connect`。
+
+```cpp
+constexpr salias::ShmOptions keep{.lifetime = salias::ShmLifetime::Persistent};
+auto orders = Orders::open_or_create({.name = "orders", .shm_options = keep});
+auto ticks = FixedTicks::open_or_create("ticks", salias::HugePage::None, keep);
+auto latest = RecentTicks::open_or_create("recent", salias::HugePage::None, keep);
+```
+
+- `create` 保持独占创建语义。对就绪的持久通道再次调用会返回 `AlreadyExists`。
+- `open_or_create` 在名称空闲时创建，否则检查生命周期、权限、大页、schema、拓扑和容量。
+  可靠通道还要匹配发布协议、实际窗口、参与者数量和桥槽。配置不符时保留原实例并返回错误。
+  创建进程在发布就绪前崩溃时，重开会在确认原进程死亡后回滚未完成的初始化。
+- `connect` 从控制段读取生命周期。持久通道即使所有句柄都关闭也可再次连接。
+  `alive()` 表示实例可用，发布者可以暂时离线。阻塞接收者会继续等待。
+
+| 通道 | 发布端重启时 | 订阅进度 |
+|---|---|---|
+| `Channel` | `publisher()` 检查已退出的写者，保留完整提交，复用未提交尾部或修复缺口 | 原订阅者保留进度。新订阅从注册时的预留尾开始 |
+| `FixedChannel` | 按原索引打开，依据槽位完成序号恢复写尾。未提交的槽可重新填写。存活的端点及手动预留继续占有索引 | 按原索引从上次确认的位置继续。批次中断可能再次交付尚未确认的消息。离线读者仍会引起背压 |
+| `LatestChannel` | 按原索引重新申请写端，或通过 `connect(name, OpenMode::ReadWrite)` 挂载后申请 | 原订阅者保留本地游标，落后时仍可能返回 `Lagged`。新订阅从已提交尾开始 |
+
+### 可靠通道在写入中断后如何恢复
+
+`open_or_create` 负责挂载共享段。申请 `publisher()` 或注册 `subscriber()` 时，库会先核实写者身份，
+只接管已确认退出的进程。暂停、调度延迟或超时都不能证明写者死亡。所有槽仍被占用时返回
+`NoPublisherSlots`。存活的发布者仍需完成自己的手动预留。
+
+- FIFO 的每个发布环独立恢复。只有一个发布槽的 Ordered 也按此规则处理。若中断的写入位于尾部，
+  接管者通常直接从最后一次提交处续写，同时归还对应的字节和消息数窗口。
+- 若缺口后已有乱序提交，或已有订阅者从更晚的预留位置开始读，恢复会保留这些位置。
+  多发布槽 Ordered 还要保留分配给其他写者的全局顺序。无法回退的未提交帧标为填充帧，
+  订阅端自动跳过，按原有流控规则归还空间。填充帧不会进入回调，也不增加 `expired_messages()`。
+  可见的 `Message::sequence` 因此可能跳号。小窗口下，发布者可能要等订阅者跳过填充帧后才能继续发送。
+- 多发布槽 Ordered 中，若其他发布者被较早的预留挡住，持续轮询或阻塞接收的订阅者也会低频检查
+  写者状态并尝试恢复，无需等故障进程重启。恢复过程可重复执行。
+- 等长批次以本次实际预留的首帧提交为界。提交前中断的整批都不可见，变长批次逐帧保留已提交的前缀。
+  进程可能在提交后、调用返回前退出。应用若要重试同一笔业务，可用业务 ID 去重。
+
+身份、后端目录或恢复元数据无法安全核对时，仍可能返回 `RecoveryRequired`。先核对运行环境和原实例，
+再决定是否需要停机重建。详见[恢复协议](9-L5-channel.md#持久通道的预留与接管)和
+[跨进程场景测试](../tests/ipc/channel/persistent_recovery_test.cpp)。
+
+### 清理持久通道
+
+业务下线时，先停止写入、排空需要的消息，再用同类型的 `Orders::unlink("orders")` 清理。
+此操作返回 `Result<void>`，只移除当前名称对应的持久实例。名称不存在返回 `NotFound`，Scoped 返回 `BadConfig`。
+清理会标记退役、唤醒阻塞读者并移除数据和控制名称。旧映射在最后一个持有者关闭后释放，旧句柄的
+`alive()` 返回 false。非阻塞收发保留原热路径，可能继续访问旧映射，因此清理后应丢弃所有旧端点。
+同名新实例要求重新连接。机器重启或操作系统清理共享内存后，消息和进度均可能丢失。
 
 ## UDP 和 Both 的窗口与驱动
 
@@ -94,7 +152,10 @@ UDP 端点、Both 通道及独立桥提供 `effective_mtu_bytes()`，单位为 U
 查询失败返回 `PlatformFail`，缺少目标且绑定通配地址时返回 `BadConfig`。
 系统查询只能反映本机已知的路由信息，跨隧道或混合 MTU 网络可显式填写共同上限。
 
-`Both` 用 `create(BothConfig)` 创建具名共享内存。`ingress = false` 表示从 SHM 转到 UDP，
+`Both` 用 `create(BothConfig)` 或 `open_or_create(BothConfig)` 打开具名共享内存。
+通过 `shm.shm_options.lifetime` 选择持久模式，`unlink(name)` 仅清理本机共享段。重启仍须重建 UDP
+会话，远端确认进度和网络缓冲不会随共享段保留。桥启动失败会回滚本次新建的段，保留已有段。
+`ingress = false` 表示从 SHM 转到 UDP，
 `true` 表示从 UDP 写入 SHM。`Inline` 允许独立端点并发请求 `progress()`。
 同一桥接器串行处理显式和隐式步进，忙时并发请求跳过本次步进，订阅者仍可读取 SHM。
 `DedicatedThread` 由后台线程推进，此时通道及独立桥的 `progress()` 返回 `false`，
@@ -283,7 +344,7 @@ int main() {
 
 - `Spsc`、`Spmc` 调 `publisher()`。`Mpsc`、`Mpmc` 默认有两个写者，调用 `publisher(index)`，
   `index` 从 0 开始。每条发布环只允许一个写端，重复申请返回 `NoPublisherSlots`。正常析构后可以接替。
-  发布进程异常退出可能留下占用的写端，需要协调重建通道。
+  重新申请已退出写者的索引时，库会检查槽序号与提交尾。两者矛盾且无法恢复时返回 `RecoveryRequired`。
 - 四种拓扑均可动态调用 `subscriber()`。创建时从各环的已提交尾开始，后续在各环间轮转。
   读者的游标和计数器属于本地端点，写者无须等待慢读者。端点只可移动，由单线程串行使用。
 - 定长 `Capacity` 是每环槽数，至少 2 且为 2 的幂。`send(value)` 发布，`try_recv_copy()` 返回本地值。

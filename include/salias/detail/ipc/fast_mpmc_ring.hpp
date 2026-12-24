@@ -154,7 +154,13 @@ class FastMpmcRing {
     using ReadResult = salias::detail::Expected<std::span<const std::byte>, FastRingError>;
 
     Consumer(std::byte* storage, std::size_t consumer_index) noexcept
-        : storage_(storage), consumer_index_(consumer_index) {}
+        : storage_(storage), consumer_index_(consumer_index) {
+      for (std::size_t i = 0; i < ProducerCount; ++i) {
+        consumed_[i] = fast_ring_detail::atomic_at(lane_pointer(storage_, i),
+                                                   Lane::Layout::cursor_offset(consumer_index_))
+                           .load(std::memory_order_acquire);
+      }
+    }
 
     ReadResult try_read() noexcept {
       if (active_lane_) {

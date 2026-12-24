@@ -260,3 +260,14 @@ salias 首个发版版本。它是一个 Linux-only 的 C++23 低延迟具名 IP
 - 通用可靠通道默认按提交尾位置批读，`Profile::LowLatency` 可改为直接检查原子帧头，默认在途窗口最多 8 KiB。新增同步填写并提交的 `try_publish`，保留手动预留、全序、TTL、动态订阅、Latest 和固定槽四拓扑。
 - 优化批量读取与背压复查。乱序提交使用环内完成标记。修复发布槽交接、固定槽回调期间嵌套读取、映射长度及跨进程清理问题。
 - Linux 下开发、Release、ASan/UBSan、TSan 各通过 29 个测试程序。已验证 v6.2.1 和 v7 双向连接行为、独立下游、打包、示例及 IPC 对照。公开 FixedChannel 在本机 8 组吞吐对照中有 7 组中位数高于 Aeron，通用 FIFO 为 2 组。虚拟机读钟开销过大，本版未给出单条延迟 P99。见[实测报告](v7-integration.md)。
+
+## v8.1.0 - 2026-12-24
+
+发布进程重启后，订阅者可以留在原通道上继续读取。创建端选择 `ShmLifetime::Persistent`，
+每次启动调用 `open_or_create`，业务下线后用 `unlink` 清理。默认生命周期仍为 `Scoped`。
+
+- `Channel`、`FixedChannel` 和 `LatestChannel` 均支持持久共享内存。Both 桥保留本机共享段，重启后需要重建 UDP 会话。
+- 持久可靠通道在确认写者退出后保留已提交的消息，回收未提交的尾部或跳过序号缺口。多写者 Ordered 在新建和接管发布端时减少首次预留的 CAS 重试。
+- 纯 IPC 和 Both 入站桥混用 `open_or_create`、固定槽通道跨拓扑连接或重开时均返回 `BadConfig`。本机 IPC 仍可通过 `connect(name)` 接入 Both 通道。
+
+从 v8.0.x 升级时，请统一重编库、模块和下游应用，排空并重建旧版 `Channel` 的 Both 桥接通道和非 SPSC 的 `FixedChannel`。

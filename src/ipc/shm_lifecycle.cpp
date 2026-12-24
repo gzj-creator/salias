@@ -379,7 +379,7 @@ void remove_intent_file(int run_dir_fd, Family family, std::string_view name) no
 }
 
 bool is_hugetlbfs_data(const Identity& id, std::size_t index) noexcept {
-  const auto huge = decode_huge_flags(id.flags);
+  const auto huge = id.huge();
   if (!huge || *huge == HugePage::None) return false;
   if (id.family == Family::Latest && id.raw != 0 && index == 0) return false;
   return true;
@@ -398,7 +398,7 @@ std::size_t total_data_segments(const Identity& id) noexcept {
 }
 
 bool valid_identity_bounds(const Identity& id, std::size_t control_size) noexcept {
-  if (id.instance == 0 || !decode_huge_flags(id.flags).has_value()) return false;
+  if (id.instance == 0 || !id.huge()) return false;
   switch (id.family) {
     case Family::Reliable:
       return id.lanes >= 1 && id.lanes <= 16 && id.raw == 0;
@@ -588,8 +588,14 @@ void retire_control_base(std::byte* base, const Layout& layout) noexcept {
   }
 }
 
-Result<void> recover_uninitialized(int run_dir_fd, const std::string& control_name, Family family,
-                                   std::string_view name) {
+enum class Existing { Removed, Reuse };
+enum class Action { Recreate, Open, Unlink };
+
+Result<Existing> recover_uninitialized(int run_dir_fd, const std::string& control_name,
+                                      Family family, std::string_view name, Action action) {
+  // No published schema to authorize a typed unlink. A subsequent open/create
+  // can roll this transaction back using the creator's private intent record.
+  if (action == Action::Unlink) return salias::detail::unexpected(Error::RecoveryRequired);
   const auto intent = read_intent(run_dir_fd, family, name);
   if (!intent) {
     return salias::detail::unexpected(Error::RecoveryRequired);
@@ -608,11 +614,14 @@ Result<void> recover_uninitialized(int run_dir_fd, const std::string& control_na
                                                                       : Error::RecoveryRequired);
   }
   remove_intent_file(run_dir_fd, family, name);
-  return {};
+  return Existing::Removed;
 }
 
-Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string& control_name,
-                                      std::string_view name, const Layout& layout) {
+// Called under the per-name lock. Only an explicit, schema-checked unlink may
+// retire a published persistent instance, even after the creating process dies.
+Result<Existing> resolve_existing_control(int run_dir_fd, int fd, const std::string& control_name,
+                                         std::string_view name, const Layout& layout, Action action,
+                                         ShmOptions options, const NamedSegment::Check& check = {}) {
   struct stat st {};
   if (::fstat(fd, &st) != 0) {
     const int err = errno;
@@ -625,7 +634,7 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
   }
   if (st.st_size == 0) {
     close_if_open(fd);
-    return recover_uninitialized(run_dir_fd, control_name, layout.family, name);
+    return recover_uninitialized(run_dir_fd, control_name, layout.family, name, action);
   }
   const std::size_t min_backing = expected_backing_size(layout.min_length);
   if (st.st_size < static_cast<off_t>(min_backing)) {
@@ -650,7 +659,7 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
   const auto stage = std::atomic_ref(*reinterpret_cast<std::uint32_t*>(base + layout.ready_offset))
                          .load(std::memory_order_acquire);
   if (stage == kStageUninit) {
-    return recover_uninitialized(run_dir_fd, control_name, layout.family, name);
+    return recover_uninitialized(run_dir_fd, control_name, layout.family, name, action);
   }
   if (stage != kStageInitializing && stage != kStageReady && stage != kStageRetired) {
     return salias::detail::unexpected(Error::RecoveryRequired);
@@ -672,9 +681,33 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
     return salias::detail::unexpected(Error::RecoveryRequired);
   }
 
-  if (stage != kStageRetired) {
+  if (stage == kStageReady) {
+    std::uint32_t flags = 0;
+    std::memcpy(&flags, base + layout.flags_offset, sizeof(flags));
+    if (flags != old_id.flags) return salias::detail::unexpected(Error::VersionMismatch);
+  }
+  if (action == Action::Unlink) {
+    if (!old_id.persistent()) return salias::detail::unexpected(Error::BadConfig);
+    if (stage == kStageInitializing) return salias::detail::unexpected(Error::RecoveryRequired);
+    const auto error = check(base);
+    if (error != Error::Ok) return salias::detail::unexpected(error);
+  } else if (stage != kStageRetired) {
+    if (stage == kStageReady) {
+      if (action == Action::Open) {
+        if (old_id.persistent() != (options.lifetime == ShmLifetime::Persistent) ||
+            (st.st_mode & 0777) != *shm_mode(options.permissions)) {
+          return salias::detail::unexpected(Error::BadConfig);
+        }
+        if (old_id.persistent() || options.on_existing == OnExisting::Exclusive) {
+          return Existing::Reuse;
+        }
+      } else if (old_id.persistent()) {
+        return salias::detail::unexpected(Error::AlreadyExists);
+      }
+    }
     const auto state = probe_process(old_id.pid, old_id.start, old_id.pid_namespace);
     if (state == ProcessState::Alive) {
+      if (action == Action::Open && stage == kStageReady) return Existing::Reuse;
       return salias::detail::unexpected(Error::AlreadyExists);
     }
     if (state != ProcessState::Dead) {
@@ -682,10 +715,7 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
     }
   }
 
-  // Mark retiring and wake any waiting receivers before removing data segments.
-  retire_control_base(base, layout);
-
-  const auto old_huge = decode_huge_flags(old_id.flags);
+  const auto old_huge = old_id.huge();
   int old_huge_dir = -1;
   struct CloseFdGuard {
     int fd = -1;
@@ -700,6 +730,9 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
     huge_guard.fd = old_huge_dir;
   }
 
+  // Verify the backing directory before changing the state. A failed check
+  // must leave an active persistent channel completely usable.
+  retire_control_base(base, layout);
   const std::size_t count = total_data_segments(old_id);
   for (std::size_t i = 0; i < count; ++i) {
     int rc = 0;
@@ -726,7 +759,7 @@ Result<void> recover_existing_control(int run_dir_fd, int fd, const std::string&
                                                                       : Error::RecoveryRequired);
   }
   remove_intent_file(run_dir_fd, layout.family, name);
-  return {};
+  return Existing::Removed;
 }
 
 }  // namespace
@@ -1107,6 +1140,10 @@ void set_fault_hook_for_testing(FaultHook hook) noexcept {
   g_fault_hook.store(hook, std::memory_order_relaxed);
 }
 
+void before_recovered_tail_publish() noexcept {
+  maybe_inject_fault(FaultPoint::BeforeRecoveredTailPublish);
+}
+
 void set_next_instance_for_testing(std::uint64_t instance) noexcept {
   g_next_instance_for_testing.store(instance, std::memory_order_relaxed);
 }
@@ -1141,7 +1178,7 @@ NamedSegment::~NamedSegment() {
         static_cast<void>(::shm_unlink(control_.c_str()));
       }
       release_creation_lock(true);
-    } else {
+    } else if (!identity_.persistent()) {
       // Normal teardown: serialize with concurrent create/recreate, verify control instance
       // before unlinking the public control name.
       int teardown_run_dir = -1;
@@ -1234,7 +1271,8 @@ std::uint32_t& NamedSegment::ready_word() const noexcept {
 
 Result<std::unique_ptr<NamedSegment>> NamedSegment::create(std::string_view name, Layout layout,
                                                            ShmOptions options, HugePage huge,
-                                                           std::uint32_t lanes, bool raw) {
+                                                           std::uint32_t lanes, bool raw,
+                                                           bool open_existing) {
   if (!valid_name(name) || !valid_shm_options(options) || lanes == 0 ||
       layout.min_length < kIdentityOffset + sizeof(Identity) || layout.length < layout.min_length) {
     return salias::detail::unexpected(Error::BadConfig);
@@ -1278,40 +1316,49 @@ Result<std::unique_ptr<NamedSegment>> NamedSegment::create(std::string_view name
     dir_ino = static_cast<std::uint64_t>(hst.st_ino);
   }
 
-  const auto self_pid = static_cast<std::uint32_t>(::getpid());
   Identity new_id{};
-  new_id.instance = random_instance_id();
-  new_id.start = process_start_token(self_pid);
-  new_id.pid_namespace = current_pid_namespace();
   new_id.name_hash = name_hash(name);
   new_id.directory_device = dir_dev;
   new_id.directory_inode = dir_ino;
-  new_id.pid = self_pid;
   new_id.uid = static_cast<std::uint32_t>(::geteuid());
   new_id.lanes = lanes;
   new_id.flags = encode_huge_flags(huge);
+  if (options.lifetime == ShmLifetime::Persistent) {
+    new_id.flags |= kPersistentFlag;
+    if (layout.family == Family::Reliable) new_id.flags |= kRecoverableFlag;
+  }
   new_id.family = layout.family;
   new_id.raw = raw ? 1u : 0u;
-  seg->identity_ = new_id;
 
   int control_fd = -1;
   for (int attempt = 0; attempt < 2; ++attempt) {
     const int existing_fd = ::shm_open(seg->control_.c_str(), O_RDWR | kShmCloseOnExec, 0);
     if (existing_fd >= 0) {
-      if (options.on_existing == OnExisting::Exclusive) {
+      if (!open_existing && options.on_existing == OnExisting::Exclusive) {
         close_if_open(existing_fd);
         return salias::detail::unexpected(Error::AlreadyExists);
       }
-      auto recovered =
-          recover_existing_control(seg->run_dir_, existing_fd, seg->control_, name, layout);
+      auto recovered = resolve_existing_control(
+          seg->run_dir_, existing_fd, seg->control_, name, layout,
+          open_existing ? Action::Open : Action::Recreate, options);
       if (!recovered) {
         return salias::detail::unexpected(recovered.error());
+      }
+      if (*recovered == Existing::Reuse) {
+        // Keep the name locked until we pin the existing control mapping. Never
+        // reinitialize a ring through the creator path after a successful attach.
+        auto attached = connect(name, layout);
+        if (!attached) return salias::detail::unexpected(attached.error());
+        if ((*attached)->identity_.flags != new_id.flags) {
+          return salias::detail::unexpected(Error::BadConfig);
+        }
+        return attached;
       }
       continue;
     }
     const int open_err = errno;
     if (open_err != ENOENT) {
-      if (options.on_existing == OnExisting::Exclusive &&
+      if (!open_existing && options.on_existing == OnExisting::Exclusive &&
           (open_err == EACCES || open_err == EPERM)) {
         return salias::detail::unexpected(Error::AlreadyExists);
       }
@@ -1319,6 +1366,11 @@ Result<std::unique_ptr<NamedSegment>> NamedSegment::create(std::string_view name
     }
 
     // Control name is confirmed free under the lock; record creation intent before shm_open.
+    new_id.instance = random_instance_id();
+    new_id.pid = static_cast<std::uint32_t>(::getpid());
+    new_id.start = process_start_token(new_id.pid);
+    new_id.pid_namespace = current_pid_namespace();
+    seg->identity_ = new_id;
     auto intent_res = write_intent(seg->run_dir_, layout.family, name, new_id);
     if (!intent_res) return salias::detail::unexpected(intent_res.error());
     maybe_inject_fault(FaultPoint::AfterIntentWrite);
@@ -1360,6 +1412,24 @@ Result<std::unique_ptr<NamedSegment>> NamedSegment::create(std::string_view name
   std::atomic_ref(seg->ready_word()).store(kStageInitializing, std::memory_order_release);
   maybe_inject_fault(FaultPoint::AfterInitPublish);
   return seg;
+}
+
+Result<void> NamedSegment::unlink(std::string_view name, Layout layout, const Check& check) {
+  if (!valid_name(name) || !check) return salias::detail::unexpected(Error::BadConfig);
+  NamedSegment guard(name, layout, false);
+  auto dir = open_run_dir();
+  if (!dir) return salias::detail::unexpected(dir.error());
+  guard.run_dir_ = *dir;
+  auto lock = acquire_name_lock(*dir, layout.family, name);
+  if (!lock) return salias::detail::unexpected(lock.error());
+  guard.lock_fd_ = *lock;
+  guard.lock_owner_pid_ = ::getpid();
+  const int fd = ::shm_open(guard.control_.c_str(), O_RDWR | kShmCloseOnExec, 0);
+  if (fd < 0) return salias::detail::unexpected(map_open_errno(errno));
+  auto result = resolve_existing_control(*dir, fd, guard.control_, name, layout, Action::Unlink,
+                                         {}, check);
+  if (!result) return salias::detail::unexpected(result.error());
+  return {};
 }
 
 Result<int> NamedSegment::create_data_fd(std::size_t index, std::size_t size) {
@@ -1491,12 +1561,15 @@ Result<std::unique_ptr<NamedSegment>> NamedSegment::connect(std::string_view nam
       !valid_identity_bounds(id, backing_size)) {
     return salias::detail::unexpected(Error::VersionMismatch);
   }
-  if (probe_process(id.pid, id.start, id.pid_namespace) == ProcessState::Dead) {
+  if (id.family == Family::Reliable && id.persistent() && !(id.flags & kRecoverableFlag)) {
+    return salias::detail::unexpected(Error::VersionMismatch);
+  }
+  if (!id.persistent() && probe_process(id.pid, id.start, id.pid_namespace) == ProcessState::Dead) {
     return salias::detail::unexpected(Error::SessionLost);
   }
   seg->identity_ = id;
 
-  const auto huge = decode_huge_flags(id.flags);
+  const auto huge = id.huge();
   if (!huge) {
     return salias::detail::unexpected(Error::VersionMismatch);
   }
@@ -1541,11 +1614,15 @@ Result<int> NamedSegment::open_data_fd(std::size_t index, std::size_t size) cons
 
 bool NamedSegment::ready() const noexcept {
   if (base_ == nullptr) return false;
-  return std::atomic_ref(ready_word()).load(std::memory_order_acquire) == kStageReady;
+  const auto stage = std::atomic_ref(ready_word()).load(std::memory_order_acquire);
+  // A Both creator binds its own endpoints before publishing the complete bridge.
+  // External attachers still require kStageReady in connect().
+  return stage == kStageReady || (owner_ && stage == kStageInitializing);
 }
 
 bool NamedSegment::creator_alive() const noexcept {
   if (base_ == nullptr) return false;
+  if (identity_.persistent()) return true;
   if (owner_ && identity_.pid == static_cast<std::uint32_t>(::getpid())) {
     return true;
   }

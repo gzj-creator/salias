@@ -569,6 +569,98 @@ TEST(BothTransportTest, FixedReservedIndicesAreSharedWithIpc) {
   }
 }
 
+TEST(BothTransportTest, ScopedIpcAndIngressRejectConflictingReopens) {
+  using Ipc = salias::Channel<salias::Mode::FifoSpsc>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("scoped-ingress");
+  cfg.udp.channel_id = 2043;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  cfg.ingress = true;
+  const auto conflict = salias::unexpected(salias::Error::BadConfig);
+  {
+    auto ipc = Ipc::create(cfg.shm).value();
+    EXPECT_EQ(RawBoth::open_or_create(cfg), conflict);
+    EXPECT_TRUE(Ipc::open_or_create(cfg.shm));
+    EXPECT_TRUE(ipc.publisher());
+  }
+  {
+    auto ingress = RawBoth::create(cfg);
+    ASSERT_TRUE(ingress);
+    EXPECT_EQ(Ipc::open_or_create(cfg.shm), conflict);
+    EXPECT_TRUE(Ipc::connect(cfg.shm.name).value().subscriber());
+  }
+}
+
+TEST(BothTransportTest, PersistentBridgeReopensWithOriginalLocalSubscriber) {
+  using Both = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Both>;
+  using Ipc = salias::Channel<salias::Mode::FifoSpsc, Order24Schema>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("both-persistent");
+  cfg.shm.shm_options.lifetime = salias::ShmLifetime::Persistent;
+  cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
+  ASSERT_TRUE(Both::create(cfg));
+  auto sub = Ipc::connect(cfg.shm.name).value().subscriber().value();
+  for (std::uint64_t seq = 1; seq <= 3; ++seq) {
+    auto ch = Both::open_or_create(cfg).value();
+    EXPECT_EQ(ch.connected_consumer_count(), 1u);
+    auto pub = ch.publisher().value();
+    ASSERT_TRUE(pub.send(Order24{seq}));
+    EXPECT_EQ(sub.try_recv_copy().value().value().seq, seq);
+  }
+  cfg.ingress = true;
+  EXPECT_EQ(Both::open_or_create(cfg).error(), salias::Error::BadConfig);
+  ASSERT_TRUE(Both::unlink(cfg.shm.name));
+  EXPECT_FALSE(sub.alive());
+}
+
+TEST(BothTransportTest, PersistentFixedBridgeOwnsReservedIndexUntilShutdown) {
+  using Both = salias::FixedChannel<salias::FixedTopology::Spmc, Order24Schema, 8, 1, 2,
+                                    salias::Transport::Both>;
+  using Ipc = salias::FixedChannel<salias::FixedTopology::Spmc, Order24Schema, 8, 1, 2>;
+  salias::BothConfig cfg;
+  cfg.shm.name = unique_shm_name("fixed-persistent");
+  cfg.shm.shm_options.lifetime = salias::ShmLifetime::Persistent;
+  cfg.udp.channel_id = 2041;
+  cfg.drive_mode = salias::BothDriveMode::Inline;
+  ASSERT_TRUE(Both::create(cfg));
+  auto ipc = Ipc::connect(cfg.shm.name).value();
+  auto sub = ipc.subscriber(0).value();
+  EXPECT_EQ(ipc.subscriber(1).error(), salias::Error::NoSubscriberSlots);
+  for (std::uint64_t seq = 0; seq < 2; ++seq) {
+    auto ch = Both::open_or_create(cfg).value();
+    EXPECT_EQ(Both::open_or_create(cfg).error(), salias::Error::NoSubscriberSlots);
+    ASSERT_TRUE(ch.publisher().value().send(Order24{seq}));
+    EXPECT_EQ(sub.try_recv_copy().value().value().seq, seq);
+  }
+  ASSERT_TRUE(Both::unlink(cfg.shm.name));
+  EXPECT_FALSE(ipc.alive());
+}
+
+TEST(BothTransportTest, FailedPersistenceStartupRollsBackOnlyNewSharedMemory) {
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
+                                    salias::Transport::Both>;
+  auto check = []<class Both>() {
+    salias::BothConfig cfg;
+    cfg.shm.name = unique_shm_name("both-start-fail");
+    cfg.shm.shm_options.lifetime = salias::ShmLifetime::Persistent;
+    cfg.drive_mode = salias::BothDriveMode::Inline;
+    cfg.ingress = true;
+    cfg.udp.num_producers = 0;
+    ASSERT_FALSE(Both::open_or_create(cfg));
+    cfg.udp.num_producers = 1;
+    cfg.udp.channel_id = 2042;
+    ASSERT_TRUE(Both::create(cfg));
+    cfg.udp.num_producers = 0;
+    ASSERT_FALSE(Both::open_or_create(cfg));
+    cfg.udp.num_producers = 1;
+    EXPECT_EQ(Both::create(cfg).error(), salias::Error::AlreadyExists);
+    ASSERT_TRUE(Both::open_or_create(cfg));
+    ASSERT_TRUE(Both::unlink(cfg.shm.name));
+  };
+  check.template operator()<RawBoth>();
+  check.template operator()<Fixed>();
+}
+
 TEST(BothTransportTest, BlockingInlineIngressDrivesItsOwnBridge) {
   // 子进程超时由 SIGALRM 终止，防止回归后阻塞整个测试套件。
   const auto pid = ::fork();

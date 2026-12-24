@@ -44,7 +44,9 @@ class LatestSharedSegment {
   static Result<std::shared_ptr<LatestSharedSegment>> open(std::string_view name,
                                                            LatestLayout layout, OpenMode mode,
                                                            std::optional<HugePage> create,
-                                                           ShmOptions options = {});
+                                                           ShmOptions options = {},
+                                                           bool open_existing = false);
+  static Result<void> unlink(std::string_view name, LatestLayout layout);
   ~LatestSharedSegment();
   LatestSharedSegment(const LatestSharedSegment&) = delete;
   LatestSharedSegment& operator=(const LatestSharedSegment&) = delete;
@@ -53,6 +55,8 @@ class LatestSharedSegment {
   std::span<const std::span<const std::byte>> data() const noexcept;
   std::span<const std::span<std::byte>> writable_data() const noexcept;
   void publish_ready() noexcept;
+  bool newly_created() const noexcept;
+  bool ready() const noexcept;
   bool alive() const noexcept;
   Result<WriterLease> acquire(std::size_t lane) noexcept;
   std::uint64_t activate(std::size_t lane, std::uint64_t claiming_token) noexcept;
@@ -447,11 +451,19 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   /// 创建读写映射。每个发布者独占一个从 0 开始的索引。
   static Result<LatestChannel> create(std::string_view name, HugePage huge = HugePage::None,
                                       ShmOptions options = {}) {
-    return open(name, OpenMode::ReadWrite, huge, options);
+    return open(name, OpenMode::ReadWrite, huge, options, false);
+  }
+  /// 创建或按原布局读写挂载，保留各写者的已提交窗口。
+  static Result<LatestChannel> open_or_create(std::string_view name, HugePage huge = HugePage::None,
+                                              ShmOptions options = {}) {
+    return open(name, OpenMode::ReadWrite, huge, options, true);
+  }
+  static Result<void> unlink(std::string_view name) {
+    return Segment::unlink(name, layout());
   }
   /// 默认只读。跨进程发布须显式选择 ReadWrite。
   static Result<LatestChannel> connect(std::string_view name, OpenMode mode = OpenMode::ReadOnly) {
-    return open(name, mode, std::nullopt, {});
+    return open(name, mode, std::nullopt, {}, false);
   }
   static constexpr std::size_t capacity() noexcept { return Capacity; }
   static constexpr std::size_t producer_count() noexcept { return ProducerCount; }
@@ -469,6 +481,7 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   /// 独立读者从各 lane 的已提交尾开始，进度和计数全部在本地。
   Result<Subscriber> subscriber() const noexcept {
     if (!segment_) return salias::detail::unexpected(Error::BadConfig);
+    if (!segment_->ready()) return salias::detail::unexpected(Error::SessionLost);
     try {
       return Subscriber(segment_, ring_.consumer());
     } catch (const std::bad_alloc&) {
@@ -479,18 +492,21 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
  private:
   LatestChannel(std::shared_ptr<Segment> segment, Ring ring)
       : segment_(std::move(segment)), ring_(std::move(ring)) {}
+  static constexpr detail::LatestLayout layout() noexcept {
+    return {Format::schema, Topology, Capacity, ProducerCount, Ring::required_storage_size()};
+  }
   static Result<LatestChannel> open(std::string_view name, OpenMode mode,
-                                    std::optional<HugePage> huge, ShmOptions options) {
-    constexpr detail::LatestLayout layout{Format::schema, Topology, Capacity, ProducerCount,
-                                          Ring::required_storage_size()};
+                                    std::optional<HugePage> huge, ShmOptions options,
+                                    bool open_existing) {
     try {
-      auto segment = Segment::open(name, layout, mode, huge, options);
+      auto segment = Segment::open(name, layout(), mode, huge, options, open_existing);
       if (!segment) return salias::detail::unexpected(segment.error());
+      const bool initialize = (*segment)->newly_created();
       auto attach = [&](auto storage, auto... data) {
         if constexpr (std::is_const_v<typename decltype(storage)::element_type>) {
           return Ring::attach(storage, data...);
         } else {
-          return huge ? Ring::create(storage, data...) : Ring::attach_writable(storage, data...);
+          return initialize ? Ring::create(storage, data...) : Ring::attach_writable(storage, data...);
         }
       };
       auto bind = [&](auto storage, auto data) {
@@ -505,7 +521,7 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
                       ? bind((*segment)->storage(), (*segment)->data())
                       : bind((*segment)->writable_storage(), (*segment)->writable_data());
       if (!ring) return salias::detail::unexpected(detail::map_fixed_ring_error(ring.error()));
-      if (huge) (*segment)->publish_ready();
+      if (initialize) (*segment)->publish_ready();
       return LatestChannel(std::move(*segment), std::move(*ring));
     } catch (const std::bad_alloc&) {
       return salias::detail::unexpected(Error::OutOfMemory);

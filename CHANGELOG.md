@@ -16,6 +16,23 @@ are released.
 
 ## [Unreleased]
 
+## [v8.1.0] - 2026-12-24
+
+### Added
+
+- `Channel`、`FixedChannel` 和 `LatestChannel` 的具名共享内存新增 `salias::ShmLifetime`。默认 `Scoped` 随创建方最后一个句柄释放。`Persistent` 允许发布进程重启后接管原通道，已有订阅者可继续读取。
+- 新增 `open_or_create` 和 `unlink`，分别用于创建或复用配置一致的通道、显式移除持久实例。`Transport::Both` 仅持久化本机共享内存，桥重启后仍需重建 UDP 会话。
+- 持久可靠通道在确认写者退出后保留已提交的消息，回收未提交的尾部或跳过序号缺口。多写者 Ordered 在新建或接管发布端时复用当前全局序号和游标选择位，减少首次预留的 CAS 重试。
+
+### Fixed
+
+- `Scoped` 下，纯 IPC 与 Both 入站桥混用 `open_or_create` 会返回 `BadConfig`。本机进程仍可用 `Transport::Ipc` 的 `connect(name)` 连接桥接通道。
+- `FixedChannel` 的 `connect` 和 `open_or_create` 在拓扑不符时统一返回 `BadConfig`，即使环大小和参与者数量相同。
+
+### Upgrade
+
+- 请统一重编库、模块和下游应用。从 v8.0.x 升级时，请排空并重建旧版 `Channel` 的 Both 桥接通道和非 SPSC 的 `FixedChannel`。详见[迁移说明](doc/migration/channel-api-convergence.md)。
+
 ## [v8.0.1] - 2026-12-23
 
 ### Fixed

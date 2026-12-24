@@ -4,16 +4,38 @@
 
 - 每个 producer 独占一个 ring，生产者之间不竞争 ring tail。
 - `Order::Fifo` 使用发布者本地序号，分配序号时无需操作全局计数器。
-- `Order::Ordered` 使用 `global_sequence.fetch_add` 分配全局 rank。
+- `Order::Ordered` 按预留顺序分配全局序号。Scoped 使用 `global_sequence.fetch_add`，持久模式见下文。
 - single consumer 持有一组 per-producer 游标。
 - 普通 fanout 中每个 consumer 持有独立游标组；生产者背压使用所有消费者位置的最小值。
 - `FifoSpsc` 和 `FifoSpmc` 把单条环和读位置直接嵌入对象，`FifoSpsc` 直接检查一个订阅槽。
 - `LowLatency` 内联检查停止标记。晚加入时先等连续提交前缀追上注册边界，再读取该位置的原子帧头。
 - 具名通道使用[自适应等待](8-L4-wait.md)。发布协议与等待机制分别控制可见性和休眠。
 
-实现见 [shared_hybrid_mpsc.hpp](../src/core/channel/shared_hybrid_mpsc.hpp)。
+实现见 [shared_hybrid_mpsc.hpp](../src/ipc/shared_hybrid_mpsc.hpp)。
 Ordered 只读取当前期望序号，FIFO 轮转扫描各发布环。
-[固定槽](fast-ring-architecture.md)有独立的固定布局和控制段 v1。
+[固定槽](fast-ring-architecture.md)有独立的固定布局和控制段 v3。
+
+## 持久通道的预留与接管
+
+每个发布槽在控制段原有填充区内保存两份[预留游标](../src/ipc/reservation.hpp)，每份含字节位置和消息数。
+写者先填备用游标和未提交帧头，再原子切换游标。切换前退出时，接管者仍能看到完整的旧游标。
+
+- FIFO 的每个环以及单发布槽 Ordered 只需一次本地选择位的 release 存储。
+- 多发布槽 Ordered 把选择位放在全局原子字的低 16 位，每环一位。高 48 位提供帧头所需的低 24 位序号。
+  一次成功的 CAS 同时分配序号并切换本环游标。新读者在注册门内汇总各环的消息数，得到完整 64 位起始序号。
+
+写完正文和有效期后，写者以 release 存储提交帧头，随后更新连续可读的尾位置。
+等长批次先完成其余帧，最后提交首帧。同步批次预留期间首帧带有标记，接管时可直接识别整段，
+避免把未写完的批内字节当成已提交帧。
+
+[接管](../src/ipc/reservation.cpp)在注册门和预留屏障内进行。确认原写者已退出后，接管者只沿帧边界检查
+从可见尾到预留尾的区间。它保留已提交帧和现有订阅者的起点，回退可复用的未提交尾部。
+中间的缺口和多发布槽 Ordered 已分配的序号由填充帧占位。低延迟模式先设置停止标记，再开放缺口。
+填充中断的等长批次时，首帧仍然最后写入，确保接管过程本身中断后也可重试。
+
+正常交付无需探测写者进程。多发布槽 Ordered 读者持续等不到已分配的序号时才低频检查写者状态。
+写者持续遇到同一个注册门时也可核对持有者身份，确认其死亡后释放该门。
+详见[跨进程测试](../tests/ipc/channel/persistent_recovery_test.cpp)。
 
 ## Latest 覆盖协议
 

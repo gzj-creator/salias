@@ -278,6 +278,31 @@ TEST(ShmUtilPropertyTest, NamesAndPathsMatchV620) {
 #endif
 }
 
+#if defined(__linux__)
+TEST(ShmUtilPropertyTest, PersistentHugePageUnlinkChecksOriginalDirectoryBeforeRetiring) {
+  const RestoreHugetlbfsDirectory restore_directory;
+  const TempDirectory original;
+  const TempDirectory other;
+  ASSERT_FALSE(original.path().empty());
+  ASSERT_FALSE(other.path().empty());
+  const auto name = "fixed-persistent-huge-" + std::to_string(::getpid());
+  constexpr salias::ShmOptions opts{.lifetime = salias::ShmLifetime::Persistent};
+  ASSERT_EQ(::setenv(kHugeDirVariable, original.path().c_str(), 1), 0);
+  ASSERT_TRUE(Fixed::create(name, HugePage::Size2MB, opts));
+  auto reader = Fixed::connect(name).value().subscriber().value();
+  ASSERT_EQ(::setenv(kHugeDirVariable, other.path().c_str(), 1), 0);
+  EXPECT_EQ(Fixed::unlink(name).error(), salias::Error::RecoveryRequired);
+  EXPECT_TRUE(reader.alive());
+  ASSERT_EQ(::setenv(kHugeDirVariable, original.path().c_str(), 1), 0);
+  auto writer = Fixed::open_or_create(name, HugePage::Size2MB, opts).value().publisher().value();
+  ASSERT_TRUE(writer.send(std::uint64_t{47}));
+  EXPECT_EQ(reader.try_recv_copy().value(), 47u);
+  EXPECT_TRUE(Fixed::unlink(name));
+  EXPECT_FALSE(reader.alive());
+  EXPECT_TRUE(std::filesystem::is_empty(original.path()));
+}
+#endif
+
 // Feature: code-simplification, Property 2: huge flags 往返、未知位拒绝与映射尺寸
 TEST(ShmUtilPropertyTest, HugeFlagsAndMappingSizesMatchV620) {
   for (const auto& [huge, size] : std::array{

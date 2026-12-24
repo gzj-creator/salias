@@ -67,12 +67,21 @@ class BridgePump {
 // ─────────────────────────────────────────────────────────────────────────────
 
 // 具名 IPC 保持原 Mode。保留槽在发布 ready 之前标记，仅桥接入口可领取。
-struct EgressAccess {
+struct BridgeAccess {
   template <Mode M, class Schema>
-  static Result<Channel<M, Schema>> create(const Config& config) {
-    auto raw = Channel<M>::create_with_schema(config, channel_schema<Schema>(), true);
+  static Result<Channel<M, Schema>> create(const Config& config, bool open_existing, bool ingress) {
+    const auto bridge = ingress ? ShmBridgeSlot::Ingress : ShmBridgeSlot::Egress;
+    auto raw = Channel<M>::create_with_schema(config, channel_schema<Schema>(), open_existing, bridge);
     if (!raw) return unexpected(raw.error());
     return Channel<M, Schema>(std::move(*raw));
+  }
+
+  // Delay publication of newly created segments until bridge startup succeeds.
+  // On failure the creator still owns the lock and rolls back its own mappings.
+  template <Mode M, class Schema>
+  static void publish_ready(Channel<M, Schema>& ch) noexcept {
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) ch.publish_ready();
+    else ch.channel_.publish_ready();
   }
 
   template <Mode M, class Schema>
@@ -668,7 +677,7 @@ class UdpEgressBridge : public detail::both::ExternalBridgeBase {
           shm_ch->publication_window(), udp_cfg.ring_bytes, /*ingress=*/false);
       if (!valid) return unexpected(valid.error());
     }
-    auto shm_sub = detail::both::EgressAccess::subscribe(*shm_ch);
+    auto shm_sub = detail::both::BridgeAccess::subscribe(*shm_ch);
     if (!shm_sub) return unexpected(shm_sub.error());
 
     auto eng = detail::both::VarEgressEngine<M, Schema>::create(

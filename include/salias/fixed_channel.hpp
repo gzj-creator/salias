@@ -42,7 +42,6 @@ enum class FixedTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };
 
 namespace detail {
 
-enum class FixedBridgeSlot : std::uint32_t { None, Egress, Ingress };
 namespace both {
 template <class> class FixedEgressEngine;
 template <class> class FixedIngressEngine;
@@ -57,13 +56,14 @@ struct FixedLayout {
   std::uint64_t capacity_slots = 0;
   std::uint32_t producer_count = 0;
   std::uint32_t consumer_count = 0;
+  FixedTopology topology{};
 };
 
 /**
  * @brief 固定通道具名共享内存段句柄。
  * @details 由 FixedChannel 内部使用：create() 建立控制段与 ring 数据段，connect()
  *          等待 ready 并校验布局。控制段使用普通 POSIX shm，数据段可位于普通 shm
- *          或 hugetlbfs。创建者析构时解除名称，连接者只解除自己的映射。
+ *          或 hugetlbfs。持久通道只在显式 unlink 时解除名称。
  */
 class FixedSharedSegment {
  public:
@@ -74,12 +74,14 @@ class FixedSharedSegment {
   FixedSharedSegment& operator=(const FixedSharedSegment&) = delete;
   ~FixedSharedSegment();
 
-  static Result<FixedSharedSegment> create(std::string_view name, HugePage huge,
-                                           SchemaDescriptor schema, FixedLayout layout,
-                                           FixedBridgeSlot slot, ShmOptions options = {});
-  FixedBridgeSlot bridge_slot() const noexcept;
-  static Result<FixedSharedSegment> connect(std::string_view name, SchemaDescriptor schema,
-                                            FixedLayout layout);
+  static Result<FixedSharedSegment> open(std::string_view name, std::optional<HugePage> create,
+                                         SchemaDescriptor schema, FixedLayout layout,
+                                         ShmBridgeSlot slot, ShmOptions options, bool open_existing);
+  static Result<void> unlink(std::string_view name, SchemaDescriptor schema, FixedLayout layout);
+  bool newly_created() const noexcept;
+  ShmBridgeSlot bridge_slot() const noexcept;
+  Result<std::shared_ptr<void>> endpoint_owner(std::shared_ptr<void> owner, std::size_t index,
+                                               bool publisher) const noexcept;
 
   /// @return ring 数据段内的固定存储视图；空句柄返回空 span。
   std::span<std::byte> ring_storage() const noexcept;
@@ -366,28 +368,42 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   /// 创建固定布局通道。name 为 1 至 128 字节的字母、数字或 -_.，默认使用普通页。
   static Result<FixedChannel> create(std::string_view name, HugePage huge = HugePage::None,
                                      ShmOptions options = {}) {
-    return create_reserved(name, huge, detail::FixedBridgeSlot::None, options);
+    return open(name, huge, detail::ShmBridgeSlot::None, options, false);
+  }
+
+  static Result<FixedChannel> open_or_create(std::string_view name, HugePage huge = HugePage::None,
+                                             ShmOptions options = {}) {
+    return open(name, huge, detail::ShmBridgeSlot::None, options, true);
+  }
+
+  static Result<void> unlink(std::string_view name) {
+    return detail::FixedSharedSegment::unlink(name, detail::schema_descriptor<Schema>(), layout());
+  }
+
+  static Result<FixedChannel> connect(std::string_view name) {
+    return open(name, std::nullopt, detail::ShmBridgeSlot::None, {}, false);
   }
 
  private:
   template <FixedTopology, detail::WireSchema, std::size_t, std::size_t, std::size_t, Transport>
   friend class FixedChannel;
 
-  static Result<FixedChannel> create_reserved(std::string_view name, HugePage huge,
-                                              detail::FixedBridgeSlot slot,
-                                              ShmOptions options = {}) {
+  static Result<FixedChannel> open(std::string_view name, std::optional<HugePage> huge,
+                                   detail::ShmBridgeSlot slot, ShmOptions options,
+                                   bool open_existing) {
     try {
-      auto segment = detail::FixedSharedSegment::create(
-          name, huge, detail::schema_descriptor<Schema>(), layout(), slot, options);
+      auto segment = detail::FixedSharedSegment::open(
+          name, huge, detail::schema_descriptor<Schema>(), layout(), slot, options, open_existing);
       if (!segment) {
         return salias::detail::unexpected(segment.error());
       }
-      auto created = Ring::create(segment->ring_storage());
-      if (!created) {
-        return salias::detail::unexpected(detail::map_fixed_ring_error(created.error()));
+      auto ring = segment->newly_created() ? Ring::create(segment->ring_storage())
+                                           : Ring::attach(segment->ring_storage());
+      if (!ring) {
+        return salias::detail::unexpected(detail::map_fixed_ring_error(ring.error()));
       }
-      auto state = std::make_shared<State>(std::move(*segment), std::move(*created));
-      state->segment.publish_ready();
+      auto state = std::make_shared<State>(std::move(*segment), std::move(*ring));
+      if (slot == detail::ShmBridgeSlot::None) state->segment.publish_ready();
       return FixedChannel(std::move(state));
     } catch (const std::bad_alloc&) {
       return salias::detail::unexpected(Error::OutOfMemory);
@@ -395,23 +411,6 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   }
 
  public:
-  static Result<FixedChannel> connect(std::string_view name) {
-    try {
-      auto segment =
-          detail::FixedSharedSegment::connect(name, detail::schema_descriptor<Schema>(), layout());
-      if (!segment) {
-        return salias::detail::unexpected(segment.error());
-      }
-      auto attached = Ring::attach(segment->ring_storage());
-      if (!attached) {
-        return salias::detail::unexpected(detail::map_fixed_ring_error(attached.error()));
-      }
-      return FixedChannel(std::make_shared<State>(std::move(*segment), std::move(*attached)));
-    } catch (const std::bad_alloc&) {
-      return salias::detail::unexpected(Error::OutOfMemory);
-    }
-  }
-
   /// 只有一个发布者时无需索引。多个发布者各自独占一个从 0 开始的索引。
   [[nodiscard]] Result<Publisher> publisher() noexcept requires(ProducerCount == 1) {
     return open_publisher(0);
@@ -437,31 +436,35 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
  private:
   Result<Publisher> open_publisher(std::size_t index, bool bridge = false) noexcept {
     if (index >= ProducerCount || !state_) return salias::detail::unexpected(Error::BadConfig);
-    if (!bridge && index == 0 && state_->segment.bridge_slot() == detail::FixedBridgeSlot::Ingress) {
+    if (!bridge && index == 0 && state_->segment.bridge_slot() == detail::ShmBridgeSlot::Ingress) {
       return salias::detail::unexpected(Error::NoPublisherSlots);
     }
-    // 用映射和本地编号校验手动预留，移动端点也不会改变身份。只在打开端点时取号。
+    // 先独占索引再恢复发布进度。尚未提交的 claim 同样保活索引和映射。
+    auto owner = state_->segment.endpoint_owner(state_, index, true);
+    if (!owner) return salias::detail::unexpected(owner.error());
     const auto id = state_->next_publisher_id.fetch_add(1, std::memory_order_relaxed);
     if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Spmc) {
-      return Publisher(state_, &state_->segment, id, state_->ring.producer());
+      return Publisher(std::move(*owner), &state_->segment, id, state_->ring.producer());
     } else {
       auto producer = state_->ring.producer(index);
       if (!producer) return salias::detail::unexpected(detail::map_fixed_ring_error(producer.error()));
-      return Publisher(state_, &state_->segment, id, std::move(*producer));
+      return Publisher(std::move(*owner), &state_->segment, id, std::move(*producer));
     }
   }
 
   Result<Subscriber> open_subscriber(std::size_t index, bool bridge = false) noexcept {
     if (index >= ConsumerCount || !state_) return salias::detail::unexpected(Error::BadConfig);
-    if (!bridge && index == ConsumerCount - 1 && state_->segment.bridge_slot() == detail::FixedBridgeSlot::Egress) {
+    if (!bridge && index == ConsumerCount - 1 && state_->segment.bridge_slot() == detail::ShmBridgeSlot::Egress) {
       return salias::detail::unexpected(Error::NoSubscriberSlots);
     }
+    auto owner = state_->segment.endpoint_owner(state_, index, false);
+    if (!owner) return salias::detail::unexpected(owner.error());
     if constexpr (Topology == FixedTopology::Spsc || Topology == FixedTopology::Mpsc) {
-      return Subscriber(state_, &state_->segment, state_->ring.consumer());
+      return Subscriber(std::move(*owner), &state_->segment, state_->ring.consumer());
     } else {
       auto consumer = state_->ring.consumer(index);
       if (!consumer) return salias::detail::unexpected(detail::map_fixed_ring_error(consumer.error()));
-      return Subscriber(state_, &state_->segment, std::move(*consumer));
+      return Subscriber(std::move(*owner), &state_->segment, std::move(*consumer));
     }
   }
 
@@ -481,6 +484,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
         .capacity_slots = CapacitySlotCount,
         .producer_count = static_cast<std::uint32_t>(ProducerCount),
         .consumer_count = static_cast<std::uint32_t>(ConsumerCount),
+        .topology = Topology,
     };
   }
 

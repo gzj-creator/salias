@@ -64,6 +64,9 @@ class BothChannelBase {
   std::shared_ptr<State> state_;
 
  public:
+  /// 仅退役本机共享内存。重启后的 UDP 桥仍须重新建立远端会话。
+  static Result<void> unlink(std::string_view name) { return ShmChannel::unlink(name); }
+
   [[nodiscard]] Result<bool> bridge_status() const noexcept {
     if (!state_ || !state_->engine) return unexpected(Error::BadConfig);
     return state_->engine->bridge_status();
@@ -105,7 +108,7 @@ using VarChannelState = BothChannelState<Channel<M, Schema, Transport::Ipc>>;
 
 template <Mode M, class Schema>
 Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
-    const BothConfig& config) {
+    const BothConfig& config, bool open_existing) {
   if (config.drive_mode != BothDriveMode::DedicatedThread &&
       config.drive_mode != BothDriveMode::Inline &&
       config.drive_mode != BothDriveMode::ExternalBridge) {
@@ -126,8 +129,7 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
                                                 config.ingress);
     if (!valid) return unexpected(valid.error());
   }
-  auto shm_ch = config.ingress ? Channel<M, Schema, Transport::Ipc>::create(shm_cfg)
-                               : EgressAccess::create<M, Schema>(shm_cfg);
+  auto shm_ch = BridgeAccess::create<M, Schema>(shm_cfg, open_existing, config.ingress);
   if (!shm_ch) return unexpected(shm_ch.error());
 
   try {
@@ -135,11 +137,12 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
         std::move(*shm_ch), shm_cfg.name, config.drive_mode, config.ingress);
 
     if (config.drive_mode == BothDriveMode::ExternalBridge) {
+      BridgeAccess::publish_ready(state->shm_channel);
       return state;
     }
 
     if (!config.ingress) {
-      auto shm_sub = EgressAccess::subscribe(state->shm_channel);
+      auto shm_sub = BridgeAccess::subscribe(state->shm_channel);
       if (!shm_sub) return unexpected(shm_sub.error());
       auto eng = VarEgressEngine<M, Schema>::create(
           std::move(*shm_sub), config.udp, state->shm_channel.publication_window(),
@@ -160,6 +163,7 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
       if (!started) return unexpected(started.error());
       state->pump = std::move(*started);
     }
+    BridgeAccess::publish_ready(state->shm_channel);
     return state;
   } catch (const std::bad_alloc&) {
     return unexpected(Error::OutOfMemory);
@@ -182,7 +186,13 @@ class Channel<M, Schema, Transport::Both>
 
  public:
   static Result<Channel> create(const BothConfig& config) {
-    auto st = detail::both::create_both_var_channel<M, Schema>(config);
+    auto st = detail::both::create_both_var_channel<M, Schema>(config, false);
+    if (!st) return unexpected(st.error());
+    return Channel(std::move(*st));
+  }
+
+  static Result<Channel> open_or_create(const BothConfig& config) {
+    auto st = detail::both::create_both_var_channel<M, Schema>(config, true);
     if (!st) return unexpected(st.error());
     return Channel(std::move(*st));
   }
@@ -248,15 +258,19 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   using Publisher = typename ShmChan::Publisher;
   using Subscriber = typename ShmChan::Subscriber;
 
-  static Result<FixedChannel> create(const BothConfig& config) {
+  static Result<FixedChannel> create(const BothConfig& config) { return open(config, false); }
+  static Result<FixedChannel> open_or_create(const BothConfig& config) { return open(config, true); }
+
+ private:
+  static Result<FixedChannel> open(const BothConfig& config, bool open_existing) {
     if (config.shm.name.empty()) return unexpected(Error::BadConfig);
     if (config.drive_mode != BothDriveMode::DedicatedThread &&
         config.drive_mode != BothDriveMode::Inline) {
       return unexpected(Error::BadConfig);
     }
-    const auto slot = config.ingress ? detail::FixedBridgeSlot::Ingress : detail::FixedBridgeSlot::Egress;
-    auto shm_ch =
-        ShmChan::create_reserved(config.shm.name, config.shm.huge, slot, config.shm.shm_options);
+    const auto slot = config.ingress ? detail::ShmBridgeSlot::Ingress : detail::ShmBridgeSlot::Egress;
+    auto shm_ch = ShmChan::open(config.shm.name, config.shm.huge, slot, config.shm.shm_options,
+                                open_existing);
     if (!shm_ch) return unexpected(shm_ch.error());
 
     try {
@@ -284,12 +298,14 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
         if (!started) return unexpected(started.error());
         st->pump = std::move(*started);
       }
+      st->shm_channel.state_->segment.publish_ready();
       return FixedChannel(std::move(st));
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
     }
   }
 
+ public:
   FixedChannel(FixedChannel&&) noexcept = default;
   FixedChannel& operator=(FixedChannel&&) noexcept = default;
   FixedChannel(const FixedChannel&) = default;

@@ -138,6 +138,7 @@ class FastSpmcRing {
 
     explicit Producer(std::byte* storage) noexcept : storage_(storage) {
       slowest_cache_ = load_slowest();
+      published_ = fast_ring_detail::committed_tail<Layout, CapacitySlotCount>(storage_, slowest_cache_);
     }
 
     ClaimResult try_claim() noexcept {

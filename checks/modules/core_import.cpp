@@ -24,8 +24,10 @@ int main() {
     config.shm_options = salias::ShmOptions{
         .permissions = salias::ShmPermissions::OwnerOnly,
         .on_existing = salias::OnExisting::Exclusive,
+        .lifetime = salias::ShmLifetime::Persistent,
     };
-    auto channel = salias::Channel<salias::Mode::FifoMpsc>::create(config);
+    using Channel = salias::Channel<salias::Mode::FifoMpsc>;
+    auto channel = Channel::open_or_create(config);
     if (!channel || !channel->alive()) {
       return 1;
     }
@@ -42,6 +44,7 @@ int main() {
       return 3;
     }
     subscriber->release(*message);
+    if (!Channel::unlink(config.name) || channel->alive()) return 5;
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

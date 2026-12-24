@@ -44,6 +44,38 @@ std::size_t round_size(std::size_t bytes, std::size_t page) noexcept {
   return ring::fast_ring_detail::align_up(bytes, page);
 }
 
+shm_detail::Layout control_layout(std::size_t min_control_size, std::size_t control_size) noexcept {
+  return {
+      .family = shm_detail::Family::Latest,
+      .magic = kMagic,
+      .version = kVersion,
+      .magic_size = sizeof(std::uint64_t),
+      .version_offset = offsetof(Control, version),
+      .flags_offset = offsetof(Control, flags),
+      .ready_offset = offsetof(Control, ready),
+      .wait_word_offset = std::numeric_limits<std::size_t>::max(),
+      .min_length = min_control_size,
+      .length = control_size,
+  };
+}
+
+Error check_layout(const Control& shared, const LatestLayout& layout) noexcept {
+  if (shared.schema_id != layout.schema.schema_id ||
+      shared.schema_version != layout.schema.version ||
+      shared.payload_size != layout.schema.payload_size) {
+    return Error::SchemaMismatch;
+  }
+  if (shared.capacity != layout.capacity || shared.producers != layout.producers ||
+      shared.storage_size != layout.storage_size || shared.topology != layout.topology) {
+    return Error::BadConfig;
+  }
+  if (shared.identity.lanes != layout.producers ||
+      shared.identity.raw != (layout.schema.typed ? 0u : 1u)) {
+    return Error::VersionMismatch;
+  }
+  return Error::Ok;
+}
+
 struct MappedRegion {
   std::byte* base = nullptr;
   std::size_t size = 0;
@@ -104,7 +136,7 @@ LatestSharedSegment::~LatestSharedSegment() = default;
 
 Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
     std::string_view name, LatestLayout layout, OpenMode mode, std::optional<HugePage> create,
-    ShmOptions options) {
+    ShmOptions options, bool open_existing) {
   const long page = ::sysconf(_SC_PAGESIZE);
   if (page <= 0 || !shm_detail::valid_name(name) ||
       (mode != OpenMode::ReadOnly && mode != OpenMode::ReadWrite) ||
@@ -138,18 +170,7 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
 #endif
   }
 
-  const shm_detail::Layout seg_layout{
-      .family = shm_detail::Family::Latest,
-      .magic = kMagic,
-      .version = kVersion,
-      .magic_size = sizeof(std::uint64_t),
-      .version_offset = offsetof(Control, version),
-      .ready_offset = offsetof(Control, ready),
-      .wait_word_offset = std::numeric_limits<std::size_t>::max(),
-      .min_length = min_control_size,
-      .length = control_size,
-  };
-
+  const auto seg_layout = control_layout(min_control_size, control_size);
   auto segment = std::shared_ptr<LatestSharedSegment>(new LatestSharedSegment);
   auto& state = *segment->state_;
   state.producers = layout.producers;
@@ -159,9 +180,11 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
   const bool raw = !layout.schema.typed;
   if (create) {
     auto created = shm_detail::NamedSegment::create(
-        name, seg_layout, options, *create, static_cast<std::uint32_t>(layout.producers), raw);
+        name, seg_layout, options, *create, static_cast<std::uint32_t>(layout.producers), raw,
+        open_existing);
     if (!created) return salias::detail::unexpected(created.error());
     state.control = std::move(*created);
+    if (!state.control->newly_created()) create.reset();
   } else {
     auto connected = shm_detail::NamedSegment::connect(name, seg_layout, state.read_only);
     if (!connected) return salias::detail::unexpected(connected.error());
@@ -178,27 +201,14 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
     shared.capacity = layout.capacity;
     shared.storage_size = layout.storage_size;
     shared.producers = static_cast<std::uint32_t>(layout.producers);
-    shared.flags = shm_detail::encode_huge_flags(pages);
+    shared.flags = state.control->identity().flags;
     shared.topology = layout.topology;
   } else {
-    const auto decoded = shm_detail::decode_huge_flags(shared.flags);
-    if (shared.magic != kMagic || shared.version != kVersion || !decoded ||
-        shared.flags != state.control->identity().flags) {
-      return salias::detail::unexpected(Error::VersionMismatch);
-    }
-    if (shared.schema_id != layout.schema.schema_id ||
-        shared.schema_version != layout.schema.version ||
-        shared.payload_size != layout.schema.payload_size) {
-      return salias::detail::unexpected(Error::SchemaMismatch);
-    }
-    if (shared.capacity != layout.capacity || shared.producers != layout.producers ||
-        shared.storage_size != layout.storage_size || shared.topology != layout.topology) {
-      return salias::detail::unexpected(Error::BadConfig);
-    }
-    if (state.control->backing_length() != control_size ||
-        state.control->length() != control_size ||
-        state.control->identity().lanes != layout.producers ||
-        state.control->identity().raw != (raw ? 1u : 0u)) {
+    const auto error = check_layout(shared, layout);
+    if (error != Error::Ok) return salias::detail::unexpected(error);
+    const auto decoded = state.control->identity().huge();
+    if (!decoded || shared.flags != state.control->identity().flags ||
+        state.control->backing_length() != control_size || state.control->length() != control_size) {
       return salias::detail::unexpected(Error::VersionMismatch);
     }
     pages = *decoded;
@@ -249,6 +259,24 @@ Result<std::shared_ptr<LatestSharedSegment>> LatestSharedSegment::open(
   return segment;
 }
 
+Result<void> LatestSharedSegment::unlink(std::string_view name, LatestLayout layout) {
+  try {
+    return shm_detail::NamedSegment::unlink(
+        name, control_layout(sizeof(Control), sizeof(Control)), [&layout](const std::byte* base) {
+          return check_layout(*reinterpret_cast<const Control*>(base), layout);
+        });
+  } catch (const std::bad_alloc&) {
+    return salias::detail::unexpected(Error::OutOfMemory);
+  }
+}
+
+bool LatestSharedSegment::newly_created() const noexcept {
+  return state_->control != nullptr && state_->control->newly_created();
+}
+bool LatestSharedSegment::ready() const noexcept {
+  return state_->control != nullptr && state_->control->ready();
+}
+
 std::span<const std::byte> LatestSharedSegment::storage() const noexcept {
   return {state_->storage.base, state_->storage_size};
 }
@@ -273,6 +301,7 @@ Result<LatestSharedSegment::WriterLease> LatestSharedSegment::acquire(std::size_
   if (state_->read_only || state_->control == nullptr || lane >= state_->producers) {
     return salias::detail::unexpected(Error::BadConfig);
   }
+  if (!ready()) return salias::detail::unexpected(Error::SessionLost);
   const std::uint64_t pid_ns = state_->control->identity().pid_namespace;
   auto claimed = state_->writer(lane).acquire(pid_ns);
   if (!claimed) return salias::detail::unexpected(claimed.error());

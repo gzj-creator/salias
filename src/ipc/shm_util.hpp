@@ -38,7 +38,8 @@ inline bool valid_on_existing(OnExisting on_existing) noexcept {
 }
 
 inline bool valid_shm_options(ShmOptions options) noexcept {
-  return shm_mode(options.permissions).has_value() && valid_on_existing(options.on_existing);
+  return shm_mode(options.permissions).has_value() && valid_on_existing(options.on_existing) &&
+         (options.lifetime == ShmLifetime::Scoped || options.lifetime == ShmLifetime::Persistent);
 }
 
 // 所有具名通道采用同一套 ASCII 规则，不受进程 locale 影响。

@@ -56,11 +56,19 @@ enum class ShmPermissions : std::uint8_t {
 
 enum class OnExisting : std::uint8_t { Exclusive, RecreateIfStale };
 
+/// Scoped 随创建方最后一个句柄释放。Persistent 保留至显式 unlink 或系统清理。
+enum class ShmLifetime : std::uint8_t { Scoped, Persistent };
+
 struct ShmOptions {
   ShmPermissions permissions = ShmPermissions::OwnerOnly;
-  /// 确认同账号的创建进程已死亡后，RecreateIfStale 将创建空通道。
+  /// RecreateIfStale 可回收已失效的 Scoped 实例，永不覆盖就绪的 Persistent 实例。
   OnExisting on_existing = OnExisting::Exclusive;
+  ShmLifetime lifetime = ShmLifetime::Scoped;
 };
+
+namespace detail {
+enum class ShmBridgeSlot : std::uint32_t { None, Egress, Ingress };
+}  // namespace detail
 
 /// 可靠通道由创建者选择发布协议，连接方从共享控制段或握手包读取。
 enum class Profile : std::uint8_t {

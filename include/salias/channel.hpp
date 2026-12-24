@@ -28,7 +28,7 @@ namespace salias {
 
 namespace detail {
 namespace both {
-struct EgressAccess;
+struct BridgeAccess;
 }
 std::size_t ipc_publication_window(const Config& config) noexcept;
 }
@@ -42,7 +42,7 @@ class Channel;
 /**
  * @brief 具名 IPC 通道句柄，连接生产者与消费者的核心抽象。
  * @details 通过共享内存实现进程间通信。生命周期由 std::shared_ptr<ChannelState> 管理：
- *          create/connect 持有强引用，所有句柄析构后释放共享段。支持移动与拷贝，
+ *          所有本地句柄析构后解除映射。持久通道仍可按原名挂载。支持移动与拷贝，
  *          拷贝共享底层状态。模板参数 M 编译期固定协议，消除运行时分发开销。
  */
 template <Mode M>
@@ -60,6 +60,12 @@ class Channel<M, RawPayloadSchema> {
    *       创建成功后该进程成为通道 owner，负责初始化共享元数据。
    */
   static Result<Channel> create(const Config& config);
+
+  /// 创建或挂载配置一致的已有通道，保留已提交消息、原有订阅和游标。
+  static Result<Channel> open_or_create(const Config& config);
+
+  /// 退役并移除本账号、同模式、同 schema 的持久通道，唤醒阻塞接收者。
+  static Result<void> unlink(std::string_view name);
 
   /**
    * @brief 连接已有或即将创建的具名 IPC 通道。
@@ -106,14 +112,17 @@ class Channel<M, RawPayloadSchema> {
   /// @return 每个发布环的有效在途字节上限。已移出的句柄返回 0。
   [[nodiscard]] std::size_t publication_window() const noexcept;
 
-  /// @return 共享控制段仍处于就绪状态且创建进程未确认死亡时返回 true。
+  /// 持久通道检查就绪状态，Scoped 还要求创建进程未确认死亡。
   [[nodiscard]] bool alive() const noexcept;
 
  private:
-  friend struct detail::both::EgressAccess;
+  friend struct detail::both::BridgeAccess;
   Result<Subscriber<M>> open_subscriber(bool egress) noexcept;
-  static Result<Channel> create_with_schema(const Config& config, detail::SchemaDescriptor schema,
-                                             bool egress = false);
+  static Result<Channel> create_with_schema(
+      const Config& config, detail::SchemaDescriptor schema, bool open_existing = false,
+      detail::ShmBridgeSlot bridge = detail::ShmBridgeSlot::None);
+  void publish_ready() noexcept;
+  static Result<void> unlink_with_schema(std::string_view name, detail::SchemaDescriptor schema);
   static Result<Channel> connect_with_schema(std::string_view name,
                                              detail::SchemaDescriptor schema);
 
@@ -138,6 +147,17 @@ class Channel<M, Schema> {
         config, detail::schema_descriptor<Schema>());
     if (!raw) return salias::detail::unexpected(raw.error());
     return Channel(std::move(*raw));
+  }
+
+  static Result<Channel> open_or_create(const Config& config) {
+    auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
+        config, detail::schema_descriptor<Schema>(), true);
+    if (!raw) return salias::detail::unexpected(raw.error());
+    return Channel(std::move(*raw));
+  }
+
+  static Result<void> unlink(std::string_view name) {
+    return Channel<M, RawPayloadSchema>::unlink_with_schema(name, detail::schema_descriptor<Schema>());
   }
 
   static Result<Channel> connect(std::string_view name) {
@@ -178,7 +198,7 @@ class Channel<M, Schema> {
   [[nodiscard]] bool alive() const noexcept { return channel_.alive(); }
 
  private:
-  friend struct detail::both::EgressAccess;
+  friend struct detail::both::BridgeAccess;
   explicit Channel(Channel<M, RawPayloadSchema> channel) noexcept : channel_(std::move(channel)) {}
 
   Channel<M, RawPayloadSchema> channel_;
