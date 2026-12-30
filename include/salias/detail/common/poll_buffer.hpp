@@ -21,16 +21,16 @@ namespace salias::detail {
  */
 template <std::size_t Count>
 class PollMessageBuffer {
-  static_assert(Count > 0);
-  static_assert(std::is_aggregate_v<Message> && std::is_trivially_copyable_v<Message> &&
-                std::is_trivially_copy_constructible_v<Message> &&
-                std::is_trivially_destructible_v<Message>);
+    static_assert(Count > 0);
+    static_assert(std::is_aggregate_v<Message> && std::is_trivially_copyable_v<Message> &&
+                  std::is_trivially_copy_constructible_v<Message> &&
+                  std::is_trivially_destructible_v<Message>);
 
- public:
-  Message* data() noexcept { return std::launder(reinterpret_cast<Message*>(storage_)); }
+public:
+    Message* data() noexcept { return std::launder(reinterpret_cast<Message*>(storage_)); }
 
- private:
-  alignas(Message) std::byte storage_[sizeof(Message) * Count];
+private:
+    alignas(Message) std::byte storage_[sizeof(Message) * Count];
 };
 
 }  // namespace salias::detail

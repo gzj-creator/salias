@@ -25,54 +25,54 @@ namespace {
 /// @brief 读取两条消息，验证两个订阅者都按同一条 producer lane 顺序收到。
 template <class Subscriber>
 void consume(Subscriber& subscriber, const char* label) {
-  std::uint64_t previous_symbol = 0;
-  for (std::uint32_t i = 0; i < 2; ++i) {
-    auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
-    while (!next) {
-      std::this_thread::yield();
-      next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
+    std::uint64_t previous_symbol = 0;
+    for (std::uint32_t i = 0; i < 2; ++i) {
+        auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
+        while (!next) {
+            std::this_thread::yield();
+            next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
+        }
+        salias_demo::print_quote(label, *next);
+        if (i == 0 && next->symbol != 600000) {
+            std::exit(2);
+        }
+        if (i == 1 && (next->symbol != 600001 || previous_symbol != 600000)) {
+            std::exit(3);
+        }
+        previous_symbol = next->symbol;
     }
-    salias_demo::print_quote(label, *next);
-    if (i == 0 && next->symbol != 600000) {
-      std::exit(2);
-    }
-    if (i == 1 && (next->symbol != 600001 || previous_symbol != 600000)) {
-      std::exit(3);
-    }
-    previous_symbol = next->symbol;
-  }
 }
 
 }  // namespace
 
 int main() {
-  using Channel = salias::Channel<salias::Mode::OrderedMpmc, salias_demo::QuoteSchema>;
-  using Quote = salias_demo::Quote;
+    using Channel = salias::Channel<salias::Mode::OrderedMpmc, salias_demo::QuoteSchema>;
+    using Quote = salias_demo::Quote;
 
-  salias::Config config;
-  config.name = salias_demo::unique_name("salias-example-simple-ordered-mpmc");
-  config.num_producers = 2;
-  config.num_consumers = 2;
+    salias::Config config;
+    config.name = salias_demo::unique_name("salias-example-simple-ordered-mpmc");
+    config.num_producers = 2;
+    config.num_consumers = 2;
 
-  auto channel = salias_demo::unwrap(Channel::create(config), "create");
-  auto first = salias_demo::unwrap(channel.publisher(), "publisher");
-  auto second = salias_demo::unwrap(channel.publisher(), "publisher");
-  auto strategy = salias_demo::unwrap(channel.subscriber(), "subscriber");
-  auto audit = salias_demo::unwrap(channel.subscriber(), "subscriber");
+    auto channel = salias_demo::unwrap(Channel::create(config), "create");
+    auto first = salias_demo::unwrap(channel.publisher(), "publisher");
+    auto second = salias_demo::unwrap(channel.publisher(), "publisher");
+    auto strategy = salias_demo::unwrap(channel.subscriber(), "subscriber");
+    auto audit = salias_demo::unwrap(channel.subscriber(), "subscriber");
 
-  // claim 顺序决定全局序号：first 是 1，second 是 2。
-  auto first_claim = salias_demo::unwrap(first.try_claim(), "first.try_claim");
-  auto second_claim = salias_demo::unwrap(second.try_claim(), "second.try_claim");
-  const Quote first_quote{.symbol = 600000, .price = 10'000, .quantity = 100, .sequence = 0};
-  const Quote second_quote{.symbol = 600001, .price = 20'000, .quantity = 200, .sequence = 0};
-  std::memcpy(first_claim.payload().data(), &first_quote, sizeof(first_quote));
-  std::memcpy(second_claim.payload().data(), &second_quote, sizeof(second_quote));
+    // claim 顺序决定全局序号：first 是 1，second 是 2。
+    auto first_claim = salias_demo::unwrap(first.try_claim(), "first.try_claim");
+    auto second_claim = salias_demo::unwrap(second.try_claim(), "second.try_claim");
+    const Quote first_quote{.symbol = 600000, .price = 10'000, .quantity = 100, .sequence = 0};
+    const Quote second_quote{.symbol = 600001, .price = 20'000, .quantity = 200, .sequence = 0};
+    std::memcpy(first_claim.payload().data(), &first_quote, sizeof(first_quote));
+    std::memcpy(second_claim.payload().data(), &second_quote, sizeof(second_quote));
 
-  // 全局序号更晚的消息先 commit；Ordered consumer 仍需等待 first_claim。
-  salias_demo::check(second.commit(std::move(second_claim)), "commit");
-  salias_demo::check(first.commit(std::move(first_claim)), "commit");
+    // 全局序号更晚的消息先 commit；Ordered consumer 仍需等待 first_claim。
+    salias_demo::check(second.commit(std::move(second_claim)), "commit");
+    salias_demo::check(first.commit(std::move(first_claim)), "commit");
 
-  consume(strategy, "ordered-mpmc strategy");
-  consume(audit, "ordered-mpmc audit");
-  return 0;
+    consume(strategy, "ordered-mpmc strategy");
+    consume(audit, "ordered-mpmc audit");
+    return 0;
 }

@@ -20,15 +20,15 @@ namespace salias::platform {
  * 值不对外稳定承诺，调用方应始终通过枚举名而非数值比较。
  */
 enum class PlatformError {
-  Ok = 0,                  ///< 操作成功。
-  MemfdCreateFailed,       ///< memfd_create 系统调用失败。
-  FtruncateFailed,         ///< ftruncate 设置 backing store 大小失败。
-  ReserveFailed,           ///< 预留连续虚拟地址区间失败。
-  MapFixedFailed,          ///< MAP_FIXED 双映射替换预留区间失败。
-  UnmapFailed,             ///< munmap 解除映射失败（当前未直接对外暴露）。
-  HugePageUnavailable,     ///< 显式请求大页（huge page）时资源不足或不可用。
-  NumaUnavailable,         ///< NUMA 内存绑定当前实现不支持。
-  InvalidSize,             ///< 请求的容量非 2 的幂、未页对齐或越界。
+    Ok = 0,                  ///< 操作成功。
+    MemfdCreateFailed,       ///< memfd_create 系统调用失败。
+    FtruncateFailed,         ///< ftruncate 设置 backing store 大小失败。
+    ReserveFailed,           ///< 预留连续虚拟地址区间失败。
+    MapFixedFailed,          ///< MAP_FIXED 双映射替换预留区间失败。
+    UnmapFailed,             ///< munmap 解除映射失败（当前未直接对外暴露）。
+    HugePageUnavailable,     ///< 显式请求大页（huge page）时资源不足或不可用。
+    NumaUnavailable,         ///< NUMA 内存绑定当前实现不支持。
+    InvalidSize,             ///< 请求的容量非 2 的幂、未页对齐或越界。
 };
 
 }  // namespace salias::platform

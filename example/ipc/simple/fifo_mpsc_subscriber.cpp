@@ -20,34 +20,34 @@
 namespace {
 
 int run(const salias_example::Options& options) {
-  using Channel = salias::Channel<salias::Mode::FifoMpsc>;
-  // 构造 channel 配置：具名键和 ring 容量
-  salias::Config config;
-  config.name = options.name;
-  config.profile = options.profile;
-  config.capacity = options.capacity;
+    using Channel = salias::Channel<salias::Mode::FifoMpsc>;
+    // 构造 channel 配置：具名键和 ring 容量
+    salias::Config config;
+    config.name = options.name;
+    config.profile = options.profile;
+    config.capacity = options.capacity;
 
-  // 以创建者身份初始化 channel（分配共享内存 + ring）
-  // 同名 channel 已存在时会返回错误
-  auto created = Channel::create(config);
-  if (!created) {
-    std::cerr << "failed to create MPSC channel: " << salias_example::error_name(created.error())
-              << '\n';
-    return 1;
-  }
+    // 以创建者身份初始化 channel（分配共享内存 + ring）
+    // 同名 channel 已存在时会返回错误
+    auto created = Channel::create(config);
+    if (!created) {
+        std::cerr << "failed to create MPSC channel: " << salias_example::error_name(created.error())
+                  << '\n';
+        return 1;
+    }
 
-  auto channel = std::move(created).value();
-  auto subscriber = channel.subscriber();
-  if (!subscriber) {
-    std::cerr << "subscriber failed: " << salias_example::error_name(subscriber.error()) << '\n';
-    return 1;
-  }
-  // 打印就绪信号并 flush，确保发布端在重试连接前能观测到订阅端已就绪
-  std::cout << "mpsc subscriber ready name=" << options.name << " count=" << options.count
-            << " window=" << channel.publication_window() << '\n';
-  std::cout.flush();
-  salias_example::receive_messages(*subscriber, options.count, "mpsc");
-  return 0;
+    auto channel = std::move(created).value();
+    auto subscriber = channel.subscriber();
+    if (!subscriber) {
+        std::cerr << "subscriber failed: " << salias_example::error_name(subscriber.error()) << '\n';
+        return 1;
+    }
+    // 打印就绪信号并 flush，确保发布端在重试连接前能观测到订阅端已就绪
+    std::cout << "mpsc subscriber ready name=" << options.name << " count=" << options.count
+              << " window=" << channel.publication_window() << '\n';
+    std::cout.flush();
+    salias_example::receive_messages(*subscriber, options.count, "mpsc");
+    return 0;
 }
 
 }  // namespace
@@ -61,20 +61,20 @@ int run(const salias_example::Options& options) {
  * @retval 2 命令行参数错误。
  */
 int main(int argc, char** argv) {
-  salias_example::Options options{
-      .name = "salias-demo-mpsc",
-      .message = "",
-  };
-  const salias_example::ParseSpec spec{.allow_capacity = true};
-  const auto parsed = salias_example::parse_args(argc, argv, options, spec, std::cerr);
-  if (parsed == salias_example::ParseStatus::Help) {
-    salias_example::print_usage(std::cout, argv[0], spec);
-    return 0;
-  }
-  if (parsed == salias_example::ParseStatus::Error) {
-    salias_example::print_usage(std::cerr, argv[0], spec);
-    return 2;
-  }
+    salias_example::Options options{
+        .name = "salias-demo-mpsc",
+        .message = "",
+    };
+    const salias_example::ParseSpec spec{.allow_capacity = true};
+    const auto parsed = salias_example::parse_args(argc, argv, options, spec, std::cerr);
+    if (parsed == salias_example::ParseStatus::Help) {
+        salias_example::print_usage(std::cout, argv[0], spec);
+        return 0;
+    }
+    if (parsed == salias_example::ParseStatus::Error) {
+        salias_example::print_usage(std::cerr, argv[0], spec);
+        return 2;
+    }
 
-  return run(options);
+    return run(options);
 }

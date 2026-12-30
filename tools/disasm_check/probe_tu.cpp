@@ -71,48 +71,48 @@ namespace disasm_probe {
 
 /// 与 bench/fixed_channel_poll_compare.cpp 的 Message 布局相同的 64 B 消息。
 struct alignas(64) Payload64 {
-  std::uint64_t sequence = 0;
-  std::uint32_t producer = 0;
-  std::uint32_t reserved = 0;
-  std::uint64_t origin_ns = 0;
-  std::array<std::uint8_t, 40> body{};
+    std::uint64_t sequence = 0;
+    std::uint32_t producer = 0;
+    std::uint32_t reserved = 0;
+    std::uint64_t origin_ns = 0;
+    std::array<std::uint8_t, 40> body{};
 };
 static_assert(sizeof(Payload64) == 64);
 
 /// schema ID 与版本取自 bench/fixed_channel_poll_compare.cpp 的 MessageSchema。
 struct Payload64Schema {
-  using message_type = Payload64;
-  static constexpr std::uint64_t schema_id = 0x4649584544504F4Cull;
-  static constexpr std::uint32_t version = 1;
+    using message_type = Payload64;
+    static constexpr std::uint64_t schema_id = 0x4649584544504F4Cull;
+    static constexpr std::uint32_t version = 1;
 };
 
 /// Subscriber<M>::poll<Handler> 的处理器，形状同 bench/hotpath_ab.cpp 的 poll 回调。
 struct RawPollHandler {
-  std::uint64_t* expected;
-  bool* failed;
+    std::uint64_t* expected;
+    bool* failed;
 
-  void operator()(const salias::Message& message) const noexcept {
-    std::uint64_t sequence = 0;
-    std::memcpy(&sequence, message.payload.data(), sizeof(sequence));
-    if (sequence != *expected) {
-      *failed = true;
+    void operator()(const salias::Message& message) const noexcept {
+        std::uint64_t sequence = 0;
+        std::memcpy(&sequence, message.payload.data(), sizeof(sequence));
+        if (sequence != *expected) {
+            *failed = true;
+        }
+        ++*expected;
     }
-    ++*expected;
-  }
 };
 
 /// FixedSubscriber::poll<Handler> 的处理器，形状同 bench/fixed_channel_poll_compare.cpp。
 struct FixedPollHandler {
-  std::uint64_t* received;
-  bool* valid;
+    std::uint64_t* received;
+    bool* valid;
 
-  void operator()(const Payload64& message) const noexcept {
-    if (!*valid || message.sequence != *received) {
-      *valid = false;
-      return;
+    void operator()(const Payload64& message) const noexcept {
+        if (!*valid || message.sequence != *received) {
+            *valid = false;
+            return;
+        }
+        ++*received;
     }
-    ++*received;
-  }
 };
 
 // bench/fast_ring_compare.cpp 的 dispatch<PayloadSize>() 按以下公式选 slot 数：
@@ -196,14 +196,14 @@ template class salias::ring::FastMpmcRing<256, 1024, 2, 2>::Consumer;
 
 // 宏体使用反斜杠续行，续行行尾不得追加 // 注释。
 #define DISASM_PROBE_FIXED_TOPOLOGY(channel)                                                   \
-  template class salias::FixedPublishClaim<disasm_probe::channel::Ring>;                      \
-  template class salias::FixedPublisher<disasm_probe::channel::Ring,                           \
-                                        disasm_probe::Payload64Schema>;                        \
-  template class salias::FixedSubscriber<disasm_probe::channel::Ring,                          \
-                                         disasm_probe::Payload64Schema>;                       \
-  template std::size_t                                                                         \
-  salias::FixedSubscriber<disasm_probe::channel::Ring, disasm_probe::Payload64Schema>::poll<  \
-      32, 64, disasm_probe::FixedPollHandler>(disasm_probe::FixedPollHandler&&) noexcept
+template class salias::FixedPublishClaim<disasm_probe::channel::Ring>;                      \
+template class salias::FixedPublisher<disasm_probe::channel::Ring,                           \
+disasm_probe::Payload64Schema>;                        \
+template class salias::FixedSubscriber<disasm_probe::channel::Ring,                          \
+disasm_probe::Payload64Schema>;                       \
+template std::size_t                                                                         \
+salias::FixedSubscriber<disasm_probe::channel::Ring, disasm_probe::Payload64Schema>::poll<  \
+32, 64, disasm_probe::FixedPollHandler>(disasm_probe::FixedPollHandler&&) noexcept
 
 DISASM_PROBE_FIXED_TOPOLOGY(FixedSpsc);
 DISASM_PROBE_FIXED_TOPOLOGY(FixedMpsc);
@@ -219,30 +219,30 @@ DISASM_PROBE_FIXED_TOPOLOGY(FixedMpmc);
 
 // 宏体使用反斜杠续行，续行行尾不得追加 // 注释。
 #define DISASM_PROBE_CHANNEL_MODE(mode)                                                        \
-  template salias::Result<void> salias::Publisher<salias::Mode::mode>::send<                   \
-      disasm_probe::Payload64>(const disasm_probe::Payload64&) noexcept;                      \
-  template salias::Result<void> salias::Publisher<salias::Mode::mode>::send_for<               \
-      disasm_probe::Payload64>(const disasm_probe::Payload64&, std::chrono::nanoseconds)       \
-      noexcept;                                                                                \
-  template salias::Result<std::optional<disasm_probe::Payload64>>                              \
-  salias::Subscriber<salias::Mode::mode>::try_recv_copy<disasm_probe::Payload64>() noexcept;   \
-  template salias::Result<disasm_probe::Payload64>                                             \
-  salias::Subscriber<salias::Mode::mode>::recv_copy<disasm_probe::Payload64>() noexcept;       \
-  template salias::Result<disasm_probe::Payload64>                                             \
-  salias::Subscriber<salias::Mode::mode>::copy_received<disasm_probe::Payload64>(              \
-      const salias::Message&) noexcept;                                                        \
-  template std::size_t salias::Subscriber<salias::Mode::mode>::poll<                           \
-      32, 64, disasm_probe::RawPollHandler>(disasm_probe::RawPollHandler&&) noexcept;  \
-  template class salias::PublishClaim<salias::Mode::mode, disasm_probe::Payload64Schema>;     \
-  template class salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>;        \
-  template salias::Result<void>                                                                \
-  salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>::send<                  \
-      const disasm_probe::Payload64&>(const disasm_probe::Payload64&) noexcept;               \
-  template salias::Result<void>                                                                \
-  salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>::send_for<              \
-      const disasm_probe::Payload64&>(const disasm_probe::Payload64&,                         \
-                                      std::chrono::nanoseconds) noexcept;                      \
-  template class salias::Subscriber<salias::Mode::mode, disasm_probe::Payload64Schema>
+template salias::Result<void> salias::Publisher<salias::Mode::mode>::send<                   \
+disasm_probe::Payload64>(const disasm_probe::Payload64&) noexcept;                      \
+template salias::Result<void> salias::Publisher<salias::Mode::mode>::send_for<               \
+disasm_probe::Payload64>(const disasm_probe::Payload64&, std::chrono::nanoseconds)       \
+noexcept;                                                                                \
+template salias::Result<std::optional<disasm_probe::Payload64>>                              \
+salias::Subscriber<salias::Mode::mode>::try_recv_copy<disasm_probe::Payload64>() noexcept;   \
+template salias::Result<disasm_probe::Payload64>                                             \
+salias::Subscriber<salias::Mode::mode>::recv_copy<disasm_probe::Payload64>() noexcept;       \
+template salias::Result<disasm_probe::Payload64>                                             \
+salias::Subscriber<salias::Mode::mode>::copy_received<disasm_probe::Payload64>(              \
+const salias::Message&) noexcept;                                                        \
+template std::size_t salias::Subscriber<salias::Mode::mode>::poll<                           \
+32, 64, disasm_probe::RawPollHandler>(disasm_probe::RawPollHandler&&) noexcept;  \
+template class salias::PublishClaim<salias::Mode::mode, disasm_probe::Payload64Schema>;     \
+template class salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>;        \
+template salias::Result<void>                                                                \
+salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>::send<                  \
+const disasm_probe::Payload64&>(const disasm_probe::Payload64&) noexcept;               \
+template salias::Result<void>                                                                \
+salias::Publisher<salias::Mode::mode, disasm_probe::Payload64Schema>::send_for<              \
+const disasm_probe::Payload64&>(const disasm_probe::Payload64&,                         \
+std::chrono::nanoseconds) noexcept;                      \
+template class salias::Subscriber<salias::Mode::mode, disasm_probe::Payload64Schema>
 
 DISASM_PROBE_CHANNEL_MODE(FifoMpsc);
 DISASM_PROBE_CHANNEL_MODE(FifoMpmc);
@@ -273,7 +273,7 @@ extern "C" {
 // 附录 A2。独立比较序列窗口校验的生成代码，建表与连接调用方的指令另见综合差异报告。
 [[gnu::noinline]] bool disasm_probe_sequence_low_window_fits(
     std::uint32_t num_producers, std::size_t capacity) noexcept {
-  return salias::channel::hybrid_detail::sequence_low_window_fits(num_producers, capacity);
+    return salias::channel::hybrid_detail::sequence_low_window_fits(num_producers, capacity);
 }
 
 // 附录 A5 fast_ring_detail::atomic_at 是非模板 inline 函数，落地它在 Producer/Consumer 中的
@@ -282,38 +282,38 @@ extern "C" {
 /// acquire 读：try_read、try_claim 刷新游标与 load_slowest 的用法。
 [[gnu::noinline]] std::uint64_t disasm_probe_fast_ring_atomic_at_load_acquire(
     std::byte* base, std::size_t offset) noexcept {
-  return salias::ring::fast_ring_detail::atomic_at(base, offset).load(std::memory_order_acquire);
+    return salias::ring::fast_ring_detail::atomic_at(base, offset).load(std::memory_order_acquire);
 }
 
 /// release 写：commit 与 publish_consumed 的用法。
 [[gnu::noinline]] void disasm_probe_fast_ring_atomic_at_store_release(
     std::byte* base, std::size_t offset, std::uint64_t value) noexcept {
-  salias::ring::fast_ring_detail::atomic_at(base, offset).store(value, std::memory_order_release);
+    salias::ring::fast_ring_detail::atomic_at(base, offset).store(value, std::memory_order_release);
 }
 
 // 附录 A4 的 FixedPublishClaim、FixedPublisher、FixedSubscriber 在类内 = default 的移动构造、
 // 移动赋值与析构。每个包装函数只 odr-use 一个成员，生成的代码即该成员的函数体。
 // 宏体使用反斜杠续行，续行行尾不得追加 // 注释。
 #define DISASM_PROBE_DEFAULTED_MEMBERS(name, type)                                             \
-  [[gnu::noinline]] void disasm_probe_##name##_move_construct(void* storage,                  \
-                                                               type* source) noexcept {        \
-    ::new (storage) type(std::move(*source));                                                  \
-  }                                                                                            \
-  [[gnu::noinline]] void disasm_probe_##name##_move_assign(type* target,                      \
-                                                            type* source) noexcept {           \
-    *target = std::move(*source);                                                              \
-  }                                                                                            \
-  [[gnu::noinline]] void disasm_probe_##name##_destroy(type* target) noexcept {                \
-    std::destroy_at(target);                                                                   \
-  }
+[[gnu::noinline]] void disasm_probe_##name##_move_construct(void* storage,                  \
+type* source) noexcept {        \
+::new (storage) type(std::move(*source));                                                  \
+}                                                                                            \
+[[gnu::noinline]] void disasm_probe_##name##_move_assign(type* target,                      \
+type* source) noexcept {           \
+*target = std::move(*source);                                                              \
+}                                                                                            \
+[[gnu::noinline]] void disasm_probe_##name##_destroy(type* target) noexcept {                \
+std::destroy_at(target);                                                                   \
+}
 
 #define DISASM_PROBE_FIXED_DEFAULTED_MEMBERS(topology, channel)                                \
-  DISASM_PROBE_DEFAULTED_MEMBERS(fixed_##topology##_publish_claim,                             \
-                                 salias::FixedPublishClaim<disasm_probe::channel::Ring>)       \
-  DISASM_PROBE_DEFAULTED_MEMBERS(fixed_##topology##_publisher,                                 \
-                                 disasm_probe::channel::Publisher)                             \
-  DISASM_PROBE_DEFAULTED_MEMBERS(fixed_##topology##_subscriber,                                \
-                                 disasm_probe::channel::Subscriber)
+DISASM_PROBE_DEFAULTED_MEMBERS(fixed_##topology##_publish_claim,                             \
+salias::FixedPublishClaim<disasm_probe::channel::Ring>)       \
+DISASM_PROBE_DEFAULTED_MEMBERS(fixed_##topology##_publisher,                                 \
+disasm_probe::channel::Publisher)                             \
+DISASM_PROBE_DEFAULTED_MEMBERS(fixed_##topology##_subscriber,                                \
+disasm_probe::channel::Subscriber)
 
 DISASM_PROBE_FIXED_DEFAULTED_MEMBERS(spsc, FixedSpsc)
 DISASM_PROBE_FIXED_DEFAULTED_MEMBERS(mpsc, FixedMpsc)

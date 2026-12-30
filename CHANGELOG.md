@@ -16,6 +16,23 @@ are released.
 
 ## [Unreleased]
 
+## [v8.2.0] - 2026-12-30
+
+### Added
+
+- UDP 传输新增同进程多 `channel_id` 共享单 Socket 多路复用（`UdpConfig::share_socket`）与 `UdpTuningOptions` 协议/内核参数化微调能力，优化 MultiUnicast 共享 `iovec` 扇出批量发包。
+- `Mapping` 新增只读观测接口 `native_handle()`；新增 `AGENTS.md` 固化运行期零异常、C++20 公开头纯净度与验证门禁约定。
+
+### Changed
+
+- 强化全部公开接口（`Channel`、`FixedChannel`、`LatestChannel`、`Publisher`、`Subscriber` 及 UDP/Both 桥接外观）的 `noexcept` 边界与异常消化处理。
+- 全仓 C++ 代码与 `.clang-format` 统一为 4 空格缩进（`AccessModifierOffset: -4`、`NamespaceIndentation: None`），并统一公共 API 头文件的中文 Doxygen 注释风格。
+
+### Fixed
+
+- 加固 UDP 传输边界条件：完整校验 `RESET` 错误码枚举范围（含 SPSC/SPMC TX 与 RX 端）、独立维护 `RemoteConsumerTable` 预注册端点表防止槽位复用误判、未连接通配目标 `0.0.0.0:port` 握手后锁定真实对端 IP、拒绝 `Unicast + num_consumers > 1` 非法配置、组播接收保留非回环单播 `local_bind` 作为入组接口、精确区分严格模式预注册成员驱逐、`HELLO`/`GAP` 流位置防上溢及握手超时基准解耦。
+- 修复公共底层边界与 macOS 兼容性：`Expected::Storage` 保留平凡移动语义、`ring_layout` 空指针校验、`cpu_relax` 非 x86/ARM 回退、`futex_waitv` 去重冲突立即唤醒与 `FUTEX_32` 宏保护、macOS `mkostemp(O_CLOEXEC)` 及环回测试异步等待。
+
 ## [v8.1.0] - 2026-12-24
 
 ### Added

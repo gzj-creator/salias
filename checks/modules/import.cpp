@@ -23,92 +23,92 @@ bool header_typed_publish(std::string_view name, const salias_mcpp::TypedPayload
 
 namespace {
 void require(bool condition, std::source_location location = std::source_location::current()) {
-  if (!condition) {
-    std::cerr << "salias module/header IPC check failed at line " << location.line() << '\n';
-    std::exit(1);
-  }
+    if (!condition) {
+        std::cerr << "salias module/header IPC check failed at line " << location.line() << '\n';
+        std::exit(1);
+    }
 }
 
 template <salias::Mode M>
 void roundtrip() {
-  salias::Config config;
-  config.name = "salias-mcpp-" + std::to_string(static_cast<int>(M)) + "-" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-  config.profile = salias::Profile::LowLatency;
-  config.capacity = 16384;
-  config.num_producers = M == salias::Mode::FifoSpsc || M == salias::Mode::FifoSpmc ? 1 : 2;
-  const std::array payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
-  {
-    salias::Result<salias::Channel<M>> owner = salias::Channel<M>::create(config);
-    require(owner && owner->profile() == salias::Profile::LowLatency);
-    auto subscriber_result = owner->subscriber();
-    require(subscriber_result.has_value());
-    auto exhausted = owner->subscriber();
-    require(!exhausted && exhausted.error() == salias::Error::NoSubscriberSlots);
-    salias::Subscriber<M> subscriber = std::move(*subscriber_result);
-    require(header_publish(M, config));
-    auto message = subscriber.try_recv();
-    require(message && std::ranges::equal(message->payload, payload));
-    subscriber.release(*message);
+    salias::Config config;
+    config.name = "salias-mcpp-" + std::to_string(static_cast<int>(M)) + "-" +
+                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    config.profile = salias::Profile::LowLatency;
+    config.capacity = 16384;
+    config.num_producers = M == salias::Mode::FifoSpsc || M == salias::Mode::FifoSpmc ? 1 : 2;
+    const std::array payload{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+    {
+        salias::Result<salias::Channel<M>> owner = salias::Channel<M>::create(config);
+        require(owner && owner->profile() == salias::Profile::LowLatency);
+        auto subscriber_result = owner->subscriber();
+        require(subscriber_result.has_value());
+        auto exhausted = owner->subscriber();
+        require(!exhausted && exhausted.error() == salias::Error::NoSubscriberSlots);
+        salias::Subscriber<M> subscriber = std::move(*subscriber_result);
+        require(header_publish(M, config));
+        auto message = subscriber.try_recv();
+        require(message && std::ranges::equal(message->payload, payload));
+        subscriber.release(*message);
 
-    salias::Publisher<M> publisher = owner->publisher().value();
-    const salias_mcpp::TypedPayload typed_payload{.id = 7, .sequence = 11};
-    require(publisher.send(typed_payload).has_value());
-    auto typed_message = subscriber.template try_recv_copy<salias_mcpp::TypedPayload>();
-    require(typed_message && *typed_message && (**typed_message).id == typed_payload.id &&
-            (**typed_message).sequence == typed_payload.sequence);
+        salias::Publisher<M> publisher = owner->publisher().value();
+        const salias_mcpp::TypedPayload typed_payload{.id = 7, .sequence = 11};
+        require(publisher.send(typed_payload).has_value());
+        auto typed_message = subscriber.template try_recv_copy<salias_mcpp::TypedPayload>();
+        require(typed_message && *typed_message && (**typed_message).id == typed_payload.id &&
+                (**typed_message).sequence == typed_payload.sequence);
 
-    auto claim = publisher.try_claim(payload.size());
-    require(claim.has_value());
-    std::ranges::copy(payload, claim->payload().begin());
-    require(publisher.commit(std::move(*claim)).has_value());
-    const std::array<std::span<const std::byte>, 2> batch{payload, payload};
-    const auto offered = publisher.send_batch(batch);
-    require(offered && *offered == batch.size());
-    std::size_t received = 0;
-    bool valid = true;
-    const auto polled = subscriber.template poll<8>([&](const salias::Message& item) noexcept {
-      valid = valid && std::ranges::equal(item.payload, payload);
-      ++received;
-    });
-    if (!valid || polled != 3 || received != 3) {
-      std::cerr << "mode=" << static_cast<int>(M) << " polled=" << polled
-                << " received=" << received << " valid=" << valid << '\n';
-      std::exit(1);
+        auto claim = publisher.try_claim(payload.size());
+        require(claim.has_value());
+        std::ranges::copy(payload, claim->payload().begin());
+        require(publisher.commit(std::move(*claim)).has_value());
+        const std::array<std::span<const std::byte>, 2> batch{payload, payload};
+        const auto offered = publisher.send_batch(batch);
+        require(offered && *offered == batch.size());
+        std::size_t received = 0;
+        bool valid = true;
+        const auto polled = subscriber.template poll<8>([&](const salias::Message& item) noexcept {
+          valid = valid && std::ranges::equal(item.payload, payload);
+          ++received;
+        });
+        if (!valid || polled != 3 || received != 3) {
+            std::cerr << "mode=" << static_cast<int>(M) << " polled=" << polled
+                      << " received=" << received << " valid=" << valid << '\n';
+            std::exit(1);
+        }
+
+        auto expired = publisher.send_for(payload, std::chrono::nanoseconds{0});
+        require(expired.has_value());
+        require(!subscriber.try_recv());
+        require(subscriber.expired_messages() == 1);
+
+        auto ttl_claim = publisher.try_claim_for(payload.size(), std::chrono::seconds{1});
+        require(ttl_claim.has_value());
+        std::ranges::copy(payload, ttl_claim->payload().begin());
+        require(publisher.commit(std::move(*ttl_claim)).has_value());
+        auto ttl_message = subscriber.try_recv();
+        require(ttl_message && ttl_message->expires_at_monotonic_ns > 0);
+        subscriber.release(*ttl_message);
+
+        auto ttl_batch = publisher.send_batch_for(batch, std::chrono::seconds{1});
+        require(ttl_batch && *ttl_batch == batch.size());
+        received = 0;
+        const auto ttl_polled = subscriber.template poll<8>([&](const salias::Message& item) noexcept {
+          valid =
+              valid && std::ranges::equal(item.payload, payload) && item.expires_at_monotonic_ns > 0;
+          ++received;
+        });
+        require(valid && ttl_polled == 2 && received == 2);
     }
-
-    auto expired = publisher.send_for(payload, std::chrono::nanoseconds{0});
-    require(expired.has_value());
-    require(!subscriber.try_recv());
-    require(subscriber.expired_messages() == 1);
-
-    auto ttl_claim = publisher.try_claim_for(payload.size(), std::chrono::seconds{1});
-    require(ttl_claim.has_value());
-    std::ranges::copy(payload, ttl_claim->payload().begin());
-    require(publisher.commit(std::move(*ttl_claim)).has_value());
-    auto ttl_message = subscriber.try_recv();
-    require(ttl_message && ttl_message->expires_at_monotonic_ns > 0);
-    subscriber.release(*ttl_message);
-
-    auto ttl_batch = publisher.send_batch_for(batch, std::chrono::seconds{1});
-    require(ttl_batch && *ttl_batch == batch.size());
-    received = 0;
-    const auto ttl_polled = subscriber.template poll<8>([&](const salias::Message& item) noexcept {
-      valid =
-          valid && std::ranges::equal(item.payload, payload) && item.expires_at_monotonic_ns > 0;
-      ++received;
-    });
-    require(valid && ttl_polled == 2 && received == 2);
-  }
-  const auto after_cleanup = salias::Channel<M>::connect(config.name);
-  require(!after_cleanup && after_cleanup.error() == salias::Error::NotFound);
+    const auto after_cleanup = salias::Channel<M>::connect(config.name);
+    require(!after_cleanup && after_cleanup.error() == salias::Error::NotFound);
 }
 }  // namespace
 
 int main() {
-  static_assert(
-      std::is_same_v<salias_mcpp::TypedPayloadSchema,
-                     salias::Schema<salias_mcpp::TypedPayload, 0x53414C4941534D43ull, 1>>);
+    static_assert(
+        std::is_same_v<salias_mcpp::TypedPayloadSchema,
+                       salias::Schema<salias_mcpp::TypedPayload, 0x53414C4941534D43ull, 1>>);
     static_assert(std::is_same_v<salias::Channel<salias::Mode::FifoMpsc>,
                                  salias::Channel<salias::Mode::FifoMpsc, salias::RawPayloadSchema>>);
     roundtrip<salias::Mode::FifoSpsc>();
@@ -198,7 +198,7 @@ int main() {
     require(fixed_sub->poll([&](const salias_mcpp::TypedPayload& value) noexcept {
       ok = value == schema_payload;
     }) == 1 && ok);
-  std::cout << "Module/header IPC, TTL, message windows, claim, batch, poll, checked lag and "
-               "seek passed for six reliable modes, Latest and Fixed\n";
-  return 0;
+    std::cout << "Module/header IPC, TTL, message windows, claim, batch, poll, checked lag and "
+                 "seek passed for six reliable modes, Latest and Fixed\n";
+    return 0;
 }

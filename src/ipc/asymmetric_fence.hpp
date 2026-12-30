@@ -35,15 +35,15 @@ namespace salias::platform::fence {
  * @details 枚举值参与跨进程协议，必须保持稳定。取值 0 与 v14 语义一致，便于识别旧布局。
  */
 enum class ClaimFenceProtocol : std::uint8_t {
-  kSeqCst = 0,      ///< 每次 claim 用两条 seq_cst store（x86 上即两次完整屏障）。
-  kMembarrier = 1,  ///< claim 只保留编译器屏障，由注册端 membarrier 提供完整屏障。
+    kSeqCst = 0,      ///< 每次 claim 用两条 seq_cst store（x86 上即两次完整屏障）。
+    kMembarrier = 1,  ///< claim 只保留编译器屏障，由注册端 membarrier 提供完整屏障。
 };
 
 /// @brief 单个发布进程的 membarrier 注册结果。
 enum class RegistrationStatus {
-  kRegistered,  ///< 本进程已注册为 GLOBAL_EXPEDITED 接收方，可使用 light path。
-  kUnsupported,  ///< 平台或内核不支持该命令。
-  kFailed,       ///< 注册系统调用失败。
+    kRegistered,  ///< 本进程已注册为 GLOBAL_EXPEDITED 接收方，可使用 light path。
+    kUnsupported,  ///< 平台或内核不支持该命令。
+    kFailed,       ///< 注册系统调用失败。
 };
 
 /**
@@ -53,11 +53,11 @@ enum class RegistrationStatus {
  *       运维方关闭开关后，老通道仍按各自协议执行，避免出现只拆一侧屏障的半成品状态。
  */
 inline bool asymmetric_fence_allowed_by_environment() noexcept {
-  const char* value = std::getenv("SALIAS_DISABLE_ASYMMETRIC_FENCE");
-  if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
-    return true;
-  }
-  return false;
+    const char* value = std::getenv("SALIAS_DISABLE_ASYMMETRIC_FENCE");
+    if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+        return true;
+    }
+    return false;
 }
 
 namespace detail {
@@ -77,7 +77,7 @@ inline std::atomic<bool> g_force_heavy_fence_failure{false};
 #if defined(__linux__)
 /// @brief 直接走 syscall，避免依赖 glibc 是否导出 membarrier() 包装函数。
 inline long membarrier_syscall(int command) noexcept {
-  return ::syscall(SYS_membarrier, command, 0, 0);
+    return ::syscall(SYS_membarrier, command, 0, 0);
 }
 #endif
 
@@ -87,16 +87,16 @@ inline long membarrier_syscall(int command) noexcept {
  */
 inline std::int32_t query_supported_commands() noexcept {
 #if defined(__linux__)
-  static std::atomic<std::int32_t> cached{-2};  // 常量初始化，无动态初始化保护变量。
-  std::int32_t value = cached.load(std::memory_order_acquire);
-  if (value == -2) {
-    const long result = membarrier_syscall(MEMBARRIER_CMD_QUERY);
-    value = result < 0 ? -1 : static_cast<std::int32_t>(result);
-    cached.store(value, std::memory_order_release);
-  }
-  return value;
+    static std::atomic<std::int32_t> cached{-2};  // 常量初始化，无动态初始化保护变量。
+    std::int32_t value = cached.load(std::memory_order_acquire);
+    if (value == -2) {
+        const long result = membarrier_syscall(MEMBARRIER_CMD_QUERY);
+        value = result < 0 ? -1 : static_cast<std::int32_t>(result);
+        cached.store(value, std::memory_order_release);
+    }
+    return value;
 #else
-  return -1;
+    return -1;
 #endif
 }
 
@@ -108,15 +108,15 @@ inline std::int32_t query_supported_commands() noexcept {
  */
 inline bool global_expedited_supported() noexcept {
 #if defined(__linux__)
-  const std::int32_t supported = detail::query_supported_commands();
-  if (supported < 0) {
-    return false;
-  }
-  const auto mask = static_cast<std::uint32_t>(supported);
-  return (mask & MEMBARRIER_CMD_GLOBAL_EXPEDITED) != 0 &&
-         (mask & MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED) != 0;
+    const std::int32_t supported = detail::query_supported_commands();
+    if (supported < 0) {
+        return false;
+    }
+    const auto mask = static_cast<std::uint32_t>(supported);
+    return (mask & MEMBARRIER_CMD_GLOBAL_EXPEDITED) != 0 &&
+           (mask & MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED) != 0;
 #else
-  return false;
+    return false;
 #endif
 }
 
@@ -127,11 +127,11 @@ inline bool global_expedited_supported() noexcept {
  *       各发布进程在构造 Publisher 时独立决定是否真正采用 light path。
  */
 inline ClaimFenceProtocol select_channel_protocol() noexcept {
-  if (!asymmetric_fence_allowed_by_environment()) {
-    return ClaimFenceProtocol::kSeqCst;
-  }
-  return global_expedited_supported() ? ClaimFenceProtocol::kMembarrier
-                                      : ClaimFenceProtocol::kSeqCst;
+    if (!asymmetric_fence_allowed_by_environment()) {
+        return ClaimFenceProtocol::kSeqCst;
+    }
+    return global_expedited_supported() ? ClaimFenceProtocol::kMembarrier
+                                        : ClaimFenceProtocol::kSeqCst;
 }
 
 /**
@@ -142,52 +142,52 @@ inline ClaimFenceProtocol select_channel_protocol() noexcept {
  *       本函数的状态机在子进程里会因 owner pid 变化而重新执行注册。
  */
 inline RegistrationStatus register_publisher_process() noexcept {
-  if (detail::g_force_registration_failure.load(std::memory_order_relaxed)) {
-    return RegistrationStatus::kFailed;
-  }
-  auto& state = detail::g_registration_state;
-  auto& owner = detail::g_registration_owner_pid;
-  const int self_pid = static_cast<int>(::getpid());
-  for (;;) {
-    const int observed = state.load(std::memory_order_acquire);
-    if (observed == 2) {
-      return RegistrationStatus::kRegistered;
+    if (detail::g_force_registration_failure.load(std::memory_order_relaxed)) {
+        return RegistrationStatus::kFailed;
     }
-    if (observed == -1) {
-      return RegistrationStatus::kFailed;
-    }
-    if (observed == 1 && owner.load(std::memory_order_relaxed) == self_pid) {
-      // 同进程内另一个线程正在注册，等它完成（注册只涉及两次系统调用）。
-      std::this_thread::yield();
-      continue;
-    }
-    if (observed == 1) {
-      // 父进程在注册过程中 fork 出了本进程：继承来的“注册中”不属于本进程，回收重试。
-      int expected = 1;
-      static_cast<void>(state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
-                                                      std::memory_order_acquire));
-      continue;
-    }
-    owner.store(self_pid, std::memory_order_relaxed);
-    int expected = 0;
-    if (!state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
-      continue;
-    }
+    auto& state = detail::g_registration_state;
+    auto& owner = detail::g_registration_owner_pid;
+    const int self_pid = static_cast<int>(::getpid());
+    for (;;) {
+        const int observed = state.load(std::memory_order_acquire);
+        if (observed == 2) {
+            return RegistrationStatus::kRegistered;
+        }
+        if (observed == -1) {
+            return RegistrationStatus::kFailed;
+        }
+        if (observed == 1 && owner.load(std::memory_order_relaxed) == self_pid) {
+            // 同进程内另一个线程正在注册，等它完成（注册只涉及两次系统调用）。
+            std::this_thread::yield();
+            continue;
+        }
+        if (observed == 1) {
+            // 父进程在注册过程中 fork 出了本进程：继承来的“注册中”不属于本进程，回收重试。
+            int expected = 1;
+            static_cast<void>(state.compare_exchange_strong(expected, 0, std::memory_order_acq_rel,
+                                                            std::memory_order_acquire));
+            continue;
+        }
+        owner.store(self_pid, std::memory_order_relaxed);
+        int expected = 0;
+        if (!state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel,
+                                           std::memory_order_acquire)) {
+            continue;
+        }
 #if defined(__linux__)
-    if (global_expedited_supported() &&
-        detail::membarrier_syscall(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED) == 0) {
-      state.store(2, std::memory_order_release);
-      return RegistrationStatus::kRegistered;
-    }
-    state.store(-1, std::memory_order_release);
-    return global_expedited_supported() ? RegistrationStatus::kFailed
-                                        : RegistrationStatus::kUnsupported;
+        if (global_expedited_supported() &&
+            detail::membarrier_syscall(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED) == 0) {
+            state.store(2, std::memory_order_release);
+            return RegistrationStatus::kRegistered;
+        }
+        state.store(-1, std::memory_order_release);
+        return global_expedited_supported() ? RegistrationStatus::kFailed
+                                            : RegistrationStatus::kUnsupported;
 #else
-    state.store(-1, std::memory_order_release);
-    return RegistrationStatus::kUnsupported;
+        state.store(-1, std::memory_order_release);
+        return RegistrationStatus::kUnsupported;
 #endif
-  }
+    }
 }
 
 /// @brief light side 屏障：只阻止编译器把 claim_active 的置位挪到 gate 读之后。
@@ -201,27 +201,27 @@ inline void light_fence() noexcept { std::atomic_signal_fence(std::memory_order_
  *          失败退回 GLOBAL（全局 IPI，较慢但不需要注册）。
  */
 inline bool heavy_fence() noexcept {
-  if (detail::g_force_heavy_fence_failure.load(std::memory_order_relaxed)) {
-    return false;
-  }
+    if (detail::g_force_heavy_fence_failure.load(std::memory_order_relaxed)) {
+        return false;
+    }
 #if defined(__linux__)
-  if (detail::membarrier_syscall(MEMBARRIER_CMD_GLOBAL_EXPEDITED) == 0) {
-    return true;
-  }
-  if (detail::membarrier_syscall(MEMBARRIER_CMD_GLOBAL) == 0) {
-    return true;
-  }
-  return false;
+    if (detail::membarrier_syscall(MEMBARRIER_CMD_GLOBAL_EXPEDITED) == 0) {
+        return true;
+    }
+    if (detail::membarrier_syscall(MEMBARRIER_CMD_GLOBAL) == 0) {
+        return true;
+    }
+    return false;
 #else
-  // 非 Linux 平台不会选择 kMembarrier 协议，这里的本地完整屏障仅作防御性兜底。
-  std::atomic_thread_fence(std::memory_order_seq_cst);
-  return true;
+    // 非 Linux 平台不会选择 kMembarrier 协议，这里的本地完整屏障仅作防御性兜底。
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    return true;
 #endif
 }
 
 /// @brief 本进程是否已成功注册，可对 kMembarrier 通道使用 light path。
 inline bool publisher_light_path_ready() noexcept {
-  return detail::g_registration_state.load(std::memory_order_acquire) == 2;
+    return detail::g_registration_state.load(std::memory_order_acquire) == 2;
 }
 
 /// @brief 返回本进程的 membarrier 注册位图（无命令时返回 0），用于测试与诊断。
@@ -229,36 +229,36 @@ inline bool publisher_light_path_ready() noexcept {
 ///       不能用 #if defined(...) 探测，因此这里直接写等价字面量（1 << 9）。
 inline std::uint32_t registered_commands() noexcept {
 #if defined(__linux__)
-  constexpr int kCommandGetRegistrations = 1 << 9;  // MEMBARRIER_CMD_GET_REGISTRATIONS
-  const long result = detail::membarrier_syscall(kCommandGetRegistrations);
-  return result < 0 ? 0u : static_cast<std::uint32_t>(result);
+    constexpr int kCommandGetRegistrations = 1 << 9;  // MEMBARRIER_CMD_GET_REGISTRATIONS
+    const long result = detail::membarrier_syscall(kCommandGetRegistrations);
+    return result < 0 ? 0u : static_cast<std::uint32_t>(result);
 #else
-  return 0u;
+    return 0u;
 #endif
 }
 
 #if defined(SALIAS_TEST_HOOKS)
 /// @brief 测试钩子：强制发布端注册失败，验证退回 seq_cst 的路径。
 inline void set_registration_failure_for_testing(bool enabled) noexcept {
-  detail::g_force_registration_failure.store(enabled, std::memory_order_relaxed);
+    detail::g_force_registration_failure.store(enabled, std::memory_order_relaxed);
 }
 
 /// @brief 测试钩子：强制 heavy fence 失败，验证注册端 fail closed 行为。
 inline void set_heavy_fence_failure_for_testing(bool enabled) noexcept {
-  detail::g_force_heavy_fence_failure.store(enabled, std::memory_order_relaxed);
+    detail::g_force_heavy_fence_failure.store(enabled, std::memory_order_relaxed);
 }
 
 /// @brief 测试钩子：清除全部故障注入开关。
 inline void clear_failure_injection_for_testing() noexcept {
-  detail::g_force_registration_failure.store(false, std::memory_order_relaxed);
-  detail::g_force_heavy_fence_failure.store(false, std::memory_order_relaxed);
+    detail::g_force_registration_failure.store(false, std::memory_order_relaxed);
+    detail::g_force_heavy_fence_failure.store(false, std::memory_order_relaxed);
 }
 
 /// @brief 测试钩子：把进程级注册状态重置为“未尝试”。
 /// @note 只重置用户态状态机，不影响内核里本 mm 已有的注册位；重置后下一次
 ///       register_publisher_process() 会重新走一遍注册系统调用（幂等成功）。
 inline void reset_registration_state_for_testing() noexcept {
-  detail::g_registration_state.store(0, std::memory_order_release);
+    detail::g_registration_state.store(0, std::memory_order_release);
 }
 #endif
 

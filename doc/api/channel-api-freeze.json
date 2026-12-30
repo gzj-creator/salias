@@ -1,5 +1,5 @@
 {
-  "aggregate_sha256": "cd66ada966b9c07ecbb6221a9df6b223097324e4656f09f2d951d3af40536500",
+  "aggregate_sha256": "d3af6d94b226a81f83db54847051710b7d547b2d6556e9e9242df69e63049df4",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
@@ -7,7 +7,7 @@
     "extras": 0,
     "removed": 36
   },
-  "basis_commit": "6ed43b3cb402d3ef98d2029bd2475cb5d3f05620",
+  "basis_commit": "9d383ec68d17aecdf3b40328b07bf9c789e4d601",
   "files": [
     {
       "path": "build.mcpp",
@@ -15,31 +15,31 @@
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "dcf5af5a919cd2c3dde2764c754efa6b12354ef727b3c5bac27868e9ffa5c8c1"
+      "sha256": "84c65841773e523784c1a11b5559ad828f6b8e5c9db8ce242298ccca0ae8ecbc"
     },
     {
       "path": "include/salias/channel.hpp",
-      "sha256": "71e2c8545d0f2167ede6e45b9ed409af1ce1b238fa3683fbfa82939abec442f4"
+      "sha256": "85889fe7f2ff99e7fb562c4464b5a18f14f63ba6adde4b7a8930698c904de9e1"
     },
     {
       "path": "include/salias/config.hpp",
-      "sha256": "6f408852c7aae6f13cb6e78389d1e23d8694a3710d65644dbabd7e86128f7d8d"
+      "sha256": "8a66ccb25ce67d35ad3f96405dc2a614866188a31e6c648bbf465a0bbfe52e64"
     },
     {
       "path": "include/salias/detail/both/both_channel.hpp",
-      "sha256": "a3101962798a2c2bed102081b707fe334f94ac03fa164932f8b03e51e1f97495"
+      "sha256": "3b63d49d18a81f35eacc7287851d66f29d5d026474ca5cc952080c92f476218d"
     },
     {
       "path": "include/salias/detail/both/both_publisher.hpp",
-      "sha256": "5007de4f317ae9f3b24b050d1c3b4f961e5ba543821292f9fcb851d20201ced2"
+      "sha256": "3fba423def826b0f3ab64b8293e21cd9486c031d5102273361a981bad8151304"
     },
     {
       "path": "include/salias/detail/both/both_subscriber.hpp",
-      "sha256": "1bc747df091b785c773ba0ff0d0bdcbdfadaeb5922e6f32bf3ddee95f3b2e4c9"
+      "sha256": "38419b9d029e08bc45f871444fb32550596a0abe6eace37d6a323f46be9c7b3b"
     },
     {
       "path": "include/salias/detail/both/udp_bridge.hpp",
-      "sha256": "d53e30412c93c58f55e616a976d801e93d1663818c26093e84a3ac5e983118d7"
+      "sha256": "e79e92f95fa5008208be5336a37236d6ef83a5349ca862d2b37d73b925b610d6"
     },
     {
       "path": "include/salias/detail/common/channel_error.hpp",
@@ -47,47 +47,47 @@
     },
     {
       "path": "include/salias/detail/common/channel_message.hpp",
-      "sha256": "10292211274029a4fbc54b3f529bd5e13183b6a845892e6a0ad17b41d62d110f"
+      "sha256": "52fc1e3ae0e7b19a040ad65eaa5e967534e934fd7db09750df5904b86bd68751"
     },
     {
       "path": "include/salias/detail/common/expected.hpp",
-      "sha256": "83b383803bcdd916b1aa7571cd5e2a4d1e8f9251e565e46fcc6b9a5d34be13b4"
+      "sha256": "859d5c2e0368dbd6a26ea6aa9e4b086c48c8fda5acf4740e80bf1f91968bac6d"
     },
     {
       "path": "include/salias/detail/common/poll_buffer.hpp",
-      "sha256": "2ce5f0b2dd781bab2a7770f0a0ba19e72f985e26d9f6ffb3078f5aed5891517a"
+      "sha256": "9c882b9477a350afb81e855549bf133fca4d29db89f40b81c93b5e8e29950d6f"
     },
     {
       "path": "include/salias/detail/common/ring_error.hpp",
-      "sha256": "3706bb36e972413dc40b71fe7360421fd80174148e711d5a999ebaa1579d9af9"
+      "sha256": "9175789767d3650ab8e6c1c15f6793508af631389064c9589c1f01a9aa910367"
     },
     {
       "path": "include/salias/detail/common/ring_layout.hpp",
-      "sha256": "b02853ee0393ea2fb99823b38f71ba0b0e0446ecdf016a5614f0c2b77edf46c1"
+      "sha256": "9a3c2a5c50306c2a2a6afa97393d77cc8efffb8dd0efc6ecab3b7589c59c4664"
     },
     {
       "path": "include/salias/detail/ipc/fast_mpmc_ring.hpp",
-      "sha256": "6d5633788992130f246312d9ea4a94d6e5bb3bc0724073e0171eb738bfbd5b53"
+      "sha256": "705a9f21dca73b49d4380c4d048e5ea52d5d437a7d4c33e24e26a49c56a1bacb"
     },
     {
       "path": "include/salias/detail/ipc/fast_mpsc_ring.hpp",
-      "sha256": "96f6329cde70da4ad15dc64d9a9d1fcf298d5d943c00db9f2224cda18ce88abe"
+      "sha256": "97f11b1378d28135e924011eb960eb9da3faa594722bbd0c172a5df0db43f080"
     },
     {
       "path": "include/salias/detail/ipc/fast_spmc_ring.hpp",
-      "sha256": "89dd48ffa63243ab53b3207fd795d4753354e8d9dfc24cd6af9fd19b4fcae980"
+      "sha256": "becc37126a5aa0eac51b09d021c5342ebfccbc2d818bbbb124619df1990a5cf8"
     },
     {
       "path": "include/salias/detail/ipc/fast_spsc_ring.hpp",
-      "sha256": "45e5eaa3ef331ad31470262c9e1e69a1344da9186b79dac302f0042295860af5"
+      "sha256": "99f97fa9283c651bdf2e2c2e677b3439625c1b73c89c5466166fb8987309c806"
     },
     {
       "path": "include/salias/detail/ipc/latest_mpmc_ring.hpp",
-      "sha256": "f317dbe6f9b8f59d519578413167048a1eb9cb747cab10fc2e24b5efdf2aa2aa"
+      "sha256": "52caf9b0464854d5843e1dfb01afa130bb0cd5f26a6e46cdc0fb9752fa01c1c6"
     },
     {
       "path": "include/salias/detail/ipc/latest_spmc_ring.hpp",
-      "sha256": "6339468093664d2a76f2c2476f64a5d98b7389027bab836577db1db94f5121f5"
+      "sha256": "5c64305f417f16b4cbba270f547c836b8d6a480a630e37992c749ae432d856ce"
     },
     {
       "path": "include/salias/detail/ipc/var_latest_mpmc_ring.hpp",
@@ -95,155 +95,155 @@
     },
     {
       "path": "include/salias/detail/ipc/var_latest_spmc_ring.hpp",
-      "sha256": "3204a43168f7e7c7ef0b6278b65425c2c3559caa18728a17d6f892b7f1d4fc49"
+      "sha256": "bd960324a0dc31abf2a5fc035b4257a423e781bc4cedc68458e28722c4ee77c7"
     },
     {
       "path": "include/salias/detail/udp/sack_bitmap.hpp",
-      "sha256": "b61a3536664fbbf128e981f4c049aa6796bc0ff0dcc4f414354842660b6a40b0"
+      "sha256": "610df9741e777c985ab66ca9a26678aebd3cab900439ef7b41c75b25f1d23b8a"
     },
     {
       "path": "include/salias/detail/udp/udp_channel.hpp",
-      "sha256": "98a6bd9c8096308f138176404028da14c400f2589b0cc4529ac6131005dff4f1"
+      "sha256": "da883b944ac96b92fa4d25b8671417d024dacedc876acc4eaec430c3e74aa5d8"
     },
     {
       "path": "include/salias/detail/udp/udp_fixed_ring.hpp",
-      "sha256": "2c032ae52237bee9aa0bdd0c491c62bf19359c8b0c7734339a5bd856010220df"
+      "sha256": "3475ce669e1f84108d4882f0d8a1236f2240acdfa23bb27491c8fdad4ab72ff8"
     },
     {
       "path": "include/salias/detail/udp/udp_publisher.hpp",
-      "sha256": "016dc1eedb2db2b6c7a0daaff6a0ce78862d05334841a9e88a3ca3d5ce1515bb"
+      "sha256": "bd3bfc40abb44b5270450464a43cd4f7d065a0e6c02fa1216595aac2fdcc9bba"
     },
     {
       "path": "include/salias/detail/udp/udp_subscriber.hpp",
-      "sha256": "ec5e4157a169eba858af9d20afb5949831349e547bfccab2ea432955e1d17c88"
+      "sha256": "82d212e3732047a33e95a9faaa2c2326bb6b8ef78e416fc6c906d5a2abfef95b"
     },
     {
       "path": "include/salias/detail/udp/udp_var_ring.hpp",
-      "sha256": "a9d8fad71e108337bb9b44f779b0fae21b4891d1606d473dc583b5d64fc057f5"
+      "sha256": "1102c7a4ad017f8577fdfdc206263c6f5febcd9e8f12c412fd27c3ab6a5deb8a"
     },
     {
       "path": "include/salias/error.hpp",
-      "sha256": "b87d6d170ba745ce628a1049f86d3849d9f739d64130cc820bf49daad58bcbcc"
+      "sha256": "085c0aee518d7050e3570cd357be1fb73257160d9b825850543d30b70f410cf2"
     },
     {
       "path": "include/salias/fixed_channel.hpp",
-      "sha256": "8245fb7d42599e9b0a5765e478a3aec0b5c13233733278d0eab780bce479ac91"
+      "sha256": "22ce1bcb83e0e17451b6c486b40c8b7e52258464b688e09ba8d01bb2c0ca40f3"
     },
     {
       "path": "include/salias/latest_channel.hpp",
-      "sha256": "bf15cdc16515795c830e303bf852c68ede08f93e24ec181268899f48c3009123"
+      "sha256": "f5118d643dd1a0f4b6c4ec99af3698c13adab2aba38e0fcef94c463f00178dae"
     },
     {
       "path": "include/salias/message.hpp",
-      "sha256": "9ca4f6982b34d343de72f97dd4799d322e3aa2801431f20e2b185eae16fbe982"
+      "sha256": "3421e042058f2120b6cba3d749b4967bb6a3a709733c5870a13230e18b5260d5"
     },
     {
       "path": "include/salias/publisher.hpp",
-      "sha256": "fbd2f8f8a969ea94d024cbb8c1380e199392d073989d79726148009036400fb4"
+      "sha256": "bf5341d7d17bc47c473608451e33c8cabbf3264990a580f57b8b7888de128dc3"
     },
     {
       "path": "include/salias/salias.hpp",
-      "sha256": "09cfd2c52c7739b81833c8aa79971b3f3434ed1c74245a6c0f2dbfd28e45184e"
+      "sha256": "294db5d8c53ff2eeed03a620b3338e3dc856231e5247a75021c46d57b0382ea5"
     },
     {
       "path": "include/salias/subscriber.hpp",
-      "sha256": "4677d36cb21e0c0cf72bf167de0893da861008f7f9b04040fa24b89de7fe12a3"
+      "sha256": "8e301fef1ebee771d28950852a4c315607f84bd2818379b5d2af76c2ebe4fb82"
     },
     {
       "path": "mcpp.toml",
-      "sha256": "0bf542e2cb5ae01ef7398c6b2412dc46d4dcaff702770cd1ff421cb39f42580a"
+      "sha256": "307d5f0773a3c93e0b2ff50ed9573005930a828edb0f1dba6105ba49619934f3"
     },
     {
       "path": "src/both/bridge_runner.hpp",
-      "sha256": "1703958a5769ace821e59c796b35fd587d1f31bb5bd3eb550f8d2904e36fe387"
+      "sha256": "0f83f87ce34271ff70862d54c3abd63396ff8a347bc34df285ac93c9f43c8847"
     },
     {
       "path": "src/common/frame/codec.hpp",
-      "sha256": "069c1de20d9bf42b32cf7c2ef5c7610ff6e2a16eab36d73b72597124264d0b2a"
+      "sha256": "f3680a2da5652ab7c299e0de0f19e3468548f790cd35d379218e284180d4c0e1"
     },
     {
       "path": "src/common/frame/error.hpp",
-      "sha256": "73a5b28c7a58291c1c6e25d666550e9b3dba65b9e9d5c1633b2d63ff0c066870"
+      "sha256": "3f01aa1f4908ff5a0c24cd221d8b658b7dc552a88eec5b69185eae9470b31cf4"
     },
     {
       "path": "src/common/frame/header.hpp",
-      "sha256": "a5c090b80f5a3325bc8fc9cbaf34faca1da24b690d3dfc84893e52a399166add"
+      "sha256": "02229fdb2595457324cb0257dd7c516b0ac94fee70547456abc7754af621fae5"
     },
     {
       "path": "src/common/frame/sequence.hpp",
-      "sha256": "66518af4fc70aecc039d0a02f81aed03cb0791d4ee2d478171bc9748a88cd9bf"
+      "sha256": "605ef7e21a845f3d7e61f3a190eecfd6c7f2af8cb011292e346e0597acf1378b"
     },
     {
       "path": "src/common/platform/cpu_affinity.hpp",
-      "sha256": "c5abe3a962fc3fe37088d035d77535e1cdc3bf44ccd37d2d3af84eeaba701cc3"
+      "sha256": "a2299b9a1e29f93d533155f842e2707ee997918b673c34946698716c6275b2e4"
     },
     {
       "path": "src/common/platform/error.hpp",
-      "sha256": "a65853cff011b46b4a4fe4b20ff4b5161919d50f7decb1a479c04ac48db56c3a"
+      "sha256": "76ba88e1d116cf96568a8ec49c5484850d005c60192c06f2b6ed53eec5c3710b"
     },
     {
       "path": "src/common/platform/map_options.hpp",
-      "sha256": "48b2170918480d097537336dc5158b028f6ad58f67b796fe5d774b0a706fd7ee"
+      "sha256": "3ce058a0991dd1e94fed85fd685930173e06fcafffc45c541b3e3cc4dcb1f1da"
     },
     {
       "path": "src/common/platform/mapping.hpp",
-      "sha256": "3ed3db1c330bbc6cb79994ad4d00c828be92ceb4baada4eaa18975c81e0a410e"
+      "sha256": "66cd02bf650e17a3e404a60fe8d90a73adb4eb38a52d816cda7fac232c9f64f5"
     },
     {
       "path": "src/common/platform/monotonic_clock.hpp",
-      "sha256": "6cdc655f0cf6f20cec1fdac9f35071cb7a354e8b4f2334c4375cfc2eca0a306c"
+      "sha256": "b5acadc6f6f85ed35f5d7a3b7051bd7809b588feef63a98810c6457e7d384e5f"
     },
     {
       "path": "src/common/ring/error.hpp",
-      "sha256": "3cbcd4e44ef7eb0f5457e4b718ce8cb0810d9935abb4fce216570e038d16f40e"
+      "sha256": "833107e97b5b8d70a657c612cec6fafa3ee3fa7b7a24e664d10e5403dd127b39"
     },
     {
       "path": "src/common/ring/magic_ring.hpp",
-      "sha256": "8ba6f2b599f6114008983a327594dc81ae4cd456bdd6d88438fc68c93b325d86"
+      "sha256": "133bd8a76145a980ea49739126f6814bcb75de6c1e4f31661a0974d58e830f72"
     },
     {
       "path": "src/common/wait/adaptive_io_waiter.hpp",
-      "sha256": "87bfe26a571e28270da63fe1047277fa988bb0681a4dbea620410dae0b703e6e"
+      "sha256": "942bd24992c65c1400c6ad36dd90c155d8c6f14ac8cfa2c50b45ead04c74813d"
     },
     {
       "path": "src/common/wait/cpu_relax.hpp",
-      "sha256": "23e56c493893d669a0d0e7336cb170ea37af4e1f930b1eafeab45da6b966fa76"
+      "sha256": "2f32f886e37ea9576508c619e85cf6dd97b42becb2bb36bad6e192c0c784aeb0"
     },
     {
       "path": "src/common/wait/futex_wait.hpp",
-      "sha256": "60889c95264279f326255328fcc54a1672078b33222d1d71091101772d8ffeae"
+      "sha256": "1b3e727fe3f8a1211a679dc1a89de525e91fc9e5f7cdc454fe42a74bb4fed2f1"
     },
     {
       "path": "src/common/wait/spin_pause.hpp",
-      "sha256": "25203583c5f4ee8a306d457ac9525fef7520f1c210c0b9749a0d94a8b34252d6"
+      "sha256": "8009ad587ab4f587895e0fca0bf140b93b60135ccb3fde1581f1bf8f83eeab40"
     },
     {
       "path": "src/common/wait/wait_strategy.hpp",
-      "sha256": "620c7f349a06493fca8f97f2bed9122b7b880b7862ad9addde1e8c3d1da5fc65"
+      "sha256": "08365f79a6dfc99252c336c654a52fac41cc25dd011ba6a46426610a4d985d04"
     },
     {
       "path": "src/ipc/asymmetric_fence.hpp",
-      "sha256": "badf272a884a35264e704748d974c92623fa7a2b7608a9b41e9ac10b596e3fe0"
+      "sha256": "0887bd752974f925aef68daf0aa68fb29457db6412fdf57dbf6ef2b4f848890b"
     },
     {
       "path": "src/ipc/hybrid_detail.hpp",
-      "sha256": "249438a5404a690d3751198cd5e586b9326cc677db0dca1274f7da062e908c7a"
+      "sha256": "34dd40774d3c2584e2bdfbf12f6f93e04157198475b0ed43c0178cf758a48be4"
     },
     {
       "path": "src/ipc/reservation.hpp",
-      "sha256": "f96bd5b9d8f85dd52a0ccb5c308f7416c6486729f0e8143f46f8c8983ccc0703"
+      "sha256": "5332e81e495acfac6edcfce74f58138dbd0f813dcad1d82a23081ac51f04ce04"
     },
     {
       "path": "src/ipc/shared_hybrid_mpsc.hpp",
-      "sha256": "522cc9fd3c8a6674be4c6e4ba78c6279c38ab8f42fbaf487b86caea6d42a7e9b"
+      "sha256": "c4bc5c2e713741e9c0c7b5b52d86bca6080d526001f2c822dc0adac78fd479ee"
     },
     {
       "path": "src/ipc/shm_lifecycle.hpp",
-      "sha256": "2ed7a832696470d6d14986e2aff8e8b049d61e3a6ce5b433a6d7cb384d6e31ab"
+      "sha256": "d2f23c47f8257a7cc8ad61f15043e4058ebf57491e34378f239518b57cfd26c6"
     },
     {
       "path": "src/ipc/shm_util.hpp",
-      "sha256": "fb775248c14ab7bbbefda5d41a59eb470fef0722e0780a75eeee1ba3a26f264b"
+      "sha256": "de6db45560234c45717ce9e8aef9de992cd3a2447d03088e81c0ae84f13469b7"
     },
     {
       "path": "src/salias.cppm",
@@ -251,39 +251,39 @@
     },
     {
       "path": "src/udp/datagram_sink.hpp",
-      "sha256": "e8c2c1cece1087294e982942a432b89a3a2153c47dccb3a8bd8a662a08c026cd"
+      "sha256": "d1f8172bef812c09610f20356f7509ec7b00021c46b5827f4ca39ed5c7d7f26a"
     },
     {
       "path": "src/udp/sack_tracker.hpp",
-      "sha256": "83186054174b2abaf7a9c77ed0e6d1a8cec21d4d4164457ef5531418c755b821"
+      "sha256": "06238d8b896bfc1bb10f38e600eea22a18591964b209384e5b9ddd8e3b828544"
     },
     {
       "path": "src/udp/slud_wire.hpp",
-      "sha256": "56319be15f61b30d59b8246dda6c6d7b202ecbfdf9627dcb6a6396e7403adb83"
+      "sha256": "b088a6c85fc0d29f85da8ae920c438978acb5398af15e291478f0c935b28db1e"
     },
     {
       "path": "src/udp/udp_mpmc_engine.hpp",
-      "sha256": "0001394f5f68d67e22b276fcf6d4649ffe7828fd0435d6cf9e72a33af85abebc"
+      "sha256": "50d7de79324f44fc3c4cb31646dad06ae31a004782cfcbbd82135cb23a4964c0"
     },
     {
       "path": "src/udp/udp_mpsc_engine.hpp",
-      "sha256": "cbe44aa7206b88e933ad7adcab5a4d47f6ee470e458aef8e58fad2ba830c4c94"
+      "sha256": "7af6531fad7787df9f4adda0cc62cb8ef62915a535e87c8d26cc692ff1434675"
     },
     {
       "path": "src/udp/udp_shared_mux.hpp",
-      "sha256": "b6711c5f97253e6af425777b13ee14e346866e1bd1d69d00e7f05b00bcdcc367"
+      "sha256": "ff6cca644295df729304bd1e683018033d1473004f3370c142390d64504b2548"
     },
     {
       "path": "src/udp/udp_socket.hpp",
-      "sha256": "9c6cef29a4f6006f013d146e59537fe247c65949f00aba24209a744a98588cbc"
+      "sha256": "e76774eef1ed540cfe6af3bc4b84b77deab1da47514f013a31f86d9e638f4a1a"
     },
     {
       "path": "src/udp/udp_spmc_engine.hpp",
-      "sha256": "8ba10a0c96a3a8b37aad0d8f1fcafc9f3a124c9acfdd7476cc15e7cc45c8fb1b"
+      "sha256": "b94cf4d998a5b612ef47572192c6bbb09e5a190574de96a871ce6d379d1936a8"
     },
     {
       "path": "src/udp/udp_spsc_engine.hpp",
-      "sha256": "ff41d5f99fbde157e427e1fd7461e1abe796d2a8035ecf5798b7ccff412655e0"
+      "sha256": "887aa5afa36614867a12087df28bc7f5545d69005d3532e865ee098f9c6e4bfc"
     }
   ],
   "freeze_date": "2026-12-30",
@@ -291,7 +291,7 @@
     "core": 42,
     "extras": 0
   },
-  "release_tag": "v8.1.0",
+  "release_tag": "v8.2.0",
   "schema_version": 1,
   "state": "persistent_shm",
   "wire_protocol_version": 18

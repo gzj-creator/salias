@@ -30,18 +30,18 @@ namespace latency = salias::tools::latency;
  *  反查一致性。
  */
 TEST(LatencyHistogramTest, MapsExactAndLogarithmicBucketBoundaries) {
-  // 0ns 映射到精确桶下标 0。
-  EXPECT_EQ(latency::bucket_index(0), 0u);
-  // 63ns 是精确区最后一个桶。
-  EXPECT_EQ(latency::bucket_index(63), 63u);
-  // 64ns 起进入对数区第一个桶。
-  EXPECT_EQ(latency::bucket_index(64), 64u);
-  EXPECT_EQ(latency::bucket_index(127), 127u);
-  EXPECT_EQ(latency::bucket_index(128), 128u);
-  // 129ns 与 128ns 落在同一对数区子桶，故下标相同。
-  EXPECT_EQ(latency::bucket_index(129), 128u);
-  // 下标 128 对应的桶上界为 129ns（闭区间）。
-  EXPECT_EQ(latency::bucket_upper_bound_ns(128), 129u);
+    // 0ns 映射到精确桶下标 0。
+    EXPECT_EQ(latency::bucket_index(0), 0u);
+    // 63ns 是精确区最后一个桶。
+    EXPECT_EQ(latency::bucket_index(63), 63u);
+    // 64ns 起进入对数区第一个桶。
+    EXPECT_EQ(latency::bucket_index(64), 64u);
+    EXPECT_EQ(latency::bucket_index(127), 127u);
+    EXPECT_EQ(latency::bucket_index(128), 128u);
+    // 129ns 与 128ns 落在同一对数区子桶，故下标相同。
+    EXPECT_EQ(latency::bucket_index(129), 128u);
+    // 下标 128 对应的桶上界为 129ns（闭区间）。
+    EXPECT_EQ(latency::bucket_upper_bound_ns(128), 129u);
 }
 
 /**
@@ -51,18 +51,18 @@ TEST(LatencyHistogramTest, MapsExactAndLogarithmicBucketBoundaries) {
  *  p99.9（分母 1000）同样命中 50ns。验证整数向上取整与逐桶累计命中逻辑。
  */
 TEST(LatencyHistogramTest, CalculatesNearestRankPercentiles) {
-  std::array<std::uint64_t, latency::kBucketCount> buckets{};
-  // 记录 5 个均匀分布的延迟样本，每个各一次。
-  for (const std::uint64_t value : {10u, 20u, 30u, 40u, 50u}) {
-    latency::record(buckets.data(), value);
-  }
+    std::array<std::uint64_t, latency::kBucketCount> buckets{};
+    // 记录 5 个均匀分布的延迟样本，每个各一次。
+    for (const std::uint64_t value : {10u, 20u, 30u, 40u, 50u}) {
+        latency::record(buckets.data(), value);
+    }
 
-  // p50：目标序号 = ceil(5*50/100) = 3，命中第 3 个样本值 30ns。
-  EXPECT_EQ(latency::percentile(buckets.data(), 5, 50, 100), 30u);
-  // p99：命中最大样本值 50ns。
-  EXPECT_EQ(latency::percentile(buckets.data(), 5, 99, 100), 50u);
-  // p99.9（分母 1000）：同样命中最大样本值 50ns。
-  EXPECT_EQ(latency::percentile(buckets.data(), 5, 999, 1000), 50u);
+    // p50：目标序号 = ceil(5*50/100) = 3，命中第 3 个样本值 30ns。
+    EXPECT_EQ(latency::percentile(buckets.data(), 5, 50, 100), 30u);
+    // p99：命中最大样本值 50ns。
+    EXPECT_EQ(latency::percentile(buckets.data(), 5, 99, 100), 50u);
+    // p99.9（分母 1000）：同样命中最大样本值 50ns。
+    EXPECT_EQ(latency::percentile(buckets.data(), 5, 999, 1000), 50u);
 }
 
 /**
@@ -73,48 +73,48 @@ TEST(LatencyHistogramTest, CalculatesNearestRankPercentiles) {
  *  直接计算百分位。
  */
 TEST(LatencyHistogramTest, MergesConsumerRowsBeforeCalculatingPercentiles) {
-  std::array<std::uint64_t, latency::kBucketCount> first{};
-  std::array<std::uint64_t, latency::kBucketCount> second{};
-  std::array<std::uint64_t, latency::kBucketCount> merged{};
-  // 第一个 consumer 采样 100ns 与 200ns。
-  latency::record(first.data(), 100);
-  latency::record(first.data(), 200);
-  // 第二个 consumer 采样 300ns 与 400ns。
-  latency::record(second.data(), 300);
-  latency::record(second.data(), 400);
+    std::array<std::uint64_t, latency::kBucketCount> first{};
+    std::array<std::uint64_t, latency::kBucketCount> second{};
+    std::array<std::uint64_t, latency::kBucketCount> merged{};
+    // 第一个 consumer 采样 100ns 与 200ns。
+    latency::record(first.data(), 100);
+    latency::record(first.data(), 200);
+    // 第二个 consumer 采样 300ns 与 400ns。
+    latency::record(second.data(), 300);
+    latency::record(second.data(), 400);
 
-  // 逐桶累加合并两个 consumer 的直方图到 merged。
-  latency::merge(merged.data(), first.data());
-  latency::merge(merged.data(), second.data());
+    // 逐桶累加合并两个 consumer 的直方图到 merged。
+    latency::merge(merged.data(), first.data());
+    latency::merge(merged.data(), second.data());
 
-  // 合并后 4 样本 p50 对应 200ns 所在桶的上界。
-  EXPECT_EQ(latency::percentile(merged.data(), 4, 50, 100),
-            latency::bucket_upper_bound_ns(latency::bucket_index(200)));
-  // p99 对应 400ns 所在桶的上界（最大样本）。
-  EXPECT_EQ(latency::percentile(merged.data(), 4, 99, 100),
-            latency::bucket_upper_bound_ns(latency::bucket_index(400)));
+    // 合并后 4 样本 p50 对应 200ns 所在桶的上界。
+    EXPECT_EQ(latency::percentile(merged.data(), 4, 50, 100),
+              latency::bucket_upper_bound_ns(latency::bucket_index(200)));
+    // p99 对应 400ns 所在桶的上界（最大样本）。
+    EXPECT_EQ(latency::percentile(merged.data(), 4, 99, 100),
+              latency::bucket_upper_bound_ns(latency::bucket_index(400)));
 }
 
 TEST(LatencyHistogramTest, ReportedPercentilesNeverExceedObservedMaximum) {
-  std::array<std::uint64_t, latency::kBucketCount> buckets{};
-  const auto empty = latency::summarize(buckets.data(), 0, 0);
-  EXPECT_EQ(empty.samples, 0u);
-  EXPECT_EQ(empty.p999_ns, 0u);
-  // 128 ns 的桶上界是 129 ns。只有这个样本时，所有分位数都必须是 128。
-  latency::record(buckets.data(), 128);
-  const auto one = latency::summarize(buckets.data(), 1, 128);
-  EXPECT_EQ(one.samples, 1u);
-  EXPECT_EQ(one.p50_ns, 128u);
-  EXPECT_EQ(one.p99_ns, 128u);
-  EXPECT_EQ(one.p999_ns, 128u);
-  EXPECT_EQ(one.max_ns, 128u);
+    std::array<std::uint64_t, latency::kBucketCount> buckets{};
+    const auto empty = latency::summarize(buckets.data(), 0, 0);
+    EXPECT_EQ(empty.samples, 0u);
+    EXPECT_EQ(empty.p999_ns, 0u);
+    // 128 ns 的桶上界是 129 ns。只有这个样本时，所有分位数都必须是 128。
+    latency::record(buckets.data(), 128);
+    const auto one = latency::summarize(buckets.data(), 1, 128);
+    EXPECT_EQ(one.samples, 1u);
+    EXPECT_EQ(one.p50_ns, 128u);
+    EXPECT_EQ(one.p99_ns, 128u);
+    EXPECT_EQ(one.p999_ns, 128u);
+    EXPECT_EQ(one.max_ns, 128u);
 
-  latency::record(buckets.data(), 625814);
-  const auto both = latency::summarize(buckets.data(), 2, 625814);
-  EXPECT_EQ(both.p50_ns, 129u);
-  EXPECT_EQ(both.p99_ns, both.max_ns);
-  EXPECT_EQ(both.p999_ns, both.max_ns);
-  EXPECT_EQ(both.max_ns, 625814u);
+    latency::record(buckets.data(), 625814);
+    const auto both = latency::summarize(buckets.data(), 2, 625814);
+    EXPECT_EQ(both.p50_ns, 129u);
+    EXPECT_EQ(both.p99_ns, both.max_ns);
+    EXPECT_EQ(both.p999_ns, both.max_ns);
+    EXPECT_EQ(both.max_ns, 625814u);
 }
 
 }  // namespace

@@ -12,7 +12,7 @@
 namespace {
 
 struct Quote {
-  std::uint64_t sequence;
+    std::uint64_t sequence;
 };
 
 using QuoteSchema = salias::Schema<Quote, 0x534348454D413031ull, 3>;
@@ -25,24 +25,24 @@ static_assert(std::is_empty_v<QuoteSchema>);
 }  // namespace
 
 int main() {
-  salias::Config config;
-  config.name = "salias-schema-helper-" + std::to_string(::getpid());
+    salias::Config config;
+    config.name = "salias-schema-helper-" + std::to_string(::getpid());
 
-  using Channel = salias::Channel<salias::Mode::FifoMpsc, QuoteSchema>;
-  auto created = Channel::create(config);
-  if (!created) {
-    return 1;
-  }
+    using Channel = salias::Channel<salias::Mode::FifoMpsc, QuoteSchema>;
+    auto created = Channel::create(config);
+    if (!created) {
+        return 1;
+    }
 
-  auto publisher = created->publisher().value();
-  auto subscriber = created->subscriber().value();
-  if (!publisher.send(Quote{.sequence = 42})) {
-    return 2;
-  }
+    auto publisher = created->publisher().value();
+    auto subscriber = created->subscriber().value();
+    if (!publisher.send(Quote{.sequence = 42})) {
+        return 2;
+    }
 
-  auto received = subscriber.try_recv_copy();
-  if (!received || !*received || (**received).sequence != 42) {
-    return 3;
-  }
-  return 0;
+    auto received = subscriber.try_recv_copy();
+    if (!received || !*received || (**received).sequence != 42) {
+        return 3;
+    }
+    return 0;
 }

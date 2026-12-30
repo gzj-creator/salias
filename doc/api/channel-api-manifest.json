@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "api": "salias-channel",
-  "baseline_date": "2026-12-24",
-  "baseline_version": "8.1.0",
+  "baseline_date": "2026-12-30",
+  "baseline_version": "8.2.0",
   "current_api_state": "persistent_shm",
   "removal_metadata": {
     "approved_by": "repository owner",
@@ -440,7 +440,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 336,
+        "line": 354,
         "declaration": "class FixedChannel;"
       },
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
@@ -457,7 +457,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 146,
+        "line": 153,
         "declaration": "class FixedPublisher {"
       },
       "replacement": "salias::FixedPublisher (self; returned by FixedChannel)",
@@ -474,7 +474,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 243,
+        "line": 267,
         "declaration": "class FixedSubscriber {"
       },
       "replacement": "salias::FixedSubscriber (self; returned by FixedChannel)",
@@ -491,7 +491,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 114,
+        "line": 118,
         "declaration": "class FixedPublishClaim {"
       },
       "replacement": "salias::FixedPublishClaim (self; returned by FixedPublisher)",
@@ -508,7 +508,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 23,
+        "line": 29,
         "declaration": "enum class LatestTopology : std::uint8_t { Spsc, Mpsc, Spmc, Mpmc };"
       },
       "replacement": "salias::LatestTopology",
@@ -543,7 +543,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 24,
+        "line": 30,
         "declaration": "enum class OpenMode : std::uint8_t { ReadOnly, ReadWrite };"
       },
       "replacement": "salias::OpenMode",
@@ -570,7 +570,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 433,
+        "line": 561,
         "declaration": "class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {"
       },
       "replacement": "salias::LatestChannel<LatestTopology, Schema, Capacity, Producers>",
@@ -587,7 +587,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 160,
+        "line": 177,
         "declaration": "class LatestPublisher {"
       },
       "replacement": "salias::LatestPublisher",
@@ -604,7 +604,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 250,
+        "line": 315,
         "declaration": "class LatestSubscriber {"
       },
       "replacement": "salias::LatestSubscriber",
@@ -621,7 +621,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/latest_channel.hpp",
-        "line": 134,
+        "line": 144,
         "declaration": "class LatestPublishClaim {"
       },
       "replacement": "salias::LatestPublishClaim",

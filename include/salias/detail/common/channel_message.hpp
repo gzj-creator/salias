@@ -26,13 +26,13 @@ namespace salias {
  *          所有字段为值类型，可安全拷贝。
  */
 struct Message {
-  std::span<const std::byte> payload;         ///< 帧负载只读视图（指向 ring 内部内存）
-  std::uint64_t position = 0;                 ///< 本帧在 ring 中的起始字节偏移
-  std::uint64_t next_position = 0;            ///< 下一帧的起始字节偏移（含帧对齐）
-  std::uint32_t meta = 0;                     ///< 帧头元数据（generation、标志位）
-  std::uint64_t sequence = 0;                 ///< 帧序列号（由上层填充，通道层透传）
-  std::uint32_t producer_id = 0;              ///< 生产者标识（多生产场景下区分来源）
-  std::uint64_t expires_at_monotonic_ns = 0;  ///< 0 表示无 TTL，否则为 CLOCK_MONOTONIC 截止值
+    std::span<const std::byte> payload;         ///< 帧负载只读视图（指向 ring 内部内存）
+    std::uint64_t position = 0;                 ///< 本帧在 ring 中的起始字节偏移
+    std::uint64_t next_position = 0;            ///< 下一帧的起始字节偏移（含帧对齐）
+    std::uint32_t meta = 0;                     ///< 帧头元数据（generation、标志位）
+    std::uint64_t sequence = 0;                 ///< 帧序列号（由上层填充，通道层透传）
+    std::uint32_t producer_id = 0;              ///< 生产者标识（多生产场景下区分来源）
+    std::uint64_t expires_at_monotonic_ns = 0;  ///< 0 表示无 TTL，否则为 CLOCK_MONOTONIC 截止值
 };
 
 namespace channel {
@@ -44,13 +44,13 @@ namespace channel {
  *          meta 为预计算的帧头元数据。本结构不拥有内存，仅持有视图。
  */
 struct Claim {
-  std::span<std::byte> payload;               ///< 预留的可写负载区域（指向 ring 内存）
-  std::uint64_t start_pos = 0;                ///< 帧起始字节偏移
-  std::uint32_t payload_len = 0;              ///< 负载字节数（不含帧头）
-  std::uint32_t meta = 0;                     ///< 预计算的帧头元数据（generation、标志位）
-  std::uint64_t sequence = 0;                 ///< 帧序列号（由上层填充，通道层透传）
-  std::uint32_t producer_id = 0;              ///< 生产者标识
-  std::uint64_t expires_at_monotonic_ns = 0;  ///< 0 表示无 TTL
+    std::span<std::byte> payload;               ///< 预留的可写负载区域（指向 ring 内存）
+    std::uint64_t start_pos = 0;                ///< 帧起始字节偏移
+    std::uint32_t payload_len = 0;              ///< 负载字节数（不含帧头）
+    std::uint32_t meta = 0;                     ///< 预计算的帧头元数据（generation、标志位）
+    std::uint64_t sequence = 0;                 ///< 帧序列号（由上层填充，通道层透传）
+    std::uint32_t producer_id = 0;              ///< 生产者标识
+    std::uint64_t expires_at_monotonic_ns = 0;  ///< 0 表示无 TTL
 };
 
 /**
@@ -62,15 +62,15 @@ struct Claim {
  *          生命周期与所有权同 Claim：commit 前独占，本结构不持有内存。
  */
 struct BatchClaim {
-  std::span<std::byte> region;                ///< 批量预留的连续可写区（含全部帧的帧头与负载）
-  std::uint64_t start_pos = 0;                ///< 首帧起始字节偏移
-  std::uint32_t frame_len = 0;                ///< 单帧长度（帧头 + 负载 + 对齐，定长）
-  std::uint32_t frame_count = 0;              ///< 帧数量
-  std::uint32_t payload_len = 0;              ///< 单帧原始负载字节数，不含帧头或对齐填充
-  std::uint64_t base_sequence = 0;            ///< 首帧序列号，后续帧依次 +1
-  std::uint32_t producer_id = 0;              ///< 生产者标识
-  bool has_expiry = false;                    ///< 是否每帧附带单调时钟截止值
-  std::uint64_t expires_at_monotonic_ns = 0;  ///< 本批所有帧共用的截止值
+    std::span<std::byte> region;                ///< 批量预留的连续可写区（含全部帧的帧头与负载）
+    std::uint64_t start_pos = 0;                ///< 首帧起始字节偏移
+    std::uint32_t frame_len = 0;                ///< 单帧长度（帧头 + 负载 + 对齐，定长）
+    std::uint32_t frame_count = 0;              ///< 帧数量
+    std::uint32_t payload_len = 0;              ///< 单帧原始负载字节数，不含帧头或对齐填充
+    std::uint64_t base_sequence = 0;            ///< 首帧序列号，后续帧依次 +1
+    std::uint32_t producer_id = 0;              ///< 生产者标识
+    bool has_expiry = false;                    ///< 是否每帧附带单调时钟截止值
+    std::uint64_t expires_at_monotonic_ns = 0;  ///< 本批所有帧共用的截止值
 };
 
 /// Claim 操作的结果：成功返回 Claim，失败返回 PublishError。

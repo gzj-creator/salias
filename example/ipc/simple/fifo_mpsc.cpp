@@ -23,51 +23,51 @@
 #include <utility>
 
 int main() {
-  salias::Config config;
-  config.name = "salias-minimal-fifo-" + std::to_string(::getpid());
-  config.num_producers = 2;
+    salias::Config config;
+    config.name = "salias-minimal-fifo-" + std::to_string(::getpid());
+    config.num_producers = 2;
 
-  auto created = salias::Channel<salias::Mode::FifoMpsc>::create(config);
-  if (!created) {
-    return 1;
-  }
+    auto created = salias::Channel<salias::Mode::FifoMpsc>::create(config);
+    if (!created) {
+        return 1;
+    }
 
-  auto channel = std::move(created).value();
-  auto first_publisher = channel.publisher();
-  auto second_publisher = channel.publisher();
-  auto subscriber = channel.subscriber();
-  if (!first_publisher || !second_publisher || !subscriber) return 1;
+    auto channel = std::move(created).value();
+    auto first_publisher = channel.publisher();
+    auto second_publisher = channel.publisher();
+    auto subscriber = channel.subscriber();
+    if (!first_publisher || !second_publisher || !subscriber) return 1;
 
-  auto first = first_publisher->try_claim(sizeof(std::uint32_t));
-  if (!first) {
-    return 2;
-  }
-  const std::uint32_t first_value = 1;
-  std::memcpy(first->payload().data(), &first_value, sizeof(first_value));
+    auto first = first_publisher->try_claim(sizeof(std::uint32_t));
+    if (!first) {
+        return 2;
+    }
+    const std::uint32_t first_value = 1;
+    std::memcpy(first->payload().data(), &first_value, sizeof(first_value));
 
-  const std::uint32_t second_value = 2;
-  if (!second_publisher->send(second_value)) {
-    return 3;
-  }
+    const std::uint32_t second_value = 2;
+    if (!second_publisher->send(second_value)) {
+        return 3;
+    }
 
-  auto second_message = subscriber->try_recv();
-  if (!second_message || second_message->producer_id != 1) {
-    return 4;
-  }
-  std::uint32_t second_received = 0;
-  std::memcpy(&second_received, second_message->payload.data(), sizeof(second_received));
-  subscriber->release(*second_message);
+    auto second_message = subscriber->try_recv();
+    if (!second_message || second_message->producer_id != 1) {
+        return 4;
+    }
+    std::uint32_t second_received = 0;
+    std::memcpy(&second_received, second_message->payload.data(), sizeof(second_received));
+    subscriber->release(*second_message);
 
-  if (!first_publisher->commit(std::move(*first))) return 2;
-  auto first_message = subscriber->try_recv();
-  if (!first_message) {
-    return 5;
-  }
-  std::uint32_t first_received = 0;
-  std::memcpy(&first_received, first_message->payload.data(), sizeof(first_received));
-  subscriber->release(*first_message);
+    if (!first_publisher->commit(std::move(*first))) return 2;
+    auto first_message = subscriber->try_recv();
+    if (!first_message) {
+        return 5;
+    }
+    std::uint32_t first_received = 0;
+    std::memcpy(&first_received, first_message->payload.data(), sizeof(first_received));
+    subscriber->release(*first_message);
 
-  std::cout << "FIFO received ready producers: " << second_received << ", " << first_received
-            << '\n';
-  return second_received == second_value && first_received == first_value ? 0 : 6;
+    std::cout << "FIFO received ready producers: " << second_received << ", " << first_received
+              << '\n';
+    return second_received == second_value && first_received == first_value ? 0 : 6;
 }

@@ -37,18 +37,18 @@ inline constexpr std::size_t kBucketCount = kExactBucketCount + (64 - 6) * kSubB
  * 落点即为其对数区下标。该映射保证单调且覆盖整个 uint64 值域。
  */
 inline std::size_t bucket_index(std::uint64_t nanoseconds) noexcept {
-  if (nanoseconds < kExactBucketCount) {
-    return static_cast<std::size_t>(nanoseconds);
-  }
+    if (nanoseconds < kExactBucketCount) {
+        return static_cast<std::size_t>(nanoseconds);
+    }
 
-  // __builtin_clzll 返回前导零个数，63 减之即得最高有效位的指数（二次幂的幂次）。
-  const unsigned exponent = 63u - static_cast<unsigned>(__builtin_clzll(nanoseconds));
-  const std::uint64_t base = std::uint64_t{1} << exponent;
-  // 子桶宽度 = 该二次幂区间长度除以子桶数，保证对数区每幂次均匀细分。
-  const std::uint64_t bucket_width = base / kSubBucketsPerPowerOfTwo;
-  const std::uint64_t sub_bucket = (nanoseconds - base) / bucket_width;
-  return kExactBucketCount + (exponent - 6u) * kSubBucketsPerPowerOfTwo +
-         static_cast<std::size_t>(sub_bucket);
+    // __builtin_clzll 返回前导零个数，63 减之即得最高有效位的指数（二次幂的幂次）。
+    const unsigned exponent = 63u - static_cast<unsigned>(__builtin_clzll(nanoseconds));
+    const std::uint64_t base = std::uint64_t{1} << exponent;
+    // 子桶宽度 = 该二次幂区间长度除以子桶数，保证对数区每幂次均匀细分。
+    const std::uint64_t bucket_width = base / kSubBucketsPerPowerOfTwo;
+    const std::uint64_t sub_bucket = (nanoseconds - base) / bucket_width;
+    return kExactBucketCount + (exponent - 6u) * kSubBucketsPerPowerOfTwo +
+           static_cast<std::size_t>(sub_bucket);
 }
 
 /**
@@ -58,20 +58,20 @@ inline std::size_t bucket_index(std::uint64_t nanoseconds) noexcept {
  * @retval uint64_max 当 index 为最后一个桶时，表示无上界（覆盖到最大延迟）。
  */
 inline std::uint64_t bucket_upper_bound_ns(std::size_t index) noexcept {
-  if (index < kExactBucketCount) {
-    return index;
-  }
-  if (index >= kBucketCount - 1) {
-    return std::numeric_limits<std::uint64_t>::max();
-  }
+    if (index < kExactBucketCount) {
+        return index;
+    }
+    if (index >= kBucketCount - 1) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
 
-  // 反推对数区：adjusted 去掉精确区偏移，再除/模子桶数得到幂次与子桶位置。
-  const std::size_t adjusted = index - kExactBucketCount;
-  const unsigned exponent = 6u + static_cast<unsigned>(adjusted / kSubBucketsPerPowerOfTwo);
-  const std::uint64_t sub_bucket = adjusted % kSubBucketsPerPowerOfTwo;
-  const std::uint64_t base = std::uint64_t{1} << exponent;
-  const std::uint64_t bucket_width = base / kSubBucketsPerPowerOfTwo;
-  return base + (sub_bucket + 1) * bucket_width - 1;
+    // 反推对数区：adjusted 去掉精确区偏移，再除/模子桶数得到幂次与子桶位置。
+    const std::size_t adjusted = index - kExactBucketCount;
+    const unsigned exponent = 6u + static_cast<unsigned>(adjusted / kSubBucketsPerPowerOfTwo);
+    const std::uint64_t sub_bucket = adjusted % kSubBucketsPerPowerOfTwo;
+    const std::uint64_t base = std::uint64_t{1} << exponent;
+    const std::uint64_t bucket_width = base / kSubBucketsPerPowerOfTwo;
+    return base + (sub_bucket + 1) * bucket_width - 1;
 }
 
 /**
@@ -80,7 +80,7 @@ inline std::uint64_t bucket_upper_bound_ns(std::size_t index) noexcept {
  * @param nanoseconds 本次延迟值，单位为纳秒。
  */
 inline void record(std::uint64_t* buckets, std::uint64_t nanoseconds) noexcept {
-  ++buckets[bucket_index(nanoseconds)];
+    ++buckets[bucket_index(nanoseconds)];
 }
 
 /**
@@ -90,9 +90,9 @@ inline void record(std::uint64_t* buckets, std::uint64_t nanoseconds) noexcept {
  * @details 用于多消费者/多进程分别采样后在共享内存中聚合统计。
  */
 inline void merge(std::uint64_t* destination, const std::uint64_t* source) noexcept {
-  for (std::size_t index = 0; index < kBucketCount; ++index) {
-    destination[index] += source[index];
-  }
+    for (std::size_t index = 0; index < kBucketCount; ++index) {
+        destination[index] += source[index];
+    }
 }
 
 /**
@@ -108,43 +108,43 @@ inline void merge(std::uint64_t* destination, const std::uint64_t* source) noexc
  */
 inline std::uint64_t percentile(const std::uint64_t* buckets, std::uint64_t sample_count,
                                 std::uint32_t numerator, std::uint32_t denominator) noexcept {
-  if (sample_count == 0 || denominator == 0 || numerator == 0 || numerator > denominator) {
-    return 0;
-  }
-
-  // 整数除法会截断，这里用余数补一项并加 (denominator-1) 实现向上取整，避免百分位偏低。
-  const std::uint64_t quotient = sample_count / denominator;
-  const std::uint64_t remainder = sample_count % denominator;
-  const std::uint64_t target =
-      quotient * numerator + (remainder * numerator + denominator - 1) / denominator;
-  std::uint64_t cumulative = 0;
-  for (std::size_t index = 0; index < kBucketCount; ++index) {
-    cumulative += buckets[index];
-    if (cumulative >= target) {
-      return bucket_upper_bound_ns(index);
+    if (sample_count == 0 || denominator == 0 || numerator == 0 || numerator > denominator) {
+        return 0;
     }
-  }
-  return bucket_upper_bound_ns(kBucketCount - 1);
+
+    // 整数除法会截断，这里用余数补一项并加 (denominator-1) 实现向上取整，避免百分位偏低。
+    const std::uint64_t quotient = sample_count / denominator;
+    const std::uint64_t remainder = sample_count % denominator;
+    const std::uint64_t target =
+        quotient * numerator + (remainder * numerator + denominator - 1) / denominator;
+    std::uint64_t cumulative = 0;
+    for (std::size_t index = 0; index < kBucketCount; ++index) {
+        cumulative += buckets[index];
+        if (cumulative >= target) {
+            return bucket_upper_bound_ns(index);
+        }
+    }
+    return bucket_upper_bound_ns(kBucketCount - 1);
 }
 
 /// 单个订阅端或合并后所有订阅端的采样结果，时间单位为纳秒。
 struct Summary {
-  std::uint64_t samples = 0;
-  std::uint64_t p50_ns = 0;
-  std::uint64_t p99_ns = 0;
-  std::uint64_t p999_ns = 0;
-  std::uint64_t max_ns = 0;
+    std::uint64_t samples = 0;
+    std::uint64_t p50_ns = 0;
+    std::uint64_t p99_ns = 0;
+    std::uint64_t p999_ns = 0;
+    std::uint64_t max_ns = 0;
 };
 
 /// 百分位取所在桶的上界，最后一个非空桶还可用实际观测最大值收紧上界。
 inline Summary summarize(const std::uint64_t* buckets, std::uint64_t samples,
                          std::uint64_t max_ns) noexcept {
-  if (samples == 0) return {};
-  return {.samples = samples,
-          .p50_ns = std::min(max_ns, percentile(buckets, samples, 50, 100)),
-          .p99_ns = std::min(max_ns, percentile(buckets, samples, 99, 100)),
-          .p999_ns = std::min(max_ns, percentile(buckets, samples, 999, 1000)),
-          .max_ns = max_ns};
+    if (samples == 0) return {};
+    return {.samples = samples,
+        .p50_ns = std::min(max_ns, percentile(buckets, samples, 50, 100)),
+        .p99_ns = std::min(max_ns, percentile(buckets, samples, 99, 100)),
+        .p999_ns = std::min(max_ns, percentile(buckets, samples, 999, 1000)),
+        .max_ns = max_ns};
 }
 
 /**
@@ -153,12 +153,12 @@ inline Summary summarize(const std::uint64_t* buckets, std::uint64_t samples,
  * @note CLOCK_MONOTONIC 不受系统时间跳变影响，适合作为延迟测量的基准时间戳。
  */
 inline std::uint64_t monotonic_now_ns() noexcept {
-  timespec now{};
-  if (::clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
-    return 0;
-  }
-  return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000u +
-         static_cast<std::uint64_t>(now.tv_nsec);
+    timespec now{};
+    if (::clock_gettime(CLOCK_MONOTONIC, &now) != 0) {
+        return 0;
+    }
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000u +
+           static_cast<std::uint64_t>(now.tv_nsec);
 }
 
 }  // namespace salias::tools::latency

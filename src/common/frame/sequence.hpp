@@ -30,7 +30,7 @@ inline constexpr std::uint32_t kSequenceLowMask = (1u << kSequenceLowBits) - 1u;
  */
 // 返回存入 8 字节帧头 metadata 高 24 位的序列号低位。
 inline constexpr std::uint32_t sequence_low(std::uint64_t sequence) noexcept {
-  return static_cast<std::uint32_t>(sequence) & kSequenceLowMask;
+    return static_cast<std::uint32_t>(sequence) & kSequenceLowMask;
 }
 
 /**
@@ -40,7 +40,7 @@ inline constexpr std::uint32_t sequence_low(std::uint64_t sequence) noexcept {
  */
 // 从 metadata 右移 8 位去掉 flags 后，再掩码取低 24 位。
 inline constexpr std::uint32_t sequence_low_from_meta(std::uint32_t meta) noexcept {
-  return (meta >> 8) & kSequenceLowMask;
+    return (meta >> 8) & kSequenceLowMask;
 }
 
 /**
@@ -56,8 +56,8 @@ inline constexpr std::uint32_t sequence_low_from_meta(std::uint32_t meta) noexce
 // 将 64 位序列号拆分：低 24 位写入 metadata 高位（保留低 8 位 flags），高 40 位旁路存储。
 inline void encode_sequence(std::uint64_t sequence, std::uint32_t& meta_inout,
                             std::uint64_t& sequence_high_out) noexcept {
-  meta_inout = (sequence_low(sequence) << 8) | (meta_inout & 0xFFu);
-  sequence_high_out = sequence >> kSequenceLowBits;
+    meta_inout = (sequence_low(sequence) << 8) | (meta_inout & 0xFFu);
+    sequence_high_out = sequence >> kSequenceLowBits;
 }
 
 /**
@@ -72,7 +72,7 @@ inline void encode_sequence(std::uint64_t sequence, std::uint32_t& meta_inout,
 // 由 metadata 低位与旁路高位拼接重建 64 位全局序列号。
 inline constexpr std::uint64_t decode_sequence(std::uint32_t meta,
                                                std::uint64_t sequence_high) noexcept {
-  return (sequence_high << kSequenceLowBits) | sequence_low_from_meta(meta);
+    return (sequence_high << kSequenceLowBits) | sequence_low_from_meta(meta);
 }
 
 }  // namespace salias::frame

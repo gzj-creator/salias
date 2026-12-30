@@ -40,27 +40,27 @@ using salias::platform::PlatformError;
  */
 // 返回用于平台错误断言的稳定名称。
 std::string_view describe(PlatformError error) noexcept {
-  switch (error) {
-    case PlatformError::Ok:
-      return "Ok";
-    case PlatformError::MemfdCreateFailed:
-      return "MemfdCreateFailed";
-    case PlatformError::FtruncateFailed:
-      return "FtruncateFailed";
-    case PlatformError::ReserveFailed:
-      return "ReserveFailed";
-    case PlatformError::MapFixedFailed:
-      return "MapFixedFailed";
-    case PlatformError::UnmapFailed:
-      return "UnmapFailed";
-    case PlatformError::HugePageUnavailable:
-      return "HugePageUnavailable";
-    case PlatformError::NumaUnavailable:
-      return "NumaUnavailable";
-    case PlatformError::InvalidSize:
-      return "InvalidSize";
-  }
-  return "Unknown";
+    switch (error) {
+        case PlatformError::Ok:
+            return "Ok";
+        case PlatformError::MemfdCreateFailed:
+            return "MemfdCreateFailed";
+        case PlatformError::FtruncateFailed:
+            return "FtruncateFailed";
+        case PlatformError::ReserveFailed:
+            return "ReserveFailed";
+        case PlatformError::MapFixedFailed:
+            return "MapFixedFailed";
+        case PlatformError::UnmapFailed:
+            return "UnmapFailed";
+        case PlatformError::HugePageUnavailable:
+            return "HugePageUnavailable";
+        case PlatformError::NumaUnavailable:
+            return "NumaUnavailable";
+        case PlatformError::InvalidSize:
+            return "InvalidSize";
+    }
+    return "Unknown";
 }
 
 /**
@@ -72,30 +72,36 @@ std::string_view describe(PlatformError error) noexcept {
 unsigned byte_value(std::byte value) noexcept { return std::to_integer<unsigned>(value); }
 
 TEST(MappingTest, SharedMappingRejectsShortBackingFileAndPreservesCallerFd) {
-  auto close = [](FILE* stream) { std::fclose(stream); };
-  std::unique_ptr<FILE, decltype(close)> file(std::tmpfile());
-  ASSERT_TRUE(file);
-  const int fd = ::fileno(file.get());
-  const auto size = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-  ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(size - 1)), 0);
-  auto short_file = Mapping::map_shared_fd(fd, MapOptions{.size = size});
-  ASSERT_FALSE(short_file);
-  EXPECT_EQ(short_file.error(), PlatformError::InvalidSize);
-  ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(size)), 0);
-  const MapOptions invalid{.size = size, .huge = static_cast<HugePage>(99)};
-  auto unknown = Mapping::map_shared_fd(fd, invalid);
-  ASSERT_FALSE(unknown);
-  EXPECT_EQ(unknown.error(), PlatformError::InvalidSize);
-  const int probe = ::open("/dev/null", O_RDONLY);
-  ASSERT_GE(probe, 0);
-  ASSERT_EQ(::close(probe), 0);
-  auto full = Mapping::map_shared_fd(fd, MapOptions{.size = size});
-  ASSERT_TRUE(full);
-  const int fd_flags = ::fcntl(probe, F_GETFD);
-  ASSERT_GE(fd_flags, 0);
-  EXPECT_NE(fd_flags & FD_CLOEXEC, 0);
-  full->as_ptr()[size - 1] = std::byte{0x5A};
-  EXPECT_EQ(full->as_ptr()[2 * size - 1], std::byte{0x5A});
+    auto close = [](FILE* stream) { std::fclose(stream); };
+    std::unique_ptr<FILE, decltype(close)> file(std::tmpfile());
+    ASSERT_TRUE(file);
+    const int fd = ::fileno(file.get());
+    const auto size = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(size - 1)), 0);
+    auto short_file = Mapping::map_shared_fd(fd, MapOptions{.size = size});
+    ASSERT_FALSE(short_file);
+    EXPECT_EQ(short_file.error(), PlatformError::InvalidSize);
+    ASSERT_EQ(::ftruncate(fd, static_cast<off_t>(size)), 0);
+    const MapOptions invalid{.size = size, .huge = static_cast<HugePage>(99)};
+    auto unknown = Mapping::map_shared_fd(fd, invalid);
+    ASSERT_FALSE(unknown);
+    EXPECT_EQ(unknown.error(), PlatformError::InvalidSize);
+    auto full = Mapping::map_shared_fd(fd, MapOptions{.size = size});
+    ASSERT_TRUE(full);
+    ASSERT_GE(full->native_handle(), 0);
+    EXPECT_NE(full->native_handle(), fd);
+    const int shared_flags = ::fcntl(full->native_handle(), F_GETFD);
+    ASSERT_GE(shared_flags, 0);
+    EXPECT_NE(shared_flags & FD_CLOEXEC, 0);
+    full->as_ptr()[size - 1] = std::byte{0x5A};
+    EXPECT_EQ(full->as_ptr()[2 * size - 1], std::byte{0x5A});
+
+    auto created = Mapping::create(MapOptions{.size = size});
+    ASSERT_TRUE(created);
+    ASSERT_GE(created->native_handle(), 0);
+    const int created_flags = ::fcntl(created->native_handle(), F_GETFD);
+    ASSERT_GE(created_flags, 0);
+    EXPECT_NE(created_flags & FD_CLOEXEC, 0);
 }
 
 /**
@@ -108,67 +114,67 @@ TEST(MappingTest, SharedMappingRejectsShortBackingFileAndPreservesCallerFd) {
  */
 // 验证跨尾写入和 fork 进程中的别名映射行为。
 TEST(MappingTest, ForkSharesAliasedPagesAndCrossBoundaryWrites) {
-  const long raw_page_size = ::sysconf(_SC_PAGESIZE);
-  ASSERT_GT(raw_page_size, 0);
+    const long raw_page_size = ::sysconf(_SC_PAGESIZE);
+    ASSERT_GT(raw_page_size, 0);
 
-  const auto len = static_cast<std::size_t>(raw_page_size);
-  auto created = Mapping::create(MapOptions{.size = len});
-  ASSERT_TRUE(created) << "Mapping::create failed: " << describe(created.error());
+    const auto len = static_cast<std::size_t>(raw_page_size);
+    auto created = Mapping::create(MapOptions{.size = len});
+    ASSERT_TRUE(created) << "Mapping::create failed: " << describe(created.error());
 
-  Mapping mapping = std::move(created).value();
-  ASSERT_NE(mapping.as_ptr(), nullptr);
-  ASSERT_EQ(mapping.len(), len);
+    Mapping mapping = std::move(created).value();
+    ASSERT_NE(mapping.as_ptr(), nullptr);
+    ASSERT_EQ(mapping.len(), len);
 
-  std::byte* const base = mapping.as_ptr();
+    std::byte* const base = mapping.as_ptr();
 
-  base[0] = std::byte{0x5A};
-  // 双别名核心断言：base[0] 与 base[len] 映射到同一物理字节。
-  EXPECT_EQ(byte_value(base[len]), 0x5Au);
+    base[0] = std::byte{0x5A};
+    // 双别名核心断言：base[0] 与 base[len] 映射到同一物理字节。
+    EXPECT_EQ(byte_value(base[len]), 0x5Au);
 
-  base[len] = std::byte{0xA5};
-  // 反向验证：写镜像段后原段可见同一字节。
-  EXPECT_EQ(byte_value(base[0]), 0xA5u);
+    base[len] = std::byte{0xA5};
+    // 反向验证：写镜像段后原段可见同一字节。
+    EXPECT_EQ(byte_value(base[0]), 0xA5u);
 
-  constexpr std::array pattern{
-      std::byte{0x10}, std::byte{0x11}, std::byte{0x12}, std::byte{0x13},
-      std::byte{0x14}, std::byte{0x15}, std::byte{0x16}, std::byte{0x17},
-  };
-  // 在容量边界前 4 字节处写入 8 字节模式：前 4 字节落在段尾，后 4 字节越过边界。
-  std::memcpy(base + len - 4, pattern.data(), pattern.size());
-
-  for (std::size_t i = 0; i < pattern.size(); ++i) {
-    EXPECT_EQ(byte_value(base[len - 4 + i]), byte_value(pattern[i])) << "at contiguous byte " << i;
-  }
-  // 越过边界的后 4 字节因双别名而环绕到段首，验证 magic-ring 的跨尾连续性。
-  for (std::size_t i = 0; i < 4; ++i) {
-    EXPECT_EQ(byte_value(base[i]), byte_value(pattern[4 + i])) << "at wrapped byte " << i;
-  }
-
-  // fork() 后父子共享同一 memfd 物理后端（MAP_SHARED 语义），用于验证跨进程可见性。
-  const pid_t child = ::fork();
-  ASSERT_NE(child, -1);
-  if (child == 0) {
-    // 子进程：写共享内存后立即退出，写操作通过共享物理页对父进程可见。
-    base[0] = std::byte{0x7B};
-    constexpr std::array child_pattern{
-        std::byte{0xC0}, std::byte{0xC1}, std::byte{0xC2},
-        std::byte{0xC3}, std::byte{0xC4}, std::byte{0xC5},
+    constexpr std::array pattern{
+        std::byte{0x10}, std::byte{0x11}, std::byte{0x12}, std::byte{0x13},
+        std::byte{0x14}, std::byte{0x15}, std::byte{0x16}, std::byte{0x17},
     };
-    std::memcpy(base + len - 3, child_pattern.data(), child_pattern.size());
-    _exit(0);
-  }
+    // 在容量边界前 4 字节处写入 8 字节模式：前 4 字节落在段尾，后 4 字节越过边界。
+    std::memcpy(base + len - 4, pattern.data(), pattern.size());
 
-  int status = 0;
-  ASSERT_EQ(::waitpid(child, &status, 0), child);
-  ASSERT_TRUE(WIFEXITED(status));
-  ASSERT_EQ(WEXITSTATUS(status), 0);
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        EXPECT_EQ(byte_value(base[len - 4 + i]), byte_value(pattern[i])) << "at contiguous byte " << i;
+    }
+    // 越过边界的后 4 字节因双别名而环绕到段首，验证 magic-ring 的跨尾连续性。
+    for (std::size_t i = 0; i < 4; ++i) {
+        EXPECT_EQ(byte_value(base[i]), byte_value(pattern[4 + i])) << "at wrapped byte " << i;
+    }
 
-  // 子进程在边界前 3 字节写入 child_pattern[0..5]：前 3 字节落段尾，
-  // 后 3 字节环绕到段首，故 base[0..2] 对应 child_pattern[3..5]。
-  EXPECT_EQ(byte_value(base[len]), 0xC3u);
-  EXPECT_EQ(byte_value(base[0]), 0xC3u);
-  EXPECT_EQ(byte_value(base[1]), 0xC4u);
-  EXPECT_EQ(byte_value(base[2]), 0xC5u);
+    // fork() 后父子共享同一 memfd 物理后端（MAP_SHARED 语义），用于验证跨进程可见性。
+    const pid_t child = ::fork();
+    ASSERT_NE(child, -1);
+    if (child == 0) {
+        // 子进程：写共享内存后立即退出，写操作通过共享物理页对父进程可见。
+        base[0] = std::byte{0x7B};
+        constexpr std::array child_pattern{
+            std::byte{0xC0}, std::byte{0xC1}, std::byte{0xC2},
+            std::byte{0xC3}, std::byte{0xC4}, std::byte{0xC5},
+        };
+        std::memcpy(base + len - 3, child_pattern.data(), child_pattern.size());
+        _exit(0);
+    }
+
+    int status = 0;
+    ASSERT_EQ(::waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 0);
+
+    // 子进程在边界前 3 字节写入 child_pattern[0..5]：前 3 字节落段尾，
+    // 后 3 字节环绕到段首，故 base[0..2] 对应 child_pattern[3..5]。
+    EXPECT_EQ(byte_value(base[len]), 0xC3u);
+    EXPECT_EQ(byte_value(base[0]), 0xC3u);
+    EXPECT_EQ(byte_value(base[1]), 0xC4u);
+    EXPECT_EQ(byte_value(base[2]), 0xC5u);
 }
 
 /**
@@ -179,16 +185,16 @@ TEST(MappingTest, ForkSharesAliasedPagesAndCrossBoundaryWrites) {
  */
 // 验证显式 2 MiB 大页请求会先做大页粒度校验，而不是落到运行时资源错误。
 TEST(MappingTest, HugePageRejectsSizeThatIsNotHugePageAligned) {
-  const long raw_page_size = ::sysconf(_SC_PAGESIZE);
-  ASSERT_GT(raw_page_size, 0);
+    const long raw_page_size = ::sysconf(_SC_PAGESIZE);
+    ASSERT_GT(raw_page_size, 0);
 
-  auto created = Mapping::create(MapOptions{
-      .size = static_cast<std::size_t>(raw_page_size),
-      .huge = HugePage::Size2MB,
-  });
+    auto created = Mapping::create(MapOptions{
+        .size = static_cast<std::size_t>(raw_page_size),
+        .huge = HugePage::Size2MB,
+    });
 
-  ASSERT_FALSE(created);
-  EXPECT_EQ(created.error(), PlatformError::InvalidSize);
+    ASSERT_FALSE(created);
+    EXPECT_EQ(created.error(), PlatformError::InvalidSize);
 }
 
 /**
@@ -200,52 +206,52 @@ TEST(MappingTest, HugePageRejectsSizeThatIsNotHugePageAligned) {
  */
 // 验证 2 MiB 大页路径在环境可用时仍保持 magic-ring 双别名语义。
 TEST(MappingTest, HugePageCreateEitherMapsAliasesOrReportsUnavailable) {
-  // 2 MiB huge page 的标准容量；必须按此粒度对齐才能成功申请大页。
-  constexpr std::size_t kHuge2MiB = 2u * 1024u * 1024u;
+    // 2 MiB huge page 的标准容量；必须按此粒度对齐才能成功申请大页。
+    constexpr std::size_t kHuge2MiB = 2u * 1024u * 1024u;
 
-  auto created = Mapping::create(MapOptions{
-      .size = kHuge2MiB,
-      .huge = HugePage::Size2MB,
-  });
+    auto created = Mapping::create(MapOptions{
+        .size = kHuge2MiB,
+        .huge = HugePage::Size2MB,
+    });
 
-  if (!created) {
-    EXPECT_EQ(created.error(), PlatformError::HugePageUnavailable)
-        << "unexpected huge page error: " << describe(created.error());
-    return;
-  }
+    if (!created) {
+        EXPECT_EQ(created.error(), PlatformError::HugePageUnavailable)
+            << "unexpected huge page error: " << describe(created.error());
+        return;
+    }
 
-  Mapping mapping = std::move(created).value();
-  ASSERT_NE(mapping.as_ptr(), nullptr);
-  ASSERT_EQ(mapping.len(), kHuge2MiB);
+    Mapping mapping = std::move(created).value();
+    ASSERT_NE(mapping.as_ptr(), nullptr);
+    ASSERT_EQ(mapping.len(), kHuge2MiB);
 
-  std::byte* const base = mapping.as_ptr();
-  base[0] = std::byte{0x6A};
-  EXPECT_EQ(byte_value(base[kHuge2MiB]), 0x6Au);
+    std::byte* const base = mapping.as_ptr();
+    base[0] = std::byte{0x6A};
+    EXPECT_EQ(byte_value(base[kHuge2MiB]), 0x6Au);
 }
 
 TEST(MappingTest, MapSharedFdPreservesCloexecFlagOnDuplicatedDescriptor) {
-  const long raw_page_size = ::sysconf(_SC_PAGESIZE);
-  ASSERT_GT(raw_page_size, 0);
-  const auto page = static_cast<std::size_t>(raw_page_size);
+    const long raw_page_size = ::sysconf(_SC_PAGESIZE);
+    ASSERT_GT(raw_page_size, 0);
+    const auto page = static_cast<std::size_t>(raw_page_size);
 
-  char tmpl[] = "/tmp/salias-cloexec-XXXXXX";
-  const int src_fd = ::mkstemp(tmpl);
-  ASSERT_GE(src_fd, 0);
-  ::unlink(tmpl);
-  ASSERT_EQ(::ftruncate(src_fd, static_cast<off_t>(page)), 0);
+    char tmpl[] = "/tmp/salias-cloexec-XXXXXX";
+    const int src_fd = ::mkstemp(tmpl);
+    ASSERT_GE(src_fd, 0);
+    ::unlink(tmpl);
+    ASSERT_EQ(::ftruncate(src_fd, static_cast<off_t>(page)), 0);
 
-  // 记录调用 map_shared_fd 前后新增的持仓 fd，确认内部复制的 owned_fd 带有 FD_CLOEXEC。
-  const int probe_low = ::dup(src_fd);
-  ASSERT_GE(probe_low, 0);
-  ASSERT_EQ(::close(probe_low), 0);
+    // 记录调用 map_shared_fd 前后新增的持仓 fd，确认内部复制的 owned_fd 带有 FD_CLOEXEC。
+    const int probe_low = ::dup(src_fd);
+    ASSERT_GE(probe_low, 0);
+    ASSERT_EQ(::close(probe_low), 0);
 
-  auto shared = Mapping::map_shared_fd(src_fd, MapOptions{.size = page});
-  ASSERT_EQ(::close(src_fd), 0);
-  ASSERT_TRUE(shared.has_value());
+    auto shared = Mapping::map_shared_fd(src_fd, MapOptions{.size = page});
+    ASSERT_EQ(::close(src_fd), 0);
+    ASSERT_TRUE(shared.has_value());
 
-  const int flags = ::fcntl(probe_low, F_GETFD);
-  ASSERT_NE(flags, -1);
-  EXPECT_NE(flags & FD_CLOEXEC, 0);
+    const int flags = ::fcntl(probe_low, F_GETFD);
+    ASSERT_NE(flags, -1);
+    EXPECT_NE(flags & FD_CLOEXEC, 0);
 }
 
 }  // namespace

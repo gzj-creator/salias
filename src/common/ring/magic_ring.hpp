@@ -34,52 +34,52 @@ namespace salias::ring {
  *  cap_ == 0 时 base_ 可为 nullptr（空句柄）。
  */
 class MagicRing {
- public:
-  /// 创建结果类型：成功返回 MagicRing，失败返回 RingError。
-  using CreateResult = salias::detail::Expected<MagicRing, RingError>;
+public:
+    /// 创建结果类型：成功返回 MagicRing，失败返回 RingError。
+    using CreateResult = salias::detail::Expected<MagicRing, RingError>;
 
-  /**
-   * @brief 接管有效的 L0 双映射并校验其容量合法性。
-   * @details 映射长度作为逻辑容量；第二段虚拟地址用于跨尾连续访问。校验指针
-   *  非空、长度非零且为 2 的幂，任一不满足则返回对应 RingError。
-   * @param mapping 已由 L0 成功创建的双映射；所有权转移到返回的 ring。
-   * @retval MagicRing 校验通过的 ring 句柄。
-   * @retval RingError 校验失败原因（ZeroLen / NotPowerOfTwo）。
-   */
-  // 接管有效的 L0 双映射；映射长度作为逻辑容量，第二段虚拟地址用于跨尾连续访问。
-  static CreateResult create(platform::Mapping mapping) noexcept;
+    /**
+     * @brief 接管有效的 L0 双映射并校验其容量合法性。
+     * @details 映射长度作为逻辑容量；第二段虚拟地址用于跨尾连续访问。校验指针
+     *  非空、长度非零且为 2 的幂，任一不满足则返回对应 RingError。
+     * @param mapping 已由 L0 成功创建的双映射；所有权转移到返回的 ring。
+     * @retval MagicRing 校验通过的 ring 句柄。
+     * @retval RingError 校验失败原因（ZeroLen / NotPowerOfTwo）。
+     */
+    // 接管有效的 L0 双映射；映射长度作为逻辑容量，第二段虚拟地址用于跨尾连续访问。
+    static CreateResult create(platform::Mapping mapping) noexcept;
 
-  MagicRing() noexcept = default;
-  MagicRing(MagicRing&&) noexcept = default;
-  MagicRing& operator=(MagicRing&&) noexcept = default;
-  MagicRing(const MagicRing&) = delete;
-  MagicRing& operator=(const MagicRing&) = delete;
+    MagicRing() noexcept = default;
+    MagicRing(MagicRing&&) noexcept = default;
+    MagicRing& operator=(MagicRing&&) noexcept = default;
+    MagicRing(const MagicRing&) = delete;
+    MagicRing& operator=(const MagicRing&) = delete;
 
-  /// 移动后只有新所有者能访问映射。容量为逻辑字节数，不含镜像。
-  std::size_t capacity() const noexcept { return mapping_.len(); }
-  std::size_t mask() const noexcept { return capacity() == 0 ? 0 : capacity() - 1; }
-  bool fits(std::size_t len) const noexcept { return len <= capacity(); }
+    /// 移动后只有新所有者能访问映射。容量为逻辑字节数，不含镜像。
+    std::size_t capacity() const noexcept { return mapping_.len(); }
+    std::size_t mask() const noexcept { return capacity() == 0 ? 0 : capacity() - 1; }
+    bool fits(std::size_t len) const noexcept { return len <= capacity(); }
 
-  /// 最多取一整环。首地址始终在第一段，越过末尾的部分由第二段提供。
-  /// 返回的视图借用映射，空间的所有权与跨线程同步由调用者保证。
-  std::span<const std::byte> slice(std::uint64_t pos, std::size_t len) const noexcept {
-    return slice_bytes(pos, len);
-  }
+    /// 最多取一整环。首地址始终在第一段，越过末尾的部分由第二段提供。
+    /// 返回的视图借用映射，空间的所有权与跨线程同步由调用者保证。
+    std::span<const std::byte> slice(std::uint64_t pos, std::size_t len) const noexcept {
+        return slice_bytes(pos, len);
+    }
 
-  /// 可写视图与 slice 使用同一边界检查，不得与并发读写范围重叠。
-  std::span<std::byte> slice_mut(std::uint64_t pos, std::size_t len) noexcept {
-    return slice_bytes(pos, len);
-  }
+    /// 可写视图与 slice 使用同一边界检查，不得与并发读写范围重叠。
+    std::span<std::byte> slice_mut(std::uint64_t pos, std::size_t len) noexcept {
+        return slice_bytes(pos, len);
+    }
 
- private:
-  explicit MagicRing(platform::Mapping mapping) noexcept : mapping_(std::move(mapping)) {}
+private:
+    explicit MagicRing(platform::Mapping mapping) noexcept : mapping_(std::move(mapping)) {}
 
-  std::span<std::byte> slice_bytes(std::uint64_t pos, std::size_t len) const noexcept {
-    if (!mapping_.as_ptr() || !fits(len)) return {};
-    return {mapping_.as_ptr() + (pos & (capacity() - 1)), len};
-  }
+    std::span<std::byte> slice_bytes(std::uint64_t pos, std::size_t len) const noexcept {
+        if (!mapping_.as_ptr() || !fits(len)) return {};
+        return {mapping_.as_ptr() + (pos & (capacity() - 1)), len};
+    }
 
-  platform::Mapping mapping_;
+    platform::Mapping mapping_;
 };
 
 }  // namespace salias::ring

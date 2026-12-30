@@ -57,7 +57,7 @@ MCPP_IMPORT_TEST = ROOT / "checks/modules/import.cpp"
 FREEZE = ROOT / "doc/api/channel-api-freeze.json"
 FREEZE_STATE = "persistent_shm"
 REMOVAL_RELEASE_TAG = "v6.0.0"
-FREEZE_RELEASE_TAG = "v8.1.0"
+FREEZE_RELEASE_TAG = "v8.2.0"
 
 ALIASES = (
     "SubscriptionPolicy",

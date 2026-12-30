@@ -20,40 +20,40 @@
 #include "example/quote.hpp"
 
 int main() {
-  using Channel = salias::FixedChannel<salias::FixedTopology::Spsc, salias_demo::QuoteSchema, 1024>;
-  using Quote = salias_demo::Quote;
+    using Channel = salias::FixedChannel<salias::FixedTopology::Spsc, salias_demo::QuoteSchema, 1024>;
+    using Quote = salias_demo::Quote;
 
-  // 固定通道的容量单位是 slot 数，而不是字节数；1024 表示每个 producer lane 有 1024 个槽。
-  const std::string name = salias_demo::unique_name("salias-example-concurrency-spsc");
-  auto channel = salias_demo::unwrap(Channel::create(name), "create");
+    // 固定通道的容量单位是 slot 数，而不是字节数；1024 表示每个 producer lane 有 1024 个槽。
+    const std::string name = salias_demo::unique_name("salias-example-concurrency-spsc");
+    auto channel = salias_demo::unwrap(Channel::create(name), "create");
 
-  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher()");
-  auto subscriber = salias_demo::unwrap(channel.subscriber(), "subscriber()");
+    auto publisher = salias_demo::unwrap(channel.publisher(), "publisher()");
+    auto subscriber = salias_demo::unwrap(channel.subscriber(), "subscriber()");
 
-  constexpr std::uint32_t kCount = 4;
-  for (std::uint32_t i = 0; i < kCount; ++i) {
-    const Quote quote{.symbol = 600000, .price = 10'000 + i, .quantity = 100, .sequence = i};
-    if (i == 0) {
-      // 零拷贝路径：claim 返回的 payload 已经是共享 ring 中的可写区域。
-      auto claim = salias_demo::unwrap(publisher.try_claim(), "try_claim");
-      std::memcpy(claim.payload().data(), &quote, sizeof(quote));
-      salias_demo::check(publisher.commit(std::move(claim)), "commit");
-    } else {
-      // 拷贝路径：send 内部完成一次对象复制。
-      salias_demo::check(publisher.send(quote), "send");
+    constexpr std::uint32_t kCount = 4;
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        const Quote quote{.symbol = 600000, .price = 10'000 + i, .quantity = 100, .sequence = i};
+        if (i == 0) {
+            // 零拷贝路径：claim 返回的 payload 已经是共享 ring 中的可写区域。
+            auto claim = salias_demo::unwrap(publisher.try_claim(), "try_claim");
+            std::memcpy(claim.payload().data(), &quote, sizeof(quote));
+            salias_demo::check(publisher.commit(std::move(claim)), "commit");
+        } else {
+            // 拷贝路径：send 内部完成一次对象复制。
+            salias_demo::check(publisher.send(quote), "send");
+        }
     }
-  }
 
-  // try_recv_copy 每条消息立即推进 consumer cursor；没有数据时返回空 optional。
-  std::uint32_t received = 0;
-  while (received < kCount) {
-    auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
-    if (!next) {
-      std::this_thread::yield();
-      continue;
+    // try_recv_copy 每条消息立即推进 consumer cursor；没有数据时返回空 optional。
+    std::uint32_t received = 0;
+    while (received < kCount) {
+        auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
+        if (!next) {
+            std::this_thread::yield();
+            continue;
+        }
+        salias_demo::print_quote("spsc consumer", *next);
+        ++received;
     }
-    salias_demo::print_quote("spsc consumer", *next);
-    ++received;
-  }
-  return 0;
+    return 0;
 }

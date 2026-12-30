@@ -37,11 +37,11 @@ namespace salias_example {
  *          @a capacity 为 ring 的容量（字节数）。@a profile 由创建者选定，连接者自动读取。
  */
 struct Options {
-  std::string name;
-  std::uint64_t count = 10;
-  std::size_t capacity = 1u << 20;
-  std::string message;
-  salias::Profile profile = salias::Profile::Throughput;
+    std::string name;
+    std::uint64_t count = 10;
+    std::size_t capacity = 1u << 20;
+    std::string message;
+    salias::Profile profile = salias::Profile::Throughput;
 };
 
 /**
@@ -51,8 +51,8 @@ struct Options {
  *          使同一套解析逻辑可复用于发布端与订阅端等不同角色。
  */
 struct ParseSpec {
-  bool allow_capacity = false;
-  bool allow_message = false;
+    bool allow_capacity = false;
+    bool allow_message = false;
 };
 
 /// 命令行解析结果状态：Ok 正常、Help 请求帮助、Error 解析失败。
@@ -66,47 +66,47 @@ enum class ParseStatus { Ok, Help, Error };
  * @note 用于在示例的 stderr 输出中打印错误名，便于诊断。
  */
 inline const char* error_name(salias::Error error) noexcept {
-  switch (error) {
-    case salias::Error::Ok:
-      return "Ok";
-    case salias::Error::NotFound:
-      return "NotFound";
-    case salias::Error::VersionMismatch:
-      return "VersionMismatch";
-    case salias::Error::BackPressured:
-      return "BackPressured";
-    case salias::Error::MessageTooLarge:
-      return "MessageTooLarge";
-    case salias::Error::Lagged:
-      return "Lagged";
-    case salias::Error::PlatformFail:
-      return "PlatformFail";
-    case salias::Error::BadConfig:
-      return "BadConfig";
-    case salias::Error::NoPublisherSlots:
-      return "NoPublisherSlots";
-    case salias::Error::NoSubscriberSlots:
-      return "NoSubscriberSlots";
-    case salias::Error::PayloadSizeMismatch:
-      return "PayloadSizeMismatch";
-    case salias::Error::SchemaMismatch:
-      return "SchemaMismatch";
-    case salias::Error::OutOfMemory:
-      return "OutOfMemory";
-    case salias::Error::TimedOut:
-      return "TimedOut";
-    case salias::Error::SessionLost:
-      return "SessionLost";
-    case salias::Error::ChecksumMismatch:
-      return "ChecksumMismatch";
-    case salias::Error::AlreadyExists:
-      return "AlreadyExists";
-    case salias::Error::PermissionDenied:
-      return "PermissionDenied";
-    case salias::Error::RecoveryRequired:
-      return "RecoveryRequired";
-  }
-  return "Unknown";
+    switch (error) {
+        case salias::Error::Ok:
+            return "Ok";
+        case salias::Error::NotFound:
+            return "NotFound";
+        case salias::Error::VersionMismatch:
+            return "VersionMismatch";
+        case salias::Error::BackPressured:
+            return "BackPressured";
+        case salias::Error::MessageTooLarge:
+            return "MessageTooLarge";
+        case salias::Error::Lagged:
+            return "Lagged";
+        case salias::Error::PlatformFail:
+            return "PlatformFail";
+        case salias::Error::BadConfig:
+            return "BadConfig";
+        case salias::Error::NoPublisherSlots:
+            return "NoPublisherSlots";
+        case salias::Error::NoSubscriberSlots:
+            return "NoSubscriberSlots";
+        case salias::Error::PayloadSizeMismatch:
+            return "PayloadSizeMismatch";
+        case salias::Error::SchemaMismatch:
+            return "SchemaMismatch";
+        case salias::Error::OutOfMemory:
+            return "OutOfMemory";
+        case salias::Error::TimedOut:
+            return "TimedOut";
+        case salias::Error::SessionLost:
+            return "SessionLost";
+        case salias::Error::ChecksumMismatch:
+            return "ChecksumMismatch";
+        case salias::Error::AlreadyExists:
+            return "AlreadyExists";
+        case salias::Error::PermissionDenied:
+            return "PermissionDenied";
+        case salias::Error::RecoveryRequired:
+            return "RecoveryRequired";
+    }
+    return "Unknown";
 }
 
 /**
@@ -121,15 +121,15 @@ inline const char* error_name(salias::Error error) noexcept {
  */
 template <class UInt>
 bool parse_unsigned(std::string_view text, UInt& out) noexcept {
-  UInt value{};
-  const char* const first = text.data();
-  const char* const last = text.data() + text.size();
-  const auto [ptr, ec] = std::from_chars(first, last, value);
-  if (ec != std::errc{} || ptr != last) {
-    return false;
-  }
-  out = value;
-  return true;
+    UInt value{};
+    const char* const first = text.data();
+    const char* const last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(first, last, value);
+    if (ec != std::errc{} || ptr != last) {
+        return false;
+    }
+    out = value;
+    return true;
 }
 
 /**
@@ -145,12 +145,12 @@ bool parse_unsigned(std::string_view text, UInt& out) noexcept {
  */
 inline bool require_value(int& index, int argc, char** argv, std::string_view option,
                           std::string_view& value, std::ostream& err) {
-  if (index + 1 >= argc) {
-    err << "missing value for " << option << '\n';
-    return false;
-  }
-  value = argv[++index];
-  return true;
+    if (index + 1 >= argc) {
+        err << "missing value for " << option << '\n';
+        return false;
+    }
+    value = argv[++index];
+    return true;
 }
 
 /**
@@ -160,14 +160,14 @@ inline bool require_value(int& index, int argc, char** argv, std::string_view op
  * @param spec 控制是否展示 --capacity / --message 可选项。
  */
 inline void print_usage(std::ostream& out, const char* program, ParseSpec spec) {
-  out << "usage: " << program << " [--name NAME] [--count N]";
-  if (spec.allow_capacity) {
-    out << " [--capacity BYTES] [--profile throughput|low-latency]";
-  }
-  if (spec.allow_message) {
-    out << " [--message TEXT]";
-  }
-  out << '\n';
+    out << "usage: " << program << " [--name NAME] [--count N]";
+    if (spec.allow_capacity) {
+        out << " [--capacity BYTES] [--profile throughput|low-latency]";
+    }
+    if (spec.allow_message) {
+        out << " [--message TEXT]";
+    }
+    out << '\n';
 }
 
 /**
@@ -184,54 +184,54 @@ inline void print_usage(std::ostream& out, const char* program, ParseSpec spec) 
  */
 inline ParseStatus parse_args(int argc, char** argv, Options& options, ParseSpec spec,
                               std::ostream& err) {
-  for (int i = 1; i < argc; ++i) {
-    const std::string_view arg = argv[i];
-    std::string_view value;
-    if (arg == "--help" || arg == "-h") {
-      return ParseStatus::Help;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        std::string_view value;
+        if (arg == "--help" || arg == "-h") {
+            return ParseStatus::Help;
+        }
+        if (arg == "--name") {
+            if (!require_value(i, argc, argv, arg, value, err)) {
+                return ParseStatus::Error;
+            }
+            options.name = value;
+        } else if (arg == "--count") {
+            // count 必须 > 0：发送/接收 0 条消息的示例无意义
+            if (!require_value(i, argc, argv, arg, value, err) || !parse_unsigned(value, options.count) ||
+                options.count == 0) {
+                err << "invalid --count value\n";
+                return ParseStatus::Error;
+            }
+        } else if (arg == "--capacity" && spec.allow_capacity) {
+            // capacity 必须 > 0：ring 容量为 0 无意义且会导致下游断言失败
+            if (!require_value(i, argc, argv, arg, value, err) ||
+                !parse_unsigned(value, options.capacity) || options.capacity == 0) {
+                err << "invalid --capacity value\n";
+                return ParseStatus::Error;
+            }
+        } else if (arg == "--message" && spec.allow_message) {
+            if (!require_value(i, argc, argv, arg, value, err)) {
+                return ParseStatus::Error;
+            }
+            options.message = value;
+        } else if (arg == "--profile" && spec.allow_capacity) {
+            if (!require_value(i, argc, argv, arg, value, err)) {
+                return ParseStatus::Error;
+            }
+            if (value == "throughput") {
+                options.profile = salias::Profile::Throughput;
+            } else if (value == "low-latency") {
+                options.profile = salias::Profile::LowLatency;
+            } else {
+                err << "invalid --profile value\n";
+                return ParseStatus::Error;
+            }
+        } else {
+            err << "unknown argument: " << arg << '\n';
+            return ParseStatus::Error;
+        }
     }
-    if (arg == "--name") {
-      if (!require_value(i, argc, argv, arg, value, err)) {
-        return ParseStatus::Error;
-      }
-      options.name = value;
-    } else if (arg == "--count") {
-      // count 必须 > 0：发送/接收 0 条消息的示例无意义
-      if (!require_value(i, argc, argv, arg, value, err) || !parse_unsigned(value, options.count) ||
-          options.count == 0) {
-        err << "invalid --count value\n";
-        return ParseStatus::Error;
-      }
-    } else if (arg == "--capacity" && spec.allow_capacity) {
-      // capacity 必须 > 0：ring 容量为 0 无意义且会导致下游断言失败
-      if (!require_value(i, argc, argv, arg, value, err) ||
-          !parse_unsigned(value, options.capacity) || options.capacity == 0) {
-        err << "invalid --capacity value\n";
-        return ParseStatus::Error;
-      }
-    } else if (arg == "--message" && spec.allow_message) {
-      if (!require_value(i, argc, argv, arg, value, err)) {
-        return ParseStatus::Error;
-      }
-      options.message = value;
-    } else if (arg == "--profile" && spec.allow_capacity) {
-      if (!require_value(i, argc, argv, arg, value, err)) {
-        return ParseStatus::Error;
-      }
-      if (value == "throughput") {
-        options.profile = salias::Profile::Throughput;
-      } else if (value == "low-latency") {
-        options.profile = salias::Profile::LowLatency;
-      } else {
-        err << "invalid --profile value\n";
-        return ParseStatus::Error;
-      }
-    } else {
-      err << "unknown argument: " << arg << '\n';
-      return ParseStatus::Error;
-    }
-  }
-  return ParseStatus::Ok;
+    return ParseStatus::Ok;
 }
 
 /**
@@ -249,55 +249,55 @@ inline ParseStatus parse_args(int argc, char** argv, Options& options, ParseSpec
 template <class Channel>
 salias::Result<Channel> connect_with_retry(
     std::string_view name, std::chrono::milliseconds timeout = std::chrono::seconds(5)) {
-  const auto deadline = std::chrono::steady_clock::now() + timeout;
-  salias::Error last_error = salias::Error::NotFound;
-  while (std::chrono::steady_clock::now() < deadline) {
-    auto connected = Channel::connect(name);
-    if (connected) {
-      return connected;
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    salias::Error last_error = salias::Error::NotFound;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto connected = Channel::connect(name);
+        if (connected) {
+            return connected;
+        }
+        last_error = connected.error();
+        if (last_error != salias::Error::NotFound) {
+            // 非 NotFound 错误（如版本不匹配、平台失败）不可重试解决，立即返回
+            return std::unexpected(last_error);
+        }
+        // 创建端尚未就绪，短暂让出 CPU 后再试
+        std::this_thread::yield();
     }
-    last_error = connected.error();
-    if (last_error != salias::Error::NotFound) {
-      // 非 NotFound 错误（如版本不匹配、平台失败）不可重试解决，立即返回
-      return std::unexpected(last_error);
-    }
-    // 创建端尚未就绪，短暂让出 CPU 后再试
-    std::this_thread::yield();
-  }
-  return std::unexpected(last_error);
+    return std::unexpected(last_error);
 }
 
 /// 仅在有背压时重试。写入器只在成功预留后执行一次，返回即提交。
 template <class Publisher>
 salias::Result<void> publish_text(Publisher& publisher, std::string_view text) {
-  for (;;) {
-    auto result = publisher.try_publish(text.size(), [&](std::span<std::byte> bytes) noexcept {
-      if (!text.empty()) {
-        std::memcpy(bytes.data(), text.data(), text.size());
-      }
-    });
-    if (result || result.error() != salias::Error::BackPressured) {
-      return result;
+    for (;;) {
+        auto result = publisher.try_publish(text.size(), [&](std::span<std::byte> bytes) noexcept {
+          if (!text.empty()) {
+            std::memcpy(bytes.data(), text.data(), text.size());
+            }
+        });
+        if (result || result.error() != salias::Error::BackPressured) {
+            return result;
+        }
+        std::this_thread::yield();
     }
-    std::this_thread::yield();
-  }
 }
 
 /// 接近目标条数时每次只读一条，避免多确认消息。
 template <class Subscriber>
 void receive_messages(Subscriber& subscriber, std::uint64_t count, const char* label) {
-  std::uint64_t received = 0;
-  auto print = [&](const salias::Message& message) noexcept {
-    std::cout << label << " received[" << ++received << "]: ";
-    std::cout.write(reinterpret_cast<const char*>(message.payload.data()),
-                    static_cast<std::streamsize>(message.payload.size()));
-    std::cout << '\n';
-  };
-  while (received < count) {
-    const auto polled = count - received >= 32 ? subscriber.poll(print)
-                                               : subscriber.template poll<1>(print);
-    if (polled == 0) std::this_thread::yield();
-  }
+    std::uint64_t received = 0;
+    auto print = [&](const salias::Message& message) noexcept {
+        std::cout << label << " received[" << ++received << "]: ";
+        std::cout.write(reinterpret_cast<const char*>(message.payload.data()),
+                        static_cast<std::streamsize>(message.payload.size()));
+        std::cout << '\n';
+    };
+    while (received < count) {
+        const auto polled = count - received >= 32 ? subscriber.poll(print)
+                                                   : subscriber.template poll<1>(print);
+        if (polled == 0) std::this_thread::yield();
+    }
 }
 
 }  // namespace salias_example

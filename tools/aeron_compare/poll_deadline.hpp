@@ -9,16 +9,16 @@ namespace salias::tools {
 // 每次仍检查对端的失败标志，只有 60 秒超时的检测最多推迟 4095 次轮询。
 template <class Clock = std::chrono::steady_clock>
 class PollDeadline {
- public:
-  explicit PollDeadline(std::chrono::seconds timeout) noexcept : end_(Clock::now() + timeout) {}
+public:
+    explicit PollDeadline(std::chrono::seconds timeout) noexcept : end_(Clock::now() + timeout) {}
 
-  [[nodiscard]] bool expired() noexcept {
-    return (++polls_ & 4095u) == 0 && Clock::now() >= end_;
-  }
+    [[nodiscard]] bool expired() noexcept {
+        return (++polls_ & 4095u) == 0 && Clock::now() >= end_;
+    }
 
- private:
-  typename Clock::time_point end_;
-  std::uint32_t polls_ = 0;
+private:
+    typename Clock::time_point end_;
+    std::uint32_t polls_ = 0;
 };
 
 }  // namespace salias::tools

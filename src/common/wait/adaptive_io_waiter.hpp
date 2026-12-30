@@ -20,90 +20,90 @@
 namespace salias::wait {
 
 enum class IoStepOutcome : std::uint8_t {
-  DidWork = 0,
-  Idle = 1,
-  Stop = 2,
+    DidWork = 0,
+    Idle = 1,
+    Stop = 2,
 };
 
 template <IoWaitPolicy Policy, class StopToken, class StepFn, class IdleBlockFn>
 void run_io_loop(StopToken st, std::uint32_t spin_budget_us, StepFn&& step_fn,
                  IdleBlockFn&& idle_block_fn) noexcept {
-  if constexpr (Policy == IoWaitPolicy::BusySpin) {
-    while (!st.stop_requested()) {
-      const IoStepOutcome out = step_fn();
-      if (out == IoStepOutcome::Stop) return;
-      if (out == IoStepOutcome::Idle) cpu_relax();
-    }
-  } else if constexpr (Policy == IoWaitPolicy::AdaptiveSpin) {
-    const std::uint64_t budget_ns = static_cast<std::uint64_t>(spin_budget_us) * 1000ull;
-    std::uint32_t idle_iters = 0;
-    std::uint64_t idle_start_ns = 0;
-    bool budget_exhausted = (budget_ns == 0);
-
-    while (!st.stop_requested()) {
-      const IoStepOutcome out = step_fn();
-      if (out == IoStepOutcome::Stop) return;
-      if (out == IoStepOutcome::DidWork) {
-        idle_iters = 0;
-        idle_start_ns = 0;
-        budget_exhausted = (budget_ns == 0);
-        continue;
-      }
-
-      if (!budget_exhausted) {
-        cpu_relax();
-        if ((++idle_iters & 31u) == 0u) {
-          const std::uint64_t now_ns = platform::monotonic_now_ns().value_or(0ull);
-          if (idle_start_ns == 0) {
-            idle_start_ns = now_ns;
-          } else if (now_ns >= idle_start_ns && (now_ns - idle_start_ns) >= budget_ns) {
-            budget_exhausted = true;
-          }
+    if constexpr (Policy == IoWaitPolicy::BusySpin) {
+        while (!st.stop_requested()) {
+            const IoStepOutcome out = step_fn();
+            if (out == IoStepOutcome::Stop) return;
+            if (out == IoStepOutcome::Idle) cpu_relax();
         }
-        continue;
-      }
+    } else if constexpr (Policy == IoWaitPolicy::AdaptiveSpin) {
+        const std::uint64_t budget_ns = static_cast<std::uint64_t>(spin_budget_us) * 1000ull;
+        std::uint32_t idle_iters = 0;
+        std::uint64_t idle_start_ns = 0;
+        bool budget_exhausted = (budget_ns == 0);
 
-      idle_block_fn();
+        while (!st.stop_requested()) {
+            const IoStepOutcome out = step_fn();
+            if (out == IoStepOutcome::Stop) return;
+            if (out == IoStepOutcome::DidWork) {
+                idle_iters = 0;
+                idle_start_ns = 0;
+                budget_exhausted = (budget_ns == 0);
+                continue;
+            }
+
+            if (!budget_exhausted) {
+                cpu_relax();
+                if ((++idle_iters & 31u) == 0u) {
+                    const std::uint64_t now_ns = platform::monotonic_now_ns().value_or(0ull);
+                    if (idle_start_ns == 0) {
+                        idle_start_ns = now_ns;
+                    } else if (now_ns >= idle_start_ns && (now_ns - idle_start_ns) >= budget_ns) {
+                        budget_exhausted = true;
+                    }
+                }
+                continue;
+            }
+
+            idle_block_fn();
+        }
+    } else {
+        // IoWaitPolicy::Sleep / IoWaitPolicy::Futex
+        std::uint32_t idle_iters = 0;
+        while (!st.stop_requested()) {
+            const IoStepOutcome out = step_fn();
+            if (out == IoStepOutcome::Stop) return;
+            if (out == IoStepOutcome::DidWork) {
+                idle_iters = 0;
+                continue;
+            }
+            if (idle_iters < 16u) {
+                cpu_relax();
+                ++idle_iters;
+            } else {
+                idle_block_fn();
+            }
+        }
     }
-  } else {
-    // IoWaitPolicy::Sleep / IoWaitPolicy::Futex
-    std::uint32_t idle_iters = 0;
-    while (!st.stop_requested()) {
-      const IoStepOutcome out = step_fn();
-      if (out == IoStepOutcome::Stop) return;
-      if (out == IoStepOutcome::DidWork) {
-        idle_iters = 0;
-        continue;
-      }
-      if (idle_iters < 16u) {
-        cpu_relax();
-        ++idle_iters;
-      } else {
-        idle_block_fn();
-      }
-    }
-  }
 }
 
 template <class StopToken, class StepFn, class IdleBlockFn>
 void dispatch_io_loop(IoWaitPolicy policy, StopToken st, std::uint32_t spin_budget_us,
                       StepFn&& step_fn, IdleBlockFn&& idle_block_fn) noexcept {
-  switch (policy) {
-    case IoWaitPolicy::BusySpin:
-      run_io_loop<IoWaitPolicy::BusySpin>(st, spin_budget_us, std::forward<StepFn>(step_fn),
-                                          std::forward<IdleBlockFn>(idle_block_fn));
-      return;
-    case IoWaitPolicy::AdaptiveSpin:
-      run_io_loop<IoWaitPolicy::AdaptiveSpin>(st, spin_budget_us, std::forward<StepFn>(step_fn),
-                                              std::forward<IdleBlockFn>(idle_block_fn));
-      return;
-    case IoWaitPolicy::Sleep:
-      run_io_loop<IoWaitPolicy::Sleep>(st, spin_budget_us, std::forward<StepFn>(step_fn),
-                                       std::forward<IdleBlockFn>(idle_block_fn));
-      return;
-  }
-  run_io_loop<IoWaitPolicy::AdaptiveSpin>(st, spin_budget_us, std::forward<StepFn>(step_fn),
-                                          std::forward<IdleBlockFn>(idle_block_fn));
+    switch (policy) {
+        case IoWaitPolicy::BusySpin:
+            run_io_loop<IoWaitPolicy::BusySpin>(st, spin_budget_us, std::forward<StepFn>(step_fn),
+                                                std::forward<IdleBlockFn>(idle_block_fn));
+            return;
+        case IoWaitPolicy::AdaptiveSpin:
+            run_io_loop<IoWaitPolicy::AdaptiveSpin>(st, spin_budget_us, std::forward<StepFn>(step_fn),
+                                                    std::forward<IdleBlockFn>(idle_block_fn));
+            return;
+        case IoWaitPolicy::Sleep:
+            run_io_loop<IoWaitPolicy::Sleep>(st, spin_budget_us, std::forward<StepFn>(step_fn),
+                                             std::forward<IdleBlockFn>(idle_block_fn));
+            return;
+    }
+    run_io_loop<IoWaitPolicy::AdaptiveSpin>(st, spin_budget_us, std::forward<StepFn>(step_fn),
+                                            std::forward<IdleBlockFn>(idle_block_fn));
 }
 
 }  // namespace salias::wait

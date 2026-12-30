@@ -1,5 +1,5 @@
 /**
- * @file src/salias/include/salias/message.hpp
+ * @file include/salias/message.hpp
  * @brief 消息借用视图与类型化通道的 Schema。
  * @details 位于 L7 公共外观层，salias::Message 的定义位于 salias/detail/channel/message.hpp。
  *          Message 是已接收消息的零拷贝借用视图，其 payload 指针指向所属 Channel
@@ -27,7 +27,7 @@
 /// salias 公共 API 命名空间，聚合 L7 用户可见的通道、发布者、订阅者与消息类型。
 namespace salias {
 
-/// 变长字节通道的默认类型标记。
+/// @brief 变长字节通道的默认类型标记。
 struct RawPayloadSchema final {};
 
 namespace detail {
@@ -58,41 +58,41 @@ concept WireMessage =
     !IsSpan<T>::value && !IsStringView<T>::value;
 
 /**
- * @brief Application-declared, fixed-message wire schema for a typed Channel.
- * @details The schema ID and version must be stable across processes. Bump the version whenever
- *          the field layout or meaning changes, including same-size layout changes.
+ * @brief 应用声明的固定消息 wire schema 约束，用于类型化通道。
+ * @details schema_id 与 version 在跨进程间必须稳定；只要字段布局或语义发生变化
+ *          （包括同尺寸布局变更），都必须递增 version。
  */
 template <class Schema>
 concept WireSchema = requires {
-  typename Schema::message_type;
-  requires WireMessage<typename Schema::message_type>;
-  { Schema::schema_id } -> std::convertible_to<std::uint64_t>;
-  requires std::is_integral_v<std::remove_cv_t<decltype(Schema::schema_id)>>;
-  { Schema::version } -> std::convertible_to<std::uint32_t>;
-  requires std::is_integral_v<std::remove_cv_t<decltype(Schema::version)>>;
+    typename Schema::message_type;
+    requires WireMessage<typename Schema::message_type>;
+    { Schema::schema_id } -> std::convertible_to<std::uint64_t>;
+    requires std::is_integral_v<std::remove_cv_t<decltype(Schema::schema_id)>>;
+    { Schema::version } -> std::convertible_to<std::uint32_t>;
+    requires std::is_integral_v<std::remove_cv_t<decltype(Schema::version)>>;
 };
 
 struct SchemaDescriptor {
-  std::uint64_t schema_id = 0;
-  std::uint32_t version = 0;
-  std::uint32_t payload_size = 0;
-  bool typed = false;
+    std::uint64_t schema_id = 0;
+    std::uint32_t version = 0;
+    std::uint32_t payload_size = 0;
+    bool typed = false;
 };
 
 template <WireSchema Schema>
 consteval SchemaDescriptor schema_descriptor() {
-  using T = typename Schema::message_type;
-  static_assert(Schema::schema_id != 0, "schema_id zero is reserved for raw channels");
-  static_assert(Schema::version != 0, "wire schema version must be explicit and non-zero");
-  static_assert(std::in_range<std::uint64_t>(Schema::schema_id), "schema_id must fit in uint64_t");
-  static_assert(std::in_range<std::uint32_t>(Schema::version),
-                "wire schema version must fit in uint32_t");
-  static_assert(sizeof(T) <= std::numeric_limits<std::uint32_t>::max(),
-                "wire message exceeds the supported frame payload size");
-  return {.schema_id = static_cast<std::uint64_t>(Schema::schema_id),
-          .version = static_cast<std::uint32_t>(Schema::version),
-          .payload_size = static_cast<std::uint32_t>(sizeof(T)),
-          .typed = true};
+    using T = typename Schema::message_type;
+    static_assert(Schema::schema_id != 0, "schema_id zero is reserved for raw channels");
+    static_assert(Schema::version != 0, "wire schema version must be explicit and non-zero");
+    static_assert(std::in_range<std::uint64_t>(Schema::schema_id), "schema_id must fit in uint64_t");
+    static_assert(std::in_range<std::uint32_t>(Schema::version),
+                  "wire schema version must fit in uint32_t");
+    static_assert(sizeof(T) <= std::numeric_limits<std::uint32_t>::max(),
+                  "wire message exceeds the supported frame payload size");
+    return {.schema_id = static_cast<std::uint64_t>(Schema::schema_id),
+        .version = static_cast<std::uint32_t>(Schema::version),
+        .payload_size = static_cast<std::uint32_t>(sizeof(T)),
+        .typed = true};
 }
 
 inline constexpr SchemaDescriptor kRawPayloadSchema{};
@@ -104,14 +104,14 @@ struct ChannelTypes<RawPayloadSchema> {};
 
 template <class Schema>
 consteval SchemaDescriptor channel_schema() {
-  if constexpr (std::same_as<Schema, RawPayloadSchema>) return kRawPayloadSchema;
-  else return schema_descriptor<Schema>();
+    if constexpr (std::same_as<Schema, RawPayloadSchema>) return kRawPayloadSchema;
+    else return schema_descriptor<Schema>();
 }
 
 /// @brief 获取一个固定类型值的只读字节视图，不分配内存。
 template <WireMessage T>
 std::span<const std::byte> as_bytes(const T& value) noexcept {
-  return std::as_bytes(std::span<const T>{std::addressof(value), 1});
+    return std::as_bytes(std::span<const T>{std::addressof(value), 1});
 }
 
 /**
@@ -120,10 +120,10 @@ std::span<const std::byte> as_bytes(const T& value) noexcept {
  */
 template <WireMessage T>
 T copy_from_bytes(std::span<const std::byte> bytes) noexcept {
-  // memcpy overwrites every byte before bit_cast; avoid zero-initializing large payloads.
-  std::array<std::byte, sizeof(T)> object_bytes;
-  std::memcpy(object_bytes.data(), bytes.data(), sizeof(T));
-  return std::bit_cast<T>(object_bytes);
+    // memcpy overwrites every byte before bit_cast; avoid zero-initializing large payloads.
+    std::array<std::byte, sizeof(T)> object_bytes;
+    std::memcpy(object_bytes.data(), bytes.data(), sizeof(T));
+    return std::bit_cast<T>(object_bytes);
 }
 
 }  // namespace detail
@@ -138,12 +138,12 @@ T copy_from_bytes(std::span<const std::byte> bytes) noexcept {
  */
 template <detail::WireMessage T, std::uint64_t SchemaId, std::uint32_t SchemaVersion>
 struct Schema final {
-  static_assert(SchemaId != 0, "schema ID zero is reserved for raw channels");
-  static_assert(SchemaVersion != 0, "wire schema version must be explicit and non-zero");
+    static_assert(SchemaId != 0, "schema ID zero is reserved for raw channels");
+    static_assert(SchemaVersion != 0, "wire schema version must be explicit and non-zero");
 
-  using message_type = T;
-  static constexpr std::uint64_t schema_id = SchemaId;
-  static constexpr std::uint32_t version = SchemaVersion;
+    using message_type = T;
+    static constexpr std::uint64_t schema_id = SchemaId;
+    static constexpr std::uint32_t version = SchemaVersion;
 };
 
 }  // namespace salias

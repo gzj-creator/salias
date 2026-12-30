@@ -18,8 +18,8 @@
 namespace salias::channel {
 
 enum class Order : std::uint8_t {
-  Fifo,     ///< 每环内 FIFO：各 producer 独立 local_sequence，环间无序。
-  Ordered,  ///< 全局有序：所有 producer 共享 global_seq，consumer 按序消费。
+    Fifo,     ///< 每环内 FIFO：各 producer 独立 local_sequence，环间无序。
+    Ordered,  ///< 全局有序：所有 producer 共享 global_seq，consumer 按序消费。
 };
 
 namespace hybrid_detail {
@@ -35,8 +35,8 @@ namespace hybrid_detail {
  */
 inline bool has_capacity(std::size_t capacity, std::uint64_t tail, std::uint64_t head,
                          std::size_t need) noexcept {
-  const std::uint64_t used = tail - head;
-  return used <= capacity && need <= capacity - used;
+    const std::uint64_t used = tail - head;
+    return used <= capacity && need <= capacity - used;
 }
 
 /**
@@ -51,19 +51,19 @@ inline bool has_capacity(std::size_t capacity, std::uint64_t tail, std::uint64_t
  */
 inline std::uint32_t batch_fit(std::size_t capacity, std::uint64_t tail, std::uint64_t head,
                                std::size_t frame_len, std::uint32_t max_frames) noexcept {
-  if (frame_len == 0 || max_frames == 0) {
-    return 0;
-  }
-  const std::uint64_t used = tail - head;
-  if (used > capacity) {
-    return 0;
-  }
-  const std::uint64_t free_bytes = capacity - used;
-  const std::uint64_t fit = free_bytes / frame_len;
-  if (fit == 0) {
-    return 0;
-  }
-  return fit < max_frames ? static_cast<std::uint32_t>(fit) : max_frames;
+    if (frame_len == 0 || max_frames == 0) {
+        return 0;
+    }
+    const std::uint64_t used = tail - head;
+    if (used > capacity) {
+        return 0;
+    }
+    const std::uint64_t free_bytes = capacity - used;
+    const std::uint64_t fit = free_bytes / frame_len;
+    if (fit == 0) {
+        return 0;
+    }
+    return fit < max_frames ? static_cast<std::uint32_t>(fit) : max_frames;
 }
 
 /**
@@ -79,24 +79,24 @@ inline std::uint32_t batch_fit(std::size_t capacity, std::uint64_t tail, std::ui
  */
 inline bool sequence_low_window_fits(std::uint32_t num_producers,
                                      std::size_t capacity_per_producer) noexcept {
-  if (num_producers == 0 || capacity_per_producer == 0) {
-    return false;
-  }
-  if (num_producers == 1) {
-    return true;
-  }
+    if (num_producers == 0 || capacity_per_producer == 0) {
+        return false;
+    }
+    if (num_producers == 1) {
+        return true;
+    }
 
-  const std::uint64_t frames_per_ring =
-      static_cast<std::uint64_t>(capacity_per_producer / frame::kFrameAlign);
-  if (frames_per_ring == 0) {
-    return false;
-  }
+    const std::uint64_t frames_per_ring =
+        static_cast<std::uint64_t>(capacity_per_producer / frame::kFrameAlign);
+    if (frames_per_ring == 0) {
+        return false;
+    }
 
-  // 帧头仅存低 24 位序列号；在补齐高位旁路存储前，禁止其它生产者环
-  // 领先预期序列达一个完整低位周期，否则消费者无法凭低位区分来源。
-  constexpr std::uint64_t kSequenceLowPeriod = std::uint64_t{1} << frame::kSequenceLowBits;
-  return static_cast<std::uint64_t>(num_producers - 1) <
-         ((kSequenceLowPeriod + frames_per_ring - 1) / frames_per_ring);
+    // 帧头仅存低 24 位序列号；在补齐高位旁路存储前，禁止其它生产者环
+    // 领先预期序列达一个完整低位周期，否则消费者无法凭低位区分来源。
+    constexpr std::uint64_t kSequenceLowPeriod = std::uint64_t{1} << frame::kSequenceLowBits;
+    return static_cast<std::uint64_t>(num_producers - 1) <
+           ((kSequenceLowPeriod + frames_per_ring - 1) / frames_per_ring);
 }
 
 /**
@@ -107,13 +107,13 @@ inline bool sequence_low_window_fits(std::uint32_t num_producers,
  * @note sequence_high 在 hybrid 模式下不单独存储(见 sequence_low_window_fits)。
  */
 inline std::uint32_t meta_for_sequence(std::uint64_t sequence, bool committed) noexcept {
-  std::uint32_t meta = frame::FLAG_BEGIN | frame::FLAG_END;
-  if (committed) {
-    meta |= frame::FLAG_COMMITTED;
-  }
-  std::uint64_t sequence_high = 0;
-  frame::encode_sequence(sequence, meta, sequence_high);
-  return meta;
+    std::uint32_t meta = frame::FLAG_BEGIN | frame::FLAG_END;
+    if (committed) {
+        meta |= frame::FLAG_COMMITTED;
+    }
+    std::uint64_t sequence_high = 0;
+    frame::encode_sequence(sequence, meta, sequence_high);
+    return meta;
 }
 
 /**
@@ -121,7 +121,7 @@ inline std::uint32_t meta_for_sequence(std::uint64_t sequence, bool committed) n
  * @details 布局：低 32 位 payload_len，高 32 位 meta；与 FrameHeader 小端一致。
  */
 inline std::uint64_t pack_header(std::uint32_t payload_len, std::uint32_t meta) noexcept {
-  return static_cast<std::uint64_t>(payload_len) | (static_cast<std::uint64_t>(meta) << 32u);
+    return static_cast<std::uint64_t>(payload_len) | (static_cast<std::uint64_t>(meta) << 32u);
 }
 
 /**
@@ -131,20 +131,20 @@ inline std::uint64_t pack_header(std::uint32_t payload_len, std::uint32_t meta) 
  */
 inline void store_header_plain(ring::MagicRing& ring, std::uint64_t position,
                                std::uint32_t payload_len, std::uint32_t meta) noexcept {
-  auto header_dst = ring.slice_mut(position, frame::kHeaderSize);
-  if (header_dst.size() < frame::kHeaderSize) {
-    return;
-  }
-  const std::uint64_t word = pack_header(payload_len, meta);
-  std::memcpy(header_dst.data(), &word, sizeof(word));
+    auto header_dst = ring.slice_mut(position, frame::kHeaderSize);
+    if (header_dst.size() < frame::kHeaderSize) {
+        return;
+    }
+    const std::uint64_t word = pack_header(payload_len, meta);
+    std::memcpy(header_dst.data(), &word, sizeof(word));
 }
 
 inline void store_expiry_plain(ring::MagicRing& ring, std::uint64_t position,
                                std::uint64_t expires_at_monotonic_ns) noexcept {
-  auto expiry_dst = ring.slice_mut(position + frame::kHeaderSize, sizeof(expires_at_monotonic_ns));
-  if (expiry_dst.size() == sizeof(expires_at_monotonic_ns)) {
-    std::memcpy(expiry_dst.data(), &expires_at_monotonic_ns, sizeof(expires_at_monotonic_ns));
-  }
+    auto expiry_dst = ring.slice_mut(position + frame::kHeaderSize, sizeof(expires_at_monotonic_ns));
+    if (expiry_dst.size() == sizeof(expires_at_monotonic_ns)) {
+        std::memcpy(expiry_dst.data(), &expires_at_monotonic_ns, sizeof(expires_at_monotonic_ns));
+    }
 }
 
 /**
@@ -154,23 +154,23 @@ inline void store_expiry_plain(ring::MagicRing& ring, std::uint64_t position,
  */
 inline std::uint64_t load_header_plain(const ring::MagicRing& ring,
                                        std::uint64_t position) noexcept {
-  auto header_src = ring.slice(position, frame::kHeaderSize);
-  std::uint64_t word = 0;
-  if (header_src.size() < sizeof(word)) {
-    return 0;
-  }
-  std::memcpy(&word, header_src.data(), sizeof(word));
-  return word;
+    auto header_src = ring.slice(position, frame::kHeaderSize);
+    std::uint64_t word = 0;
+    if (header_src.size() < sizeof(word)) {
+        return 0;
+    }
+    std::memcpy(&word, header_src.data(), sizeof(word));
+    return word;
 }
 
 inline std::uint64_t load_expiry_plain(const ring::MagicRing& ring,
                                        std::uint64_t position) noexcept {
-  auto expiry_src = ring.slice(position + frame::kHeaderSize, sizeof(std::uint64_t));
-  std::uint64_t expiry = 0;
-  if (expiry_src.size() == sizeof(expiry)) {
-    std::memcpy(&expiry, expiry_src.data(), sizeof(expiry));
-  }
-  return expiry;
+    auto expiry_src = ring.slice(position + frame::kHeaderSize, sizeof(std::uint64_t));
+    std::uint64_t expiry = 0;
+    if (expiry_src.size() == sizeof(expiry)) {
+        std::memcpy(&expiry, expiry_src.data(), sizeof(expiry));
+    }
+    return expiry;
 }
 
 // 帧头总是 8 B 对齐，原子访问只使用双映射的第一段。创建者先构造初始
@@ -180,35 +180,35 @@ static_assert(AtomicHeader::is_always_lock_free);
 static_assert(frame::kFrameAlign % AtomicHeader::required_alignment == 0);
 
 inline std::uint64_t* header_at(ring::MagicRing& ring, std::uint64_t position) noexcept {
-  return reinterpret_cast<std::uint64_t*>(ring.slice_mut(position, frame::kHeaderSize).data());
+    return reinterpret_cast<std::uint64_t*>(ring.slice_mut(position, frame::kHeaderSize).data());
 }
 
 inline void initialize_stop(ring::MagicRing& ring, std::uint64_t position) noexcept {
-  std::construct_at(header_at(ring, position), std::uint64_t{0});
+    std::construct_at(header_at(ring, position), std::uint64_t{0});
 }
 
 // 只清除缺口后的预留。最早缺口处可能已有订阅者正在原子轮询。
 inline void prepare_reservation(ring::MagicRing& ring, std::uint64_t start,
                                 std::uint64_t published) noexcept {
-  if (start != published) [[unlikely]] {
-    initialize_stop(ring, start);
-  }
+    if (start != published) [[unlikely]] {
+        initialize_stop(ring, start);
+    }
 }
 
 // 同一环只有一个写者。乱序提交直接记在环内，补齐缺口时每个隐藏帧至多扫描
 // 一次。TTL 的附加 8 字节也属于该帧，不能把截止时间误读为下一帧头。
 inline std::uint64_t committed_prefix_end(const ring::MagicRing& ring, std::uint64_t end,
                                           std::uint64_t reserved) noexcept {
-  while (end < reserved) [[unlikely]] {
-    const auto word = load_header_plain(ring, end);
-    const auto meta = static_cast<std::uint32_t>(word >> 32u);
-    if (!(meta & frame::FLAG_COMMITTED)) break;
-    const auto size = frame::frame_len(static_cast<std::uint32_t>(word),
-                                       (meta & frame::FLAG_HAS_EXPIRY) != 0);
-    if (size > reserved - end) break;
-    end += size;
-  }
-  return end;
+    while (end < reserved) [[unlikely]] {
+        const auto word = load_header_plain(ring, end);
+        const auto meta = static_cast<std::uint32_t>(word >> 32u);
+        if (!(meta & frame::FLAG_COMMITTED)) break;
+        const auto size = frame::frame_len(static_cast<std::uint32_t>(word),
+                                           (meta & frame::FLAG_HAS_EXPIRY) != 0);
+        if (size > reserved - end) break;
+        end += size;
+    }
+    return end;
 }
 
 /**
@@ -218,10 +218,10 @@ inline std::uint64_t committed_prefix_end(const ring::MagicRing& ring, std::uint
  */
 inline void prefetch_header(const ring::MagicRing& ring, std::uint64_t position) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-  __builtin_prefetch(ring.slice(position, 1).data(), 0, 3);
+    __builtin_prefetch(ring.slice(position, 1).data(), 0, 3);
 #else
-  static_cast<void>(ring);
-  static_cast<void>(position);
+    static_cast<void>(ring);
+    static_cast<void>(position);
 #endif
 }
 

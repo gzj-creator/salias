@@ -22,44 +22,44 @@ namespace {
 /// @brief 从指定订阅者读取 expected 条消息；每个订阅者都有自己的 cursor。
 template <class Subscriber>
 void consume(Subscriber& subscriber, const char* label, std::uint32_t expected) {
-  std::uint32_t received = 0;
-  while (received < expected) {
-    auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
-    if (!next) {
-      std::this_thread::yield();
-      continue;
+    std::uint32_t received = 0;
+    while (received < expected) {
+        auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
+        if (!next) {
+            std::this_thread::yield();
+            continue;
+        }
+        salias_demo::print_quote(label, *next);
+        ++received;
     }
-    salias_demo::print_quote(label, *next);
-    ++received;
-  }
 }
 
 }  // namespace
 
 int main() {
-  using Channel = salias::Channel<salias::Mode::FifoMpmc, salias_demo::QuoteSchema>;
-  using Quote = salias_demo::Quote;
+    using Channel = salias::Channel<salias::Mode::FifoMpmc, salias_demo::QuoteSchema>;
+    using Quote = salias_demo::Quote;
 
-  salias::Config config;
-  config.name = salias_demo::unique_name("salias-example-simple-fifo-mpmc");
-  config.num_producers = 1;
-  config.num_consumers = 2;
+    salias::Config config;
+    config.name = salias_demo::unique_name("salias-example-simple-fifo-mpmc");
+    config.num_producers = 1;
+    config.num_consumers = 2;
 
-  auto channel = salias_demo::unwrap(Channel::create(config), "create");
-  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher");
-  // 每个 subscriber() 都是独立订阅端点；消息会复制给所有订阅者。
-  auto strategy = salias_demo::unwrap(channel.subscriber(), "subscriber");
-  auto audit = salias_demo::unwrap(channel.subscriber(), "subscriber");
+    auto channel = salias_demo::unwrap(Channel::create(config), "create");
+    auto publisher = salias_demo::unwrap(channel.publisher(), "publisher");
+    // 每个 subscriber() 都是独立订阅端点；消息会复制给所有订阅者。
+    auto strategy = salias_demo::unwrap(channel.subscriber(), "subscriber");
+    auto audit = salias_demo::unwrap(channel.subscriber(), "subscriber");
 
-  constexpr std::uint32_t kCount = 4;
-  for (std::uint32_t i = 0; i < kCount; ++i) {
-    salias_demo::check(publisher.send(Quote{
-                           .symbol = 600000, .price = 10'000 + i, .quantity = 100, .sequence = i}),
-                       "send");
-  }
+    constexpr std::uint32_t kCount = 4;
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        salias_demo::check(publisher.send(Quote{
+                               .symbol = 600000, .price = 10'000 + i, .quantity = 100, .sequence = i}),
+                           "send");
+    }
 
-  // 两个订阅者都收到全量消息；读取速度不同不会互相消费对方的副本。
-  consume(strategy, "fanout strategy", kCount);
-  consume(audit, "fanout audit", kCount);
-  return 0;
+    // 两个订阅者都收到全量消息；读取速度不同不会互相消费对方的副本。
+    consume(strategy, "fanout strategy", kCount);
+    consume(audit, "fanout audit", kCount);
+    return 0;
 }

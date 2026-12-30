@@ -22,17 +22,17 @@ namespace salias::udp {
 /// 解析并按 producer_id % num_rx_queues 对 MultiUnicast 对端列表执行 RSS 端口分片平移。
 inline Result<std::vector<Ipv4Endpoint>> resolve_sharded_unicast_peers(
     const UdpConfig& cfg, std::size_t producer_id) {
-  const std::uint16_t shard_off = compute_shard_port_offset(cfg, producer_id);
-  std::vector<Ipv4Endpoint> out;
-  out.reserve(cfg.unicast_peers.size());
-  for (const auto& ep : cfg.unicast_peers) {
-    auto parsed = parse_ipv4_endpoint(ep, /*allow_zero_port=*/false);
-    if (!parsed) return salias::unexpected(parsed.error());
-    auto shifted = shift_ipv4_port(*parsed, shard_off);
-    if (!shifted) return salias::unexpected(shifted.error());
-    out.push_back(*shifted);
-  }
-  return out;
+    const std::uint16_t shard_off = compute_shard_port_offset(cfg, producer_id);
+    std::vector<Ipv4Endpoint> out;
+    out.reserve(cfg.unicast_peers.size());
+    for (const auto& ep : cfg.unicast_peers) {
+        auto parsed = parse_ipv4_endpoint(ep, /*allow_zero_port=*/false);
+        if (!parsed) return salias::unexpected(parsed.error());
+        auto shifted = shift_ipv4_port(*parsed, shard_off);
+        if (!shifted) return salias::unexpected(shifted.error());
+        out.push_back(*shifted);
+    }
+    return out;
 }
 
 }  // namespace salias::udp

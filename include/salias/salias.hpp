@@ -1,5 +1,5 @@
 /**
- * @file src/salias/include/salias/salias.hpp
+ * @file include/salias/salias.hpp
  * @brief salias 核心公共 API 的统一伞头文件。
  * @details 仅聚合 L7 公共外观层所需的全部头文件：通道(channel)、配置(config)、
  *          错误与结果类型(error)、消息(message)、发布者(publisher)与订阅者(subscriber)。

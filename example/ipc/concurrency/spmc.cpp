@@ -19,41 +19,41 @@ namespace {
 /// @brief 消费指定数量的消息并打印；每个 consumer 都从自己的 cursor 开始。
 template <class Subscriber>
 void consume(Subscriber& subscriber, const char* label, std::uint32_t expected) {
-  std::uint32_t received = 0;
-  while (received < expected) {
-    auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
-    if (!next) {
-      std::this_thread::yield();
-      continue;
+    std::uint32_t received = 0;
+    while (received < expected) {
+        auto next = salias_demo::unwrap(subscriber.try_recv_copy(), "try_recv_copy");
+        if (!next) {
+            std::this_thread::yield();
+            continue;
+        }
+        salias_demo::print_quote(label, *next);
+        ++received;
     }
-    salias_demo::print_quote(label, *next);
-    ++received;
-  }
 }
 
 }  // namespace
 
 int main() {
-  using Channel =
-      salias::FixedChannel<salias::FixedTopology::Spmc, salias_demo::QuoteSchema, 1024, 1, 2>;
-  using Quote = salias_demo::Quote;
+    using Channel =
+        salias::FixedChannel<salias::FixedTopology::Spmc, salias_demo::QuoteSchema, 1024, 1, 2>;
+    using Quote = salias_demo::Quote;
 
-  const std::string name = salias_demo::unique_name("salias-example-concurrency-spmc");
-  auto channel = salias_demo::unwrap(Channel::create(name), "create");
+    const std::string name = salias_demo::unique_name("salias-example-concurrency-spmc");
+    auto channel = salias_demo::unwrap(Channel::create(name), "create");
 
-  auto publisher = salias_demo::unwrap(channel.publisher(), "publisher()");
-  auto strategy = salias_demo::unwrap(channel.subscriber(0), "subscriber(0)");
-  auto monitor = salias_demo::unwrap(channel.subscriber(1), "subscriber(1)");
+    auto publisher = salias_demo::unwrap(channel.publisher(), "publisher()");
+    auto strategy = salias_demo::unwrap(channel.subscriber(0), "subscriber(0)");
+    auto monitor = salias_demo::unwrap(channel.subscriber(1), "subscriber(1)");
 
-  constexpr std::uint32_t kCount = 4;
-  for (std::uint32_t i = 0; i < kCount; ++i) {
-    salias_demo::check(publisher.send(Quote{
-                           .symbol = 600000, .price = 10'000 + i, .quantity = 100, .sequence = i}),
-                       "send");
-  }
+    constexpr std::uint32_t kCount = 4;
+    for (std::uint32_t i = 0; i < kCount; ++i) {
+        salias_demo::check(publisher.send(Quote{
+                               .symbol = 600000, .price = 10'000 + i, .quantity = 100, .sequence = i}),
+                           "send");
+    }
 
-  // 两个 consumer 各自收全量；先读策略端，再读监控端，模拟不同处理速度。
-  consume(strategy, "spmc strategy", kCount);
-  consume(monitor, "spmc monitor", kCount);
-  return 0;
+    // 两个 consumer 各自收全量；先读策略端，再读监控端，模拟不同处理速度。
+    consume(strategy, "spmc strategy", kCount);
+    consume(monitor, "spmc monitor", kCount);
+    return 0;
 }

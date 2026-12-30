@@ -20,10 +20,10 @@ namespace salias::frame {
  *          枚举值为强类型 enum class，防止与整数隐式转换。
  */
 enum class FrameError {
-  Ok = 0,        ///< 成功；默认零值即代表无错误。
-  LenTooLarge,   ///< payload 长度超出单帧允许上限。
-  BadFlags,      ///< metadata 标志位组合非法。
-  Truncated      ///< 数据被截断，不足以构成完整帧。
+    Ok = 0,        ///< 成功；默认零值即代表无错误。
+    LenTooLarge,   ///< payload 长度超出单帧允许上限。
+    BadFlags,      ///< metadata 标志位组合非法。
+    Truncated      ///< 数据被截断，不足以构成完整帧。
 };
 
 }  // namespace salias::frame

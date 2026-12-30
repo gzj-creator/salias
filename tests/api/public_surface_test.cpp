@@ -18,14 +18,14 @@ using Many = salias::FixedChannel<salias::FixedTopology::Mpmc, Schema, 8>;
 template <class P>
 concept SendsBytes = requires(P& pub, std::span<const std::byte> bytes,
                               std::span<const std::span<const std::byte>> batch) {
-  { pub.send(bytes) } -> std::same_as<salias::Result<void>>;
-  { pub.send_batch(batch) } -> std::same_as<salias::Result<std::size_t>>;
+    { pub.send(bytes) } -> std::same_as<salias::Result<void>>;
+    { pub.send_batch(batch) } -> std::same_as<salias::Result<std::size_t>>;
 };
 template <class P>
 concept HasOffer = requires(P& pub, std::span<const std::byte> bytes) { pub.offer(bytes); };
 template <class S>
 concept ContextPoll = requires(S& sub) {
-  sub.poll(8u, [](const salias::Message&, void*) noexcept {}, nullptr);
+    sub.poll(8u, [](const salias::Message&, void*) noexcept {}, nullptr);
 };
 template <class S>
 concept ChecksLag = requires(S& sub) { sub.try_recv_checked(); };
@@ -58,7 +58,7 @@ static_assert(!HasResultAlias<LB>);
 
 template <class P, class Value>
 concept CanSend = requires(P& pub, Value value) {
-  { pub.send(value) } -> std::same_as<salias::Result<void>>;
+    { pub.send(value) } -> std::same_as<salias::Result<void>>;
 };
 using Typed = salias::Publisher<salias::Mode::FifoMpsc, Schema>;
 static_assert(CanSend<Typed, std::uint64_t> && CanSend<Fixed::Publisher, std::uint64_t>);
@@ -66,9 +66,9 @@ static_assert(!CanSend<Typed, double> && !CanSend<Fixed::Publisher, double>);
 
 template <class S>
 concept SupportsLatest = requires(S& sub) {
-  sub.lagged_messages();
-  sub.skipped_messages();
-  sub.skip_to_latest();
+    sub.lagged_messages();
+    sub.skipped_messages();
+    sub.skip_to_latest();
 };
 static_assert(!SupportsLatest<Sub> && !SupportsLatest<salias::Subscriber<salias::Mode::FifoMpsc, Schema>>);
 static_assert(SupportsLatest<LS::Subscriber> && SupportsLatest<LM::Subscriber>);

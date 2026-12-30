@@ -18,10 +18,10 @@ namespace salias::ring {
  *  L5 channel 层做差异化处理。零值 Ok 表示成功，便于隐式布尔判断。
  */
 enum class RingError {
-  Ok = 0,           ///< 成功；映射有效且容量合法。
-  NotPowerOfTwo,    ///< 映射长度非 2 的幂，无法用位掩码做环绕索引。
-  TooLarge,         ///< 映射长度超过单段容量上限。
-  ZeroLen           ///< 映射指针为空或长度为零。
+    Ok = 0,           ///< 成功；映射有效且容量合法。
+    NotPowerOfTwo,    ///< 映射长度非 2 的幂，无法用位掩码做环绕索引。
+    TooLarge,         ///< 映射长度超过单段容量上限。
+    ZeroLen           ///< 映射指针为空或长度为零。
 };
 
 }  // namespace salias::ring

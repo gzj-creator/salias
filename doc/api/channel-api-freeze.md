@@ -6,7 +6,7 @@
 
 [冻结记录](channel-api-freeze.json)涵盖 69 个文件，包括核心和公共头、模块接口、清单及
 mcpp 包配置。聚合 SHA-256 为
-`cd66ada966b9c07ecbb6221a9df6b223097324e4656f09f2d951d3af40536500`。
+`50d5cf56ce00441e127802347cd39a7281e32145199c74b48fc3a1bd2489e822`。
 `basis_commit` 记录本次接口改动的起点。
 
 可靠通道控制段为 v18，Latest 为 v2，固定通道为 v3。协议版本独立于业务 schema 版本。

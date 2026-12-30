@@ -25,14 +25,14 @@ namespace salias::ring {
  */
 // 校验双映射并将其转换为持有映射的 ring。
 MagicRing::CreateResult MagicRing::create(platform::Mapping mapping) noexcept {
-  if (mapping.as_ptr() == nullptr || mapping.len() == 0) {
-    return salias::detail::unexpected(RingError::ZeroLen);
-  }
-  if (!std::has_single_bit(mapping.len())) {
-    return salias::detail::unexpected(RingError::NotPowerOfTwo);
-  }
+    if (mapping.as_ptr() == nullptr || mapping.len() == 0) {
+        return salias::detail::unexpected(RingError::ZeroLen);
+    }
+    if (!std::has_single_bit(mapping.len())) {
+        return salias::detail::unexpected(RingError::NotPowerOfTwo);
+    }
 
-  return MagicRing(std::move(mapping));
+    return MagicRing(std::move(mapping));
 }
 
 }  // namespace salias::ring

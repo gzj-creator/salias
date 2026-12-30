@@ -1,5 +1,10 @@
 BasedOnStyle: Google
 Language: Cpp
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+AccessModifierOffset: -4
+NamespaceIndentation: None
 ColumnLimit: 100
 DerivePointerAlignment: false
 PointerAlignment: Left

@@ -30,10 +30,10 @@ namespace salias_demo {
 
 /// @brief 行情快照：固定大小、平凡可复制，可直接按对象表示跨进程传输。
 struct Quote {
-  std::uint64_t symbol;    ///< 标的代码，用于区分不同 producer 的消息流。
-  std::int64_t price;      ///< 最新价。
-  std::uint32_t quantity;  ///< 数量。
-  std::uint32_t sequence;  ///< 每个 producer 内的递增序号，用于验证 lane 内 FIFO。
+    std::uint64_t symbol;    ///< 标的代码，用于区分不同 producer 的消息流。
+    std::int64_t price;      ///< 最新价。
+    std::uint32_t quantity;  ///< 数量。
+    std::uint32_t sequence;  ///< 每个 producer 内的递增序号，用于验证 lane 内 FIFO。
 };
 
 /// @brief 示例 schema：ID 与版本由应用显式维护，连接双方必须完全一致。
@@ -41,12 +41,12 @@ using QuoteSchema = salias::Schema<Quote, 0x53414C4941534651ull, 1>;
 
 /// @brief 生成带 PID 的通道名，避免同一台机器上重复运行示例时名称冲突。
 inline std::string unique_name(std::string_view prefix) {
-  return std::string(prefix) + "-" + std::to_string(::getpid());
+    return std::string(prefix) + "-" + std::to_string(::getpid());
 }
 
 /// @brief 打印固定通道错误；错误码名字复用 `example/common.hpp` 的映射。
 inline void print_error(const char* stage, salias::Error error) {
-  std::cerr << stage << " failed: " << salias_example::error_name(error) << '\n';
+    std::cerr << stage << " failed: " << salias_example::error_name(error) << '\n';
 }
 
 ///
@@ -56,26 +56,26 @@ inline void print_error(const char* stage, salias::Error error) {
 ///
 template <class T>
 T unwrap(salias::Result<T> result, const char* stage) {
-  if (!result) {
-    print_error(stage, result.error());
-    std::exit(1);
-  }
-  return std::move(*result);
+    if (!result) {
+        print_error(stage, result.error());
+        std::exit(1);
+    }
+    return std::move(*result);
 }
 
 /// @brief 检查通道操作是否成功。
 template <class T>
 void check(salias::Result<T> result, const char* stage) {
-  if (!result) {
-    print_error(stage, result.error());
-    std::exit(1);
-  }
+    if (!result) {
+        print_error(stage, result.error());
+        std::exit(1);
+    }
 }
 
 /// @brief 打印一条消息，前缀用于区分 producer 或 consumer。
 inline void print_quote(const char* label, const Quote& quote) {
-  std::cout << label << " symbol=" << quote.symbol << " seq=" << quote.sequence
-            << " price=" << quote.price << " qty=" << quote.quantity << '\n';
+    std::cout << label << " symbol=" << quote.symbol << " seq=" << quote.sequence
+              << " price=" << quote.price << " qty=" << quote.quantity << '\n';
 }
 
 }  // namespace salias_demo

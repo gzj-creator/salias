@@ -21,9 +21,9 @@ namespace salias::platform {
  * 选择非 None 时，映射容量必须按对应大页大小对齐。
  */
 enum class HugePage {
-  None,      ///< 不使用显式大页，采用常规 4 KiB 页。
-  Size2MB,   ///< 使用 2 MiB 显式大页。
-  Size1GB   ///< 使用 1 GiB 显式大页（需内核与硬件支持）。
+    None,      ///< 不使用显式大页，采用常规 4 KiB 页。
+    Size2MB,   ///< 使用 2 MiB 显式大页。
+    Size1GB   ///< 使用 1 GiB 显式大页（需内核与硬件支持）。
 };
 
 /**
@@ -33,9 +33,9 @@ enum class HugePage {
  * 纯数据类型，可安全拷贝与按值传递。
  */
 struct MapOptions {
-  std::size_t size = 0;          ///< 映射逻辑容量（字节），须为 2 的幂且页对齐。
-  HugePage huge = HugePage::None;  ///< 显式大页类型，None 表示使用常规页。
-  int numa_node = -1;            ///< NUMA 绑定节点，-1 表示不绑定（当前实现不支持绑定）。
+    std::size_t size = 0;          ///< 映射逻辑容量（字节），须为 2 的幂且页对齐。
+    HugePage huge = HugePage::None;  ///< 显式大页类型，None 表示使用常规页。
+    int numa_node = -1;            ///< NUMA 绑定节点，-1 表示不绑定（当前实现不支持绑定）。
 };
 
 }  // namespace salias::platform

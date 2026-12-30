@@ -30,7 +30,7 @@
 #endif
 
 int main() {
-  salias::Config config;
-  config.name = "removed-api-contract";
-  return config.name.empty() ? 1 : 0;
+    salias::Config config;
+    config.name = "removed-api-contract";
+    return config.name.empty() ? 1 : 0;
 }
