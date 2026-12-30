@@ -1,5 +1,5 @@
 {
-  "aggregate_sha256": "110b73240e406e35f2cfd898c909ebbf9f7600d8b3a92baf6dd1afcdf88beb6a",
+  "aggregate_sha256": "cd66ada966b9c07ecbb6221a9df6b223097324e4656f09f2d951d3af40536500",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
@@ -7,7 +7,7 @@
     "extras": 0,
     "removed": 36
   },
-  "basis_commit": "1a0003c190c3972c7e4f8f52ed55030395d51598",
+  "basis_commit": "6ed43b3cb402d3ef98d2029bd2475cb5d3f05620",
   "files": [
     {
       "path": "build.mcpp",
@@ -51,7 +51,7 @@
     },
     {
       "path": "include/salias/detail/common/expected.hpp",
-      "sha256": "0c8c96e6be2d6e119012e1eaa9f2960bb0ca55598c80e65ed7723b140fa30503"
+      "sha256": "83b383803bcdd916b1aa7571cd5e2a4d1e8f9251e565e46fcc6b9a5d34be13b4"
     },
     {
       "path": "include/salias/detail/common/poll_buffer.hpp",
@@ -63,7 +63,7 @@
     },
     {
       "path": "include/salias/detail/common/ring_layout.hpp",
-      "sha256": "fcf687b8f36fd3b42aaca698e1edc4422225d619b5f9d2fea3a7bb4e4a176759"
+      "sha256": "b02853ee0393ea2fb99823b38f71ba0b0e0446ecdf016a5614f0c2b77edf46c1"
     },
     {
       "path": "include/salias/detail/ipc/fast_mpmc_ring.hpp",
@@ -207,11 +207,11 @@
     },
     {
       "path": "src/common/wait/cpu_relax.hpp",
-      "sha256": "614c2b132a841bca42e6afdc378a8af6ec7f585c9159d20b6939cd142be44e99"
+      "sha256": "23e56c493893d669a0d0e7336cb170ea37af4e1f930b1eafeab45da6b966fa76"
     },
     {
       "path": "src/common/wait/futex_wait.hpp",
-      "sha256": "8f1e234ec61e55f6b3d0f9ab0913471645ba62697d1bb4d0cb395b9d3d0bd247"
+      "sha256": "60889c95264279f326255328fcc54a1672078b33222d1d71091101772d8ffeae"
     },
     {
       "path": "src/common/wait/spin_pause.hpp",
@@ -279,11 +279,11 @@
     },
     {
       "path": "src/udp/udp_spmc_engine.hpp",
-      "sha256": "fd8b47fe26312549b0c1abafccad70363c66b0e0867835d4fc0199f99314b8de"
+      "sha256": "8ba10a0c96a3a8b37aad0d8f1fcafc9f3a124c9acfdd7476cc15e7cc45c8fb1b"
     },
     {
       "path": "src/udp/udp_spsc_engine.hpp",
-      "sha256": "20e25b4489624880a9f01bc702e4179739d22ac0e48926d7bfc05b4abfadc19c"
+      "sha256": "ff41d5f99fbde157e427e1fd7461e1abe796d2a8035ecf5798b7ccff412655e0"
     }
   ],
   "freeze_date": "2026-12-30",

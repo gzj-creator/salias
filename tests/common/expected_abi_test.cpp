@@ -115,4 +115,66 @@ TEST(ExpectedAbiTest, MoveOnlyAndStdUnexpectedInterop) {
   EXPECT_EQ(moved.error(), salias::Error::BadConfig);
 }
 
+struct MoveOnlyTrivial {
+  int value = 0;
+  MoveOnlyTrivial() = default;
+  explicit MoveOnlyTrivial(int v) noexcept : value(v) {}
+  MoveOnlyTrivial(const MoveOnlyTrivial&) = delete;
+  MoveOnlyTrivial& operator=(const MoveOnlyTrivial&) = delete;
+  MoveOnlyTrivial(MoveOnlyTrivial&&) noexcept = default;
+  MoveOnlyTrivial& operator=(MoveOnlyTrivial&&) noexcept = default;
+  ~MoveOnlyTrivial() = default;
+};
+
+struct CustomCopyTrivialMove {
+  int value = 0;
+  bool copied = false;
+  CustomCopyTrivialMove() = default;
+  explicit CustomCopyTrivialMove(int v) noexcept : value(v) {}
+  CustomCopyTrivialMove(const CustomCopyTrivialMove& other) noexcept
+      : value(other.value), copied(true) {}
+  CustomCopyTrivialMove& operator=(const CustomCopyTrivialMove& other) noexcept {
+    value = other.value;
+    copied = true;
+    return *this;
+  }
+  CustomCopyTrivialMove(CustomCopyTrivialMove&&) noexcept = default;
+  CustomCopyTrivialMove& operator=(CustomCopyTrivialMove&&) noexcept = default;
+  ~CustomCopyTrivialMove() = default;
+};
+
+TEST(ExpectedAbiTest, TriviallyMovableNonTriviallyCopyableTypesPreserveMoveSemantics) {
+  using MoveOnlyVal = salias::detail::Expected<MoveOnlyTrivial, salias::Error>;
+  using MoveOnlyVoidErr = salias::detail::Expected<void, MoveOnlyTrivial>;
+  using CustomCopyVal = salias::detail::Expected<CustomCopyTrivialMove, salias::Error>;
+
+  static_assert(std::is_trivially_move_constructible_v<MoveOnlyVal>);
+  static_assert(std::is_trivially_move_assignable_v<MoveOnlyVal>);
+  static_assert(!std::is_copy_constructible_v<MoveOnlyVal>);
+  static_assert(std::is_trivially_move_constructible_v<MoveOnlyVoidErr>);
+  static_assert(std::is_trivially_move_assignable_v<MoveOnlyVoidErr>);
+  static_assert(std::is_trivially_move_constructible_v<CustomCopyVal>);
+  static_assert(std::is_trivially_move_assignable_v<CustomCopyVal>);
+
+  MoveOnlyVal a(MoveOnlyTrivial{77});
+  MoveOnlyVal b(std::move(a));
+  ASSERT_TRUE(b);
+  EXPECT_EQ(b->value, 77);
+  MoveOnlyVal c = salias::unexpected(salias::Error::NotFound);
+  c = std::move(b);
+  ASSERT_TRUE(c);
+  EXPECT_EQ(c->value, 77);
+
+  MoveOnlyVoidErr e1(salias::unexpected(MoveOnlyTrivial{88}));
+  MoveOnlyVoidErr e2(std::move(e1));
+  ASSERT_FALSE(e2);
+  EXPECT_EQ(e2.error().value, 88);
+
+  CustomCopyVal cc1(CustomCopyTrivialMove{12});
+  CustomCopyVal cc2(std::move(cc1));
+  ASSERT_TRUE(cc2);
+  EXPECT_EQ(cc2->value, 12);
+  EXPECT_FALSE(cc2->copied);
+}
+
 }  // namespace

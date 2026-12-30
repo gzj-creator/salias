@@ -164,6 +164,14 @@ struct RecvBatchArena {
   std::vector<IncomingDatagram> grams;
 };
 
+inline Error decode_reset_error(std::uint32_t code) noexcept {
+  if (code == 0 || code == 10 || code == 11 ||
+      code > static_cast<std::uint32_t>(Error::RecoveryRequired)) {
+    return Error::SessionLost;
+  }
+  return static_cast<Error>(code);
+}
+
 inline bool verify_incoming_crc(const SludHeader& hdr, const std::byte* raw,
                                 std::size_t total_size, bool require_crc) noexcept {
   const bool has_crc = (hdr.flags & kFlagCrc32c) != 0;
@@ -283,7 +291,7 @@ class UdpTxDataPlane {
     if (cur_err != Error::Ok) return salias::unexpected(cur_err);
     auto result = drive(flush_data, poll);
     // 批量发送可在完整前缀之后失败，先推进该前缀，再报告错误。重传也走同一个 socket。
-    if (sock_.send_errno()) set_sticky_error(Error::PlatformFail);
+    if (sticky_error() == Error::Ok && sock_.send_errno()) set_sticky_error(Error::PlatformFail);
     const Error after_err = sticky_error();
     if (after_err != Error::Ok) {
       if (active_consumer_counter_) active_consumer_counter_->store(0, std::memory_order_relaxed);
@@ -293,6 +301,8 @@ class UdpTxDataPlane {
   }
 
   Result<void> wait_ready(std::chrono::milliseconds timeout) noexcept {
+    const Error cur_err = sticky_error();
+    if (cur_err != Error::Ok) return salias::unexpected(cur_err);
     const std::uint64_t start = now_monotonic_ns();
     const auto limit_ns = timeout_ns(timeout);
     send_initial_hello();
@@ -834,8 +844,13 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
     }
     if (!ready || sent > acked) {
       const std::uint64_t now_ns = now_monotonic_ns();
-      const std::uint64_t target =
-          last_tx_ns_ + (ready ? rtt_.pto_ns() : rtt_.handshake_retry_ns());
+      std::uint64_t target = std::numeric_limits<std::uint64_t>::max();
+      if (!ready) {
+        target = std::min(target, last_hello_ns_ + rtt_.handshake_retry_ns());
+      }
+      if (sent > acked) {
+        target = std::min(target, last_tx_ns_ + rtt_.pto_ns());
+      }
       if (now_ns >= target) return std::chrono::nanoseconds::zero();
       return std::chrono::nanoseconds(target - now_ns);
     }
@@ -845,7 +860,9 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
   void process_control_datagram(const SludHeader& hdr, const IncomingDatagram& d,
                                 std::uint64_t now_ns) noexcept override {
     if (admission_.strict() && hdr.session_epoch != session_epoch_) return;
-    if (sink_.primary_target().valid_port() && d.sender != sink_.primary_target()) return;
+    // 已连接的 UDP 由内核过滤实际对端，通配目标的回包源地址会是具体的本机地址。
+    if (!sock_.is_connected() && sink_.primary_target().valid_port() &&
+        d.sender != sink_.primary_target()) return;
     const PacketKind kind = unpack_kind(hdr.ver_kind);
     const bool require_crc = cfg_.enable_crc32c && kind != PacketKind::Ready;
     if (!verify_incoming_crc(hdr, d.buffer, d.size, require_crc)) return;
@@ -854,9 +871,7 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
       if (hdr.session_epoch == 0 || hdr.session_epoch == session_epoch_) {
         ResetBody rb{};
         std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
-        Error err = static_cast<Error>(rb.error_code);
-        if (err == Error::Ok) err = Error::SessionLost;
-        set_sticky_error(err);
+        set_sticky_error(decode_reset_error(rb.error_code));
       }
       return;
     }
@@ -1375,7 +1390,11 @@ class UdpStreamRxCore {
       }
       const auto& hb = hello.base;
       const auto required = hello.required_frame_bytes;
+      const std::uint64_t max_safe_stream_pos =
+          std::numeric_limits<std::uint64_t>::max() - window_capacity_units_ -
+          kMaxSludDatagramBytes;
       if (peer_crc != cfg_.enable_crc32c || hdr.session_epoch == 0 ||
+          hdr.stream_pos > max_safe_stream_pos ||
           (!is_fixed_ && hdr.stream_pos % detail::udp::kVarFrameAlign != 0) ||
           (is_fixed_ && !data_bytes(hb.mtu_bytes, peer_crc, schema_.payload_size)) ||
           bool(hdr.flags & kFlagFixedSlots) != is_fixed_ || hb.ring_capacity == 0 ||
@@ -1429,6 +1448,10 @@ class UdpStreamRxCore {
       std::uint64_t consumed = 0, contiguous = 0;
       read_lane_cursors(lane_idx, consumed, contiguous);
       if (gb.new_stream_pos <= contiguous) return;
+      const std::uint64_t max_safe_stream_pos =
+          std::numeric_limits<std::uint64_t>::max() - window_capacity_units_ -
+          kMaxSludDatagramBytes;
+      if (gb.new_stream_pos > max_safe_stream_pos) return;
       bool gap_ok = false;
       if (!is_fixed_) {
         if (gb.new_stream_pos % detail::udp::kVarFrameAlign) return;

@@ -48,7 +48,8 @@ std::uint64_t committed_tail(std::byte* storage, std::uint64_t consumed) noexcep
 }
 
 inline bool storage_aligned(std::span<std::byte> storage) noexcept {
-  return reinterpret_cast<std::uintptr_t>(storage.data()) % kCacheLine == 0;
+  return storage.data() != nullptr &&
+         reinterpret_cast<std::uintptr_t>(storage.data()) % kCacheLine == 0;
 }
 
 }  // namespace salias::ring::fast_ring_detail

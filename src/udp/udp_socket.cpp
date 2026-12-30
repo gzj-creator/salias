@@ -441,12 +441,15 @@ Result<UdpSocket> UdpSocket::open_multicast_rx_tuned(const EndpointAddress& loca
 
   EndpointAddress bind_cfg = local_bind;
   if (bind_cfg.port == 0) bind_cfg.port = multicast_group.port;
-  // 组播接收需绑定 INADDR_ANY（或组播地址）才能在跨平台收到组播报文
-  if (bind_cfg.address.empty() || bind_cfg.address == "127.0.0.1") {
+  if (bind_cfg.address.empty()) {
     bind_cfg.address = "0.0.0.0";
   }
   auto bind_ep = parse_ipv4_endpoint(bind_cfg, /*allow_zero_port=*/false);
   if (!bind_ep) return salias::unexpected(bind_ep.error());
+  // 组播接收需绑定 INADDR_ANY（或组播地址）才能在跨平台收到组播报文；非组播单播地址改绑 INADDR_ANY。
+  if (bind_ep->addr.sin_addr.s_addr != htonl(INADDR_ANY) && !is_multicast_ipv4(*bind_ep)) {
+    bind_ep->addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  }
 
   auto fd = create_nonblocking_udp_fd(/*reuse_addr=*/true, /*reuse_port=*/true, &tune);
   if (!fd) return salias::unexpected(fd.error());
@@ -740,8 +743,8 @@ Result<std::size_t> UdpSocket::send_fanout_batch(std::span<const OutgoingIov> pa
   if (send_errno_) return salias::unexpected(Error::PlatformFail);
   if (packets.empty() || peers.empty()) return std::size_t{0};
 
-  const std::size_t num_peers = peers.size();
 #if defined(__linux__)
+  const std::size_t num_peers = peers.size();
   if (send_messages_.size() < std::max(max_send_vlen_, num_peers)) {
     try {
       ensure_send_capacity(std::max(max_send_vlen_, num_peers));

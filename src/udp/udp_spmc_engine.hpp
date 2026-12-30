@@ -88,6 +88,7 @@ class RemoteConsumerTable {
         window_cap_[i] = kInactiveCursor;
         stall_since_ns_[i] = 0;
         handshake_ready_[i] = false;
+        required_endpoints_[pre_registered_count_] = ep;
         ++active_count_;
         ++pre_registered_count_;
         return;
@@ -97,7 +98,7 @@ class RemoteConsumerTable {
 
   bool required_endpoint(const Ipv4Endpoint& ep) const noexcept {
     for (std::size_t i = 0; i < pre_registered_count_; ++i) {
-      if (endpoints_[i] == ep) return true;
+      if (required_endpoints_[i] == ep) return true;
     }
     return false;
   }
@@ -128,7 +129,7 @@ class RemoteConsumerTable {
       }
       if (tokens_[i] && tokens_[i] != token) {
         // 组播允许多个 token 共用一个端口。静态单播换 token 代表接收者重启。
-        if (!shared_endpoint_ || i < pre_registered_count_) {
+        if (!shared_endpoint_ || required_endpoint(ep)) {
           return ready ? UpsertStatus::IdentityChanged : UpsertStatus::Unknown;
         }
         continue;
@@ -225,6 +226,8 @@ class RemoteConsumerTable {
           // 延迟报文的拒绝记录与活动槽分开，循环保留最近 64 次驱逐。
           evicted_[next_eviction_++ % kMaxRemoteConsumers] = {endpoints_[i], tokens_[i]};
           state_[i] = State::Free;
+          tokens_[i] = 0;
+          endpoints_[i] = {};
           consumed_[i] = kInactiveCursor;
           window_cap_[i] = kInactiveCursor;
           stall_since_ns_[i] = 0;
@@ -258,6 +261,7 @@ class RemoteConsumerTable {
   alignas(64) std::array<std::uint64_t, kMaxRemoteConsumers> stall_since_ns_{};
   std::array<std::uint32_t, kMaxRemoteConsumers> tokens_{};
   std::array<Ipv4Endpoint, kMaxRemoteConsumers> endpoints_{};
+  std::array<Ipv4Endpoint, kMaxRemoteConsumers> required_endpoints_{};
   std::array<State, kMaxRemoteConsumers> state_{};
   std::array<EvictedPeer, kMaxRemoteConsumers> evicted_{};
   std::size_t next_eviction_ = 0;
@@ -450,17 +454,15 @@ class UdpSpmcTxCore : public UdpTxDataPlane {
         const bool admitted =
             consumers_.admitted_window(rb.target_subscriber_token, d.sender) != 0;
         const bool required = !open_group && consumers_.required_endpoint(d.sender);
+        const Error reason = decode_reset_error(rb.error_code);
         if (!admitted && !required) {
-          admission_.timeout_error =
-              rb.error_code ? static_cast<Error>(rb.error_code) : Error::BadConfig;
+          admission_.timeout_error = rb.error_code ? reason : Error::BadConfig;
           if (rb.target_subscriber_token != 0) {
             consumers_.record_eviction(rb.target_subscriber_token, d.sender);
           }
           return;
         }
-        Error err = static_cast<Error>(rb.error_code);
-        if (err == Error::Ok) err = Error::SessionLost;
-        set_sticky_error(err);
+        set_sticky_error(reason);
       }
       return;
     }

@@ -1888,7 +1888,8 @@ void check_creator_restart(Open open) {
   command.signal_byte();
   ASSERT_TRUE(status.wait_byte());
   ASSERT_EQ(::kill(pid, SIGKILL), 0);
-  ASSERT_TRUE(WIFSIGNALED(wait_child_status(pid)));
+  const int child_status = wait_child_status(pid);
+  ASSERT_TRUE(WIFSIGNALED(child_status));
   EXPECT_TRUE(reader.alive());
   EXPECT_TRUE(sub.alive());
   EXPECT_TRUE(Channel::connect(name));

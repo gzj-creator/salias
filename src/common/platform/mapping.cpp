@@ -196,15 +196,21 @@ int create_memfd(HugePage huge) noexcept {
   }
 
   char path[] = "/tmp/salias-ring-XXXXXX";
+#if defined(__APPLE__)
+  const int fd = ::mkostemp(path, O_CLOEXEC);
+#else
   const int fd = ::mkstemp(path);
+#endif
   if (fd < 0) {
     return -1;
   }
   static_cast<void>(::unlink(path));
+#if !defined(__APPLE__)
   const int descriptor_flags = ::fcntl(fd, F_GETFD);
   if (descriptor_flags >= 0) {
     static_cast<void>(::fcntl(fd, F_SETFD, descriptor_flags | FD_CLOEXEC));
   }
+#endif
   return fd;
 #endif
 }

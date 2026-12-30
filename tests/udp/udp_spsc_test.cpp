@@ -80,6 +80,27 @@ TEST(UdpSpscChannelTest, WildcardSenderAdvertisesSelectedRoute) {
   EXPECT_EQ(pub.local_endpoint(), advertised);
 }
 
+TEST(UdpSpscChannelTest, WildcardReceiverEndpointAcceptsLoopbackReply) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 1067, .local = {"0.0.0.0", 0}, .mtu_bytes = 512};
+  auto rx = Raw::create(cfg).value();
+  auto sub = rx.subscriber().value();
+  cfg.peer = rx.local_endpoint();
+  cfg.local = {"127.0.0.1", 0};
+  auto pub = Raw::connect(cfg).value().publisher().value();
+  ASSERT_TRUE(sub.wait_ready(1s));
+  ASSERT_TRUE(pub.wait_ready(1s));
+  ASSERT_TRUE(pub.send(42));
+  const auto deadline = std::chrono::steady_clock::now() + 1s;
+  std::optional<int> received;
+  while (!received && std::chrono::steady_clock::now() < deadline) {
+    ASSERT_TRUE(pub.progress());
+    received = sub.try_recv_copy<int>().value();
+  }
+  EXPECT_EQ(received, 42);
+}
+
 TEST(UdpSpscChannelTest, ReopeningFixedSubscriberEndsPreviousSession) {
   using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 8, 1, 1,
                                      salias::Transport::Udp>;

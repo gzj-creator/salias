@@ -162,7 +162,7 @@ void bench_spsc_ping_pong_latency(std::size_t samples) {
         one_way_us.size() - 1u, static_cast<std::size_t>(p * static_cast<double>(one_way_us.size())))];
   };
   std::cout << std::fixed << std::setprecision(2)
-            << "SPSC FixedChannel Ping-Pong One-Way Latency (us): P50=" << pct(0.50)
+            << "SPSC FixedChannel Ping-Pong RTT/2 (us): P50=" << pct(0.50)
             << " P99=" << pct(0.99) << " P99.9=" << pct(0.999) << "\n";
 }
 

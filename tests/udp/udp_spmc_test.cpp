@@ -5,6 +5,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -272,6 +273,11 @@ TEST(UdpSpmcTest, ReservedPeerRetriesHandshakeAndSurvivesDelayedReadyAndNak) {
   core.send_initial_hello();
   RecvBatchArena arena(512);
   auto packets = arena.prepare();
+  auto wait_readable = [](int fd) {
+    pollfd pfd{.fd = fd, .events = POLLIN, .revents = 0};
+    (void)::poll(&pfd, 1, 200);
+  };
+  wait_readable(remote.native_handle());
   ASSERT_EQ(remote.recv_batch(packets).value(), 1u);
   SludHeader hello{};
   std::memcpy(&hello, packets[0].buffer, sizeof(hello));
@@ -286,9 +292,11 @@ TEST(UdpSpmcTest, ReservedPeerRetriesHandshakeAndSurvivesDelayedReadyAndNak) {
     OutgoingDatagram out{.peer = &target};
     fill_outgoing_iov(out, pkt);
     ASSERT_TRUE(remote.send_one(out).value());
+    wait_readable(core.native_handle());
     ASSERT_TRUE(core.step(false));
   };
   auto check_replies = [&](bool expect_hello) {
+    if (expect_hello) wait_readable(remote.native_handle());
     const auto n = remote.recv_batch(packets).value();
     bool saw_hello = false;
     for (std::size_t i = 0; i < n; ++i) {
@@ -304,6 +312,7 @@ TEST(UdpSpmcTest, ReservedPeerRetriesHandshakeAndSurvivesDelayedReadyAndNak) {
   ASSERT_TRUE(ring.try_push(std::array<std::byte, 8>{}));
   ASSERT_TRUE(core.step(true));
   ASSERT_EQ(ring.sent_cursor(), 16u);
+  wait_readable(remote.native_handle());
   ASSERT_GT(remote.recv_batch(packets).value(), 0u);
   send_control(PacketKind::Nak, NakBody{.token_and_flags = kNakFlagNeedHello | 42u});
   check_replies(true);
@@ -1495,6 +1504,55 @@ TEST(UdpSpmcTest, MultiUnicastSharedIovBatchesLargeFanoutAndTargetedBatchRetrans
   EXPECT_GT(lossy_proxy.dropped_packets(), 0u);
   EXPECT_GT(lossy_proxy.retransmit_packets(), 0u);
   EXPECT_EQ(healthy_proxy.retransmit_packets(), 0u);
+}
+
+TEST(UdpRingsUnitTest, RequiredEndpointDoesNotAliasDynamicPeerReusingEvictedSlot) {
+  using namespace salias::udp;
+  using Status = RemoteConsumerTable::UpsertStatus;
+  RemoteConsumerTable table(3);
+  const auto ep_a = parse_ipv4_endpoint({"127.0.0.1", 9101}).value();
+  const auto ep_b = parse_ipv4_endpoint({"127.0.0.1", 9102}).value();
+  const auto ep_c = parse_ipv4_endpoint({"127.0.0.1", 9103}).value();
+  table.pre_register_peer(ep_a);
+  table.pre_register_peer(ep_b);
+  ASSERT_TRUE(table.required_endpoint(ep_a));
+  ASSERT_TRUE(table.required_endpoint(ep_b));
+  ASSERT_FALSE(table.required_endpoint(ep_c));
+
+  // Connect B, keep A stalled and evict A (slot 0 becomes Free).
+  ASSERT_EQ(table.upsert(20, ep_b, 16, 4096, 16, 1), Status::Ok);
+  ASSERT_EQ(table.evict_slow_consumers(1, 16, 2, {}), 0u);
+  ASSERT_EQ(table.evict_slow_consumers(5, 16, 2, {}), 1u);
+
+  // Dynamic peer C reuses slot 0; it must NOT become a required_endpoint.
+  ASSERT_EQ(table.upsert(30, ep_c, 16, 4096, 16, 6), Status::Added);
+  EXPECT_FALSE(table.required_endpoint(ep_c));
+  EXPECT_TRUE(table.required_endpoint(ep_a));
+  EXPECT_TRUE(table.required_endpoint(ep_b));
+}
+
+TEST(UdpSpmcTest, RejectsUnicastWithMultipleConsumers) {
+  using Raw = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spmc, Tick24Schema, 64, 1, 2,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 3091, .num_consumers = 2, .fanout = salias::UdpFanout::Unicast};
+  auto var_res = Raw::connect(cfg);
+  ASSERT_FALSE(var_res);
+  EXPECT_EQ(var_res.error(), salias::Error::BadConfig);
+  auto fixed_res = Fixed::connect(cfg);
+  ASSERT_FALSE(fixed_res);
+  EXPECT_EQ(fixed_res.error(), salias::Error::BadConfig);
+}
+
+TEST(UdpSpmcTest, MovedFromUdpSubscriberExpiredMessagesIsSafe) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig cfg{.channel_id = 3092};
+  auto sub1 = Raw::create(cfg).value().subscriber().value();
+  auto sub2 = std::move(sub1);
+  sub2 = {};
+  EXPECT_EQ(sub1.expired_messages(), 0u);
 }
 
 }  // namespace

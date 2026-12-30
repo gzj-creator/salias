@@ -197,6 +197,10 @@ class Expected {
         noexcept(std::is_nothrow_constructible_v<E, Args...>)
         : err_(std::forward<Args>(args)...) {}
 
+    constexpr Storage(const Storage&) = default;
+    constexpr Storage(Storage&&) = default;
+    constexpr Storage& operator=(const Storage&) = default;
+    constexpr Storage& operator=(Storage&&) = default;
     constexpr ~Storage() requires kTrivialDtor = default;
     constexpr ~Storage() noexcept {}
   };
@@ -551,6 +555,10 @@ class Expected<void, E> {
         noexcept(std::is_nothrow_constructible_v<E, Args...>)
         : err_(std::forward<Args>(args)...) {}
 
+    constexpr Storage(const Storage&) = default;
+    constexpr Storage(Storage&&) = default;
+    constexpr Storage& operator=(const Storage&) = default;
+    constexpr Storage& operator=(Storage&&) = default;
     constexpr ~Storage() requires kTrivialDtor = default;
     constexpr ~Storage() noexcept {}
   };

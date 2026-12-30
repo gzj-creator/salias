@@ -343,4 +343,80 @@ TEST(FastMpmcRingTest, CrossProcessTwoProducersDeliverAllMessagesToEveryConsumer
   EXPECT_EQ(::munmap(mapping, Mpmc::required_storage_size()), 0);
 }
 
+TEST(FastRingReattachTest, MpscAndMpmcConsumersResumeFromPersistedCursors) {
+  // FastMpscRing: consume > capacity messages, reattach consumer, continue seamlessly.
+  {
+    Storage<Mpsc> storage;
+    auto ring = Mpsc::create(storage.bytes);
+    ASSERT_TRUE(ring);
+    auto p0 = ring->producer(0).value();
+    auto p1 = ring->producer(1).value();
+    {
+      auto c = ring->consumer();
+      for (std::uint64_t seq = 0; seq < 6; ++seq) {
+        ASSERT_TRUE(p0.try_push(pattern(0, seq)));
+        ASSERT_TRUE(p1.try_push(pattern(1, seq)));
+        for (int k = 0; k < 2; ++k) {
+          std::array<std::byte, 64> out{};
+          ASSERT_TRUE(c.try_pop(out));
+        }
+      }
+    }
+    auto attached = Mpsc::attach(storage.bytes);
+    ASSERT_TRUE(attached);
+    auto c2 = attached->consumer();
+    EXPECT_EQ(c2.try_read().error(), Error::Empty);
+    ASSERT_TRUE(p0.try_push(pattern(0, 6)));
+    ASSERT_TRUE(p1.try_push(pattern(1, 6)));
+    std::array<bool, 2> seen{false, false};
+    for (int k = 0; k < 2; ++k) {
+      std::array<std::byte, 64> out{};
+      ASSERT_TRUE(c2.try_pop(out));
+      const auto [prod, seq] = decode(out);
+      ASSERT_LT(prod, 2u);
+      EXPECT_EQ(seq, 6u);
+      seen[prod] = true;
+    }
+    EXPECT_TRUE(seen[0] && seen[1]);
+  }
+
+  // FastMpmcRing: consume messages on both consumers, reattach consumer 1, verify no replay/stall.
+  {
+    Storage<Mpmc> storage;
+    auto ring = Mpmc::create(storage.bytes);
+    ASSERT_TRUE(ring);
+    auto p0 = ring->producer(0).value();
+    auto p1 = ring->producer(1).value();
+    auto c0 = ring->consumer(0).value();
+    {
+      auto c1 = ring->consumer(1).value();
+      for (std::uint64_t seq = 0; seq < 6; ++seq) {
+        ASSERT_TRUE(p0.try_push(pattern(0, seq)));
+        ASSERT_TRUE(p1.try_push(pattern(1, seq)));
+        for (int k = 0; k < 2; ++k) {
+          std::array<std::byte, 64> out{};
+          ASSERT_TRUE(c0.try_pop(out));
+          ASSERT_TRUE(c1.try_pop(out));
+        }
+      }
+    }
+    auto attached = Mpmc::attach(storage.bytes);
+    ASSERT_TRUE(attached);
+    auto c1_reattached = attached->consumer(1).value();
+    EXPECT_EQ(c1_reattached.try_read().error(), Error::Empty);
+    ASSERT_TRUE(p0.try_push(pattern(0, 6)));
+    ASSERT_TRUE(p1.try_push(pattern(1, 6)));
+    std::array<bool, 2> seen{false, false};
+    for (int k = 0; k < 2; ++k) {
+      std::array<std::byte, 64> out{};
+      ASSERT_TRUE(c1_reattached.try_pop(out));
+      const auto [prod, seq] = decode(out);
+      ASSERT_LT(prod, 2u);
+      EXPECT_EQ(seq, 6u);
+      seen[prod] = true;
+    }
+    EXPECT_TRUE(seen[0] && seen[1]);
+  }
+}
+
 }  // namespace

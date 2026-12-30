@@ -86,8 +86,14 @@ TEST(MappingTest, SharedMappingRejectsShortBackingFileAndPreservesCallerFd) {
   auto unknown = Mapping::map_shared_fd(fd, invalid);
   ASSERT_FALSE(unknown);
   EXPECT_EQ(unknown.error(), PlatformError::InvalidSize);
+  const int probe = ::open("/dev/null", O_RDONLY);
+  ASSERT_GE(probe, 0);
+  ASSERT_EQ(::close(probe), 0);
   auto full = Mapping::map_shared_fd(fd, MapOptions{.size = size});
   ASSERT_TRUE(full);
+  const int fd_flags = ::fcntl(probe, F_GETFD);
+  ASSERT_GE(fd_flags, 0);
+  EXPECT_NE(fd_flags & FD_CLOEXEC, 0);
   full->as_ptr()[size - 1] = std::byte{0x5A};
   EXPECT_EQ(full->as_ptr()[2 * size - 1], std::byte{0x5A});
 }

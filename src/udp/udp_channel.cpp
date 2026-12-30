@@ -71,6 +71,7 @@ Result<void> validate_common_udp_config(const UdpConfig& cfg, bool is_single_pro
   constexpr auto max_peers = salias::udp::RemoteConsumerTable::kMaxRemoteConsumers;
   if (cfg.num_consumers > max_peers || cfg.unicast_peers.size() > cfg.num_consumers ||
       (!cfg.unicast_peers.empty() && cfg.fanout != UdpFanout::MultiUnicast) ||
+      (cfg.fanout == UdpFanout::Unicast && cfg.num_consumers > 1) ||
       cfg.slow_consumer_timeout.count() < 0 || cfg.nak_delay.count() < 0 ||
       cfg.tuning.initial_rtt.count() < 0 || cfg.tuning.min_pto.count() < 0 ||
       cfg.tuning.multicast_discovery_interval.count() < 0) {

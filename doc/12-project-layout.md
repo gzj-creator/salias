@@ -10,7 +10,7 @@
 | [src/common](../src/common) | 跨传输复用的平台映射、双映射 `MagicRing`、帧编解码、单调时钟与等待原语 |
 | [src/ipc](../src/ipc) | 纯本机共享内存（SHM）可靠变长通道、定长槽通道与最新快照通道实现 |
 | [src/udp](../src/udp) | 纯跨机 UDP Socket、SLUD v2 线速协议栈与四拓扑专用引擎实现 |
-| [src/both](../src/both) | `Transport::Both` 零拷贝 SHM <-> UDP 双向桥接引擎与三种驱动器外壳 |
+| [src/both](../src/both) | `Transport::Both` 后台线程与等待策略。SHM 和 UDP 间的搬运逻辑见[桥接引擎](../include/salias/detail/both/udp_bridge.hpp) |
 | [tests](../tests) | 按 `api / common / ipc / udp / both` 对称组织的单元与契约测试 |
 | [bench](../bench) | 按 `ipc / udp / both` 组织的吞吐与尾延迟基准程序 |
 | [example](../example) | 按 `ipc / udp / both` 组织的单进程、多进程与跨机通信示例 |

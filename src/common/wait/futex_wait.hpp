@@ -172,7 +172,7 @@ class AdaptiveFutex {
   static FutexWaitResult waitv(
       std::span<const FutexWaitToken> tokens,
       std::chrono::milliseconds timeout = std::chrono::milliseconds{1}) noexcept {
-#if defined(__linux__) && defined(SYS_futex_waitv)
+#if defined(__linux__) && defined(SYS_futex_waitv) && defined(FUTEX_32)
     // Linux limits this vector to 128 entries.  The caller supplies one token per stream; skip
     // malformed and duplicate addresses without changing the caller's token storage.
     struct futex_waitv waiters[128]{};
@@ -188,6 +188,9 @@ class AdaptiveFutex {
       bool duplicate = false;
       for (std::uint32_t i = 0; i < count; ++i) {
         if (waiters[i].uaddr == address) {
+          if (waiters[i].val != token.expected) {
+            return FutexWaitResult::Woken;
+          }
           duplicate = true;
           break;
         }
