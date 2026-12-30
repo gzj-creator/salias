@@ -195,77 +195,85 @@ FixedSharedSegment::~FixedSharedSegment() = default;
 
 Result<FixedSharedSegment> FixedSharedSegment::open(
     std::string_view name, std::optional<HugePage> create, SchemaDescriptor schema,
-    FixedLayout layout, ShmBridgeSlot slot, ShmOptions options, bool open_existing) {
-  if (!shm_detail::valid_name(name) || !shm_detail::valid_shm_options(options) ||
-      !valid_layout(layout) || !valid_schema(schema, layout) || !valid_bridge_slot(slot)) {
-    return salias::detail::unexpected(Error::BadConfig);
-  }
-
-  auto segment = create ? shm_detail::NamedSegment::create(name, fixed_layout(), options, *create,
-                                                          1, false, open_existing)
-                        : shm_detail::NamedSegment::connect(name, fixed_layout());
-  if (!segment) return salias::detail::unexpected(segment.error());
-
-  auto state = std::make_shared<State>();
-  state->segment = std::move(*segment);
-  auto& control = *state->control();
-  const auto& identity = state->segment->identity();
-  const auto huge = identity.huge();
-  if (!huge) return salias::detail::unexpected(Error::VersionMismatch);
-  const auto size = mapping_size(layout, *huge, identity.persistent());
-  if (!size || size > static_cast<std::size_t>(std::numeric_limits<off_t>::max())) {
-    return salias::detail::unexpected(Error::BadConfig);
-  }
-
-  const bool initialize = state->segment->newly_created();
-  if (initialize) {
-    control.reserved = static_cast<std::uint32_t>(slot);
-    control.flags = identity.flags;
-    control.schema_id = schema.schema_id;
-    control.schema_version = schema.version;
-    control.payload_size = schema.payload_size;
-    control.ring_storage_size = layout.ring_storage_size;
-    control.capacity_slots = layout.capacity_slots;
-    control.producer_count = layout.producer_count;
-    control.consumer_count = layout.consumer_count;
-    control.ring_mapping_size = size;
-    control.topology = layout.topology;
-  } else {
-    const auto error = check_layout(control, schema, layout);
-    if (error != Error::Ok) return salias::detail::unexpected(error);
-    if (create && control.reserved != static_cast<std::uint32_t>(slot)) {
+    FixedLayout layout, ShmBridgeSlot slot, ShmOptions options, bool open_existing) noexcept {
+  try {
+    if (!shm_detail::valid_name(name) || !shm_detail::valid_shm_options(options) ||
+        !valid_layout(layout) || !valid_schema(schema, layout) || !valid_bridge_slot(slot)) {
       return salias::detail::unexpected(Error::BadConfig);
     }
-    if (control.flags != identity.flags || control.ring_mapping_size != size) {
-      return salias::detail::unexpected(Error::VersionMismatch);
-    }
-  }
 
-  auto fd = initialize ? state->segment->create_data_fd(0, size)
-                       : state->segment->open_data_fd(0, size);
-  if (!fd) return salias::detail::unexpected(fd.error());
-  state->ring = map_region(*fd, size);
-  shm_detail::close_if_open(*fd);
-  if (!state->ring) return salias::detail::unexpected(Error::PlatformFail);
-  state->ring_mapping_size = size;
-  state->ring_storage_size = static_cast<std::size_t>(layout.ring_storage_size);
-  state->producers = layout.producer_count;
-  state->consumers = layout.consumer_count;
-  if (!initialize) {
-    if (!state->segment->ready()) return salias::detail::unexpected(Error::NotFound);
-    if (!state->segment->creator_alive()) return salias::detail::unexpected(Error::SessionLost);
+    auto segment = create ? shm_detail::NamedSegment::create(name, fixed_layout(), options, *create,
+                                                            1, false, open_existing)
+                          : shm_detail::NamedSegment::connect(name, fixed_layout());
+    if (!segment) return salias::detail::unexpected(segment.error());
+
+    auto state = std::make_shared<State>();
+    state->segment = std::move(*segment);
+    auto& control = *state->control();
+    const auto& identity = state->segment->identity();
+    const auto huge = identity.huge();
+    if (!huge) return salias::detail::unexpected(Error::VersionMismatch);
+    const auto size = mapping_size(layout, *huge, identity.persistent());
+    if (!size || size > static_cast<std::size_t>(std::numeric_limits<off_t>::max())) {
+      return salias::detail::unexpected(Error::BadConfig);
+    }
+
+    const bool initialize = state->segment->newly_created();
+    if (initialize) {
+      control.reserved = static_cast<std::uint32_t>(slot);
+      control.flags = identity.flags;
+      control.schema_id = schema.schema_id;
+      control.schema_version = schema.version;
+      control.payload_size = schema.payload_size;
+      control.ring_storage_size = layout.ring_storage_size;
+      control.capacity_slots = layout.capacity_slots;
+      control.producer_count = layout.producer_count;
+      control.consumer_count = layout.consumer_count;
+      control.ring_mapping_size = size;
+      control.topology = layout.topology;
+    } else {
+      const auto error = check_layout(control, schema, layout);
+      if (error != Error::Ok) return salias::detail::unexpected(error);
+      if (create && control.reserved != static_cast<std::uint32_t>(slot)) {
+        return salias::detail::unexpected(Error::BadConfig);
+      }
+      if (control.flags != identity.flags || control.ring_mapping_size != size) {
+        return salias::detail::unexpected(Error::VersionMismatch);
+      }
+    }
+
+    auto fd = initialize ? state->segment->create_data_fd(0, size)
+                         : state->segment->open_data_fd(0, size);
+    if (!fd) return salias::detail::unexpected(fd.error());
+    state->ring = map_region(*fd, size);
+    shm_detail::close_if_open(*fd);
+    if (!state->ring) return salias::detail::unexpected(Error::PlatformFail);
+    state->ring_mapping_size = size;
+    state->ring_storage_size = static_cast<std::size_t>(layout.ring_storage_size);
+    state->producers = layout.producer_count;
+    state->consumers = layout.consumer_count;
+    if (!initialize) {
+      if (!state->segment->ready()) return salias::detail::unexpected(Error::NotFound);
+      if (!state->segment->creator_alive()) return salias::detail::unexpected(Error::SessionLost);
+    }
+    return FixedSharedSegment(std::move(state));
+  } catch (const std::bad_alloc&) {
+    return salias::detail::unexpected(Error::OutOfMemory);
+  } catch (...) {
+    return salias::detail::unexpected(Error::PlatformFail);
   }
-  return FixedSharedSegment(std::move(state));
 }
 
 Result<void> FixedSharedSegment::unlink(std::string_view name, SchemaDescriptor schema,
-                                        FixedLayout layout) {
+                                        FixedLayout layout) noexcept {
   try {
     return shm_detail::NamedSegment::unlink(name, fixed_layout(), [&](const std::byte* base) {
       return check_layout(*reinterpret_cast<const Control*>(base), schema, layout);
     });
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
+  } catch (...) {
+    return salias::detail::unexpected(Error::PlatformFail);
   }
 }
 

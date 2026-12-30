@@ -74,6 +74,7 @@
     "UdpEgressBridge",
     "UdpFanout",
     "UdpIngressBridge",
+    "UdpTuningOptions",
     "Unexpected",
     "unexpected"
   ],
@@ -439,7 +440,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 317,
+        "line": 336,
         "declaration": "class FixedChannel;"
       },
       "replacement": "salias::FixedChannel (self; separate fixed-slot data plane)",
@@ -456,7 +457,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 144,
+        "line": 146,
         "declaration": "class FixedPublisher {"
       },
       "replacement": "salias::FixedPublisher (self; returned by FixedChannel)",
@@ -473,7 +474,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 241,
+        "line": 243,
         "declaration": "class FixedSubscriber {"
       },
       "replacement": "salias::FixedSubscriber (self; returned by FixedChannel)",
@@ -490,7 +491,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/fixed_channel.hpp",
-        "line": 112,
+        "line": 114,
         "declaration": "class FixedPublishClaim {"
       },
       "replacement": "salias::FixedPublishClaim (self; returned by FixedPublisher)",
@@ -1294,7 +1295,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "Idle waiting policy for DedicatedThread Both I/O pump."
+      "notes": "Idle waiting policy for DedicatedThread Both I/O pumps."
     },
     {
       "name": "salias::BothBackpressurePolicy",
@@ -1333,12 +1334,30 @@
       "notes": "IPv4 endpoint address and UDP port descriptor."
     },
     {
-      "name": "salias::UdpConfig",
+      "name": "salias::UdpTuningOptions",
       "kind": "struct",
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
         "line": 132,
+        "declaration": "struct UdpTuningOptions {"
+      },
+      "replacement": "salias::UdpTuningOptions (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Advanced Socket and SLUD protocol tuning knobs nested under UdpConfig::tuning."
+    },
+    {
+      "name": "salias::UdpConfig",
+      "kind": "struct",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 150,
         "declaration": "struct UdpConfig {"
       },
       "replacement": "salias::UdpConfig (self)",
@@ -1348,7 +1367,7 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "UDP endpoints expose local_endpoint() and effective_mtu_bytes(). Automatic MTU starts with the local route budget and can shrink on READY."
+      "notes": "UDP endpoints expose local_endpoint() and effective_mtu_bytes(). Supports share_socket multi-channel_id demux, whole-frame MTU coalescing, and nested UdpTuningOptions."
     },
     {
       "name": "salias::BothConfig",
@@ -1356,7 +1375,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 159,
+        "line": 180,
         "declaration": "struct BothConfig {"
       },
       "replacement": "salias::BothConfig (self)",
@@ -1428,7 +1447,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 661,
+        "line": 740,
         "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpEgressBridge (self)",
@@ -1446,7 +1465,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 698,
+        "line": 780,
         "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
       },
       "replacement": "salias::UdpIngressBridge (self)",

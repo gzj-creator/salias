@@ -19,6 +19,16 @@ class RttEstimator {
   static constexpr std::uint64_t kDefaultRttNs = 500'000ull;    // 500 us
   static constexpr std::uint64_t kMaxRttNs = 200'000'000ull;    // 200 ms
 
+  void configure(std::uint64_t initial_rtt_ns, std::uint64_t min_pto_ns) noexcept {
+    if (!initialized_ && initial_rtt_ns > 0) {
+      srtt_ns_ = std::clamp(initial_rtt_ns, kMinRttNs, kMaxRttNs);
+      rttvar_ns_ = srtt_ns_ / 2u;
+    }
+    if (min_pto_ns > 0) {
+      min_pto_ns_ = std::clamp(min_pto_ns, kMinRttNs, kMaxRttNs);
+    }
+  }
+
   void observe_sample_ns(std::uint64_t sample_ns) noexcept {
     if (sample_ns == 0) sample_ns = kMinRttNs;
     sample_ns = std::clamp(sample_ns, kMinRttNs, kMaxRttNs);
@@ -37,8 +47,8 @@ class RttEstimator {
 
   /// 尾包探测（Tail-Loss PTO）超时：防止突发末尾单包丢失后无后续包触发乱序 NAK
   [[nodiscard]] std::uint64_t pto_ns() const noexcept {
-    const std::uint64_t base = srtt_ns_ + std::max<std::uint64_t>(4u * rttvar_ns_, 200'000ull);
-    return std::clamp<std::uint64_t>(base, 400'000ull, kMaxRttNs);
+    const std::uint64_t base = srtt_ns_ + std::max<std::uint64_t>(4u * rttvar_ns_, min_pto_ns_ / 2u);
+    return std::clamp<std::uint64_t>(base, min_pto_ns_, kMaxRttNs);
   }
 
   [[nodiscard]] std::uint64_t handshake_retry_ns() const noexcept {
@@ -48,6 +58,7 @@ class RttEstimator {
  private:
   std::uint64_t srtt_ns_ = kDefaultRttNs;
   std::uint64_t rttvar_ns_ = kDefaultRttNs / 2u;
+  std::uint64_t min_pto_ns_ = 400'000ull;
   bool initialized_ = false;
 };
 

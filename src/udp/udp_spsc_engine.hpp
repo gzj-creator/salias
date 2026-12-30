@@ -1,11 +1,11 @@
 /**
  * @file src/udp/udp_spsc_engine.hpp
- * @brief SPSC 单流零锁 SLUD v2 发送与接收状态机（同时支持变长 UdpVarRing 与定长 UdpFixedRing）。
- * @details 核心优化（设计文档 §4 & §5.1）：
- *          1. 纯单线程私有状态：0 mutex、0 atomic RMW、0 lane 轮询；
- *          2. Connected UDP 快路径 + 0-RTT HELLO/DATA 流水线建连（强校验 SchemaDescriptor）；
- *          3. Sub-MTU 多帧自动合并与跨包大帧自动切片统一为 stream_pos 区间传输；
- *          4. Selective Repeat NAK + SACK 精准缺口重传 + 1/4 窗口稀疏 SM + 24B 零载荷尾包 PTO 探测（同时解决尾包丢失与 SM 丢失死锁）。
+ * @brief SPSC 单流零锁 SLUD v2 发送与接收状态机（同时支持变长 UdpVarRing、定长 UdpFixedRing、SharedUdpMux 与 DedicatedThread）。
+ * @details 核心优化：
+ *          1. Connected UDP 快路径 + 0-RTT HELLO/DATA 流水线建连（强校验 SchemaDescriptor）；
+ *          2. 编译期特化的整帧边界 Multi-Frame MTU Coalescing 与跨包大帧分片（消除自动批刷碎尾包）；
+ *          3. SPSC 缓存行隔离原子同步，支持无具名 SHM 的 DedicatedThread 后台发送泵（业务线程百纳秒返回）；
+ *          4. 支持 SharedUdpMux 单端口多 channel_id O(1) 零二次拷贝收发复用与 Poll-Epoch 防空轮询。
  */
 #pragma once
 
@@ -18,8 +18,11 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "common/platform/monotonic_clock.hpp"
@@ -32,6 +35,7 @@
 #include "udp/datagram_sink.hpp"
 #include "udp/sack_tracker.hpp"
 #include "udp/slud_wire.hpp"
+#include "udp/udp_shared_mux.hpp"
 #include "udp/udp_socket.hpp"
 
 namespace salias::udp {
@@ -129,28 +133,35 @@ inline Error validate_hello_schema(const HelloBody& hello, detail::SchemaDescrip
   return Error::Ok;
 }
 
-// 预分配零拷贝批量收包缓冲区（64 包 × 最大报文尺寸，稳态 0 堆分配）
+// 预分配零拷贝批量收包缓冲区（支持可配置批大小，稳态 0 堆分配）
 struct RecvBatchArena {
-  static constexpr std::size_t kBatchCap = 64;
+  static constexpr std::size_t kMaxBatchCap = 256;
 
-  explicit RecvBatchArena(std::size_t max_pkt_bytes)
+  explicit RecvBatchArena(std::size_t max_pkt_bytes, std::size_t batch_cap = 64)
       : stride(std::clamp<std::size_t>((max_pkt_bytes + 63u) & ~std::size_t{63u}, 2048u,
                                        kMaxSludDatagramBytes)),
-        slab(stride * kBatchCap) {
-    for (std::size_t i = 0; i < kBatchCap; ++i) {
+        cap(std::clamp<std::size_t>(batch_cap, 1u, kMaxBatchCap)),
+        slab(stride * cap),
+        grams(cap) {
+    for (std::size_t i = 0; i < cap; ++i) {
       grams[i].buffer = slab.data() + i * stride;
       grams[i].capacity = stride;
     }
   }
 
-  std::span<IncomingDatagram> prepare(std::size_t limit = kBatchCap) noexcept {
-    const std::size_t n = std::min(limit, kBatchCap);
+  std::span<IncomingDatagram> prepare(std::size_t limit) noexcept {
+    const std::size_t n = std::min(limit, cap);
     return std::span<IncomingDatagram>(grams.data(), n);
   }
 
+  std::span<IncomingDatagram> prepare() noexcept {
+    return std::span<IncomingDatagram>(grams.data(), cap);
+  }
+
   std::size_t stride = 2048;
+  std::size_t cap = 64;
   std::vector<std::byte> slab;
-  std::array<IncomingDatagram, kBatchCap> grams{};
+  std::vector<IncomingDatagram> grams;
 };
 
 inline bool verify_incoming_crc(const SludHeader& hdr, const std::byte* raw,
@@ -220,25 +231,63 @@ inline PreparedPacket build_hello_packet(CapacityHello& hello, const UdpConfig& 
 // ─────────────────────────────────────────────────────────────────────────────
 // 统一单生产者流发送核心（同时服务于 VarTxRing 与 FixedTxRingOps）
 // ─────────────────────────────────────────────────────────────────────────────
-// 两类发送引擎共享游标、分片、PTO 探测和重传。只有所属生产者线程使用暂存区。
 class UdpTxDataPlane {
  public:
+  struct QueuedControlPacket {
+    std::array<std::byte, 96> bytes{};
+    std::size_t size = 0;
+    Ipv4Endpoint sender{};
+  };
+
   virtual ~UdpTxDataPlane() {
+    if (mux_) mux_->unregister_tx(cfg_.channel_id, producer_id_, this);
     if (active_consumer_counter_) active_consumer_counter_->store(0, std::memory_order_relaxed);
   }
 
   virtual void send_initial_hello() noexcept = 0;
   virtual bool is_peer_ready() const noexcept = 0;
   virtual std::chrono::nanoseconds next_timeout() const noexcept = 0;
+  virtual void process_control_datagram(const SludHeader& hdr, const IncomingDatagram& d,
+                                        std::uint64_t now_ns) noexcept = 0;
+
+  Result<void> attach_shared_mux(std::shared_ptr<SharedUdpMux> mux) noexcept {
+    if (!mux) return unexpected(Error::BadConfig);
+    auto reg = mux->register_tx(cfg_.channel_id, producer_id_, this, cfg_.mtu_bytes + 64u);
+    if (!reg) return reg;
+    mux_ = std::move(mux);
+    cached_local_ep_ = mux_->local_endpoint();
+    return {};
+  }
+
+  /// 由 SharedUdpMux 在异线程（如 RX 轮询线程）收到归属本 TX 引擎的控制帧时入队
+  void enqueue_mux_control(const IncomingDatagram& d) noexcept {
+    if (d.size == 0 || d.size > sizeof(QueuedControlPacket::bytes)) return;
+    std::lock_guard<std::mutex> lock(control_inbox_mu_);
+    if (control_inbox_.size() >= 128u) return;
+    QueuedControlPacket pkt{};
+    std::memcpy(pkt.bytes.data(), d.buffer, d.size);
+    pkt.size = d.size;
+    pkt.sender = d.sender;
+    try {
+      control_inbox_.push_back(pkt);
+    } catch (...) {
+      return;
+    }
+    has_queued_control_.store(true, std::memory_order_release);
+  }
+
   Result<void> step(bool flush_data,
                     detail::udp::ControlPoll poll = detail::udp::ControlPoll::Always) noexcept {
-    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    did_work_ = false;
+    const Error cur_err = sticky_error();
+    if (cur_err != Error::Ok) return salias::unexpected(cur_err);
     auto result = drive(flush_data, poll);
     // 批量发送可在完整前缀之后失败，先推进该前缀，再报告错误。重传也走同一个 socket。
-    if (sock_.send_errno()) sticky_error_ = Error::PlatformFail;
-    if (sticky_error_ != Error::Ok) {
+    if (sock_.send_errno()) set_sticky_error(Error::PlatformFail);
+    const Error after_err = sticky_error();
+    if (after_err != Error::Ok) {
       if (active_consumer_counter_) active_consumer_counter_->store(0, std::memory_order_relaxed);
-      return unexpected(sticky_error_);
+      return unexpected(after_err);
     }
     return result;
   }
@@ -257,26 +306,87 @@ class UdpTxDataPlane {
     }
   }
 
-  /// 绑定变长环或定长环操作表
-  void bind_var_ring(detail::udp::UdpVarTxRing* ring) noexcept { var_ring_ = ring; }
+  /// 绑定变长环或定长环操作表及冲刷阈值同步指针
+  void bind_var_ring(detail::udp::UdpVarTxRing* ring) noexcept {
+    var_ring_ = ring;
+    recompute_flush_threshold();
+  }
   void bind_fixed_ring(detail::udp::FixedTxRingOps ops) noexcept { fixed_ops_ = ops; }
+
+  void bind_flush_policy(std::size_t* threshold_bytes, bool* auto_flush) noexcept {
+    bound_flush_threshold_ = threshold_bytes;
+    bound_auto_flush_ = auto_flush;
+    recompute_flush_threshold();
+  }
+
+  void recompute_flush_threshold() noexcept {
+    if (!bound_flush_threshold_) return;
+    if (bound_auto_flush_ && *bound_auto_flush_) {
+      *bound_flush_threshold_ = 1u;
+      return;
+    }
+    const std::size_t coal =
+        cfg_.tuning.coalesce_batch_packets != 0 ? cfg_.tuning.coalesce_batch_packets : 16u;
+    const std::size_t target = coal * max_payload_bytes_;
+    if (var_ring_ != nullptr) {
+      const std::size_t half_win =
+          std::max<std::size_t>(max_payload_bytes_, var_ring_->effective_window() / 2u);
+      *bound_flush_threshold_ = std::min(target, half_win);
+    } else {
+      *bound_flush_threshold_ = target;
+    }
+  }
+
+  [[nodiscard]] bool last_step_did_work() const noexcept { return did_work_; }
+  [[nodiscard]] std::size_t coalesce_batch_packets() const noexcept {
+    return cfg_.tuning.coalesce_batch_packets != 0 ? cfg_.tuning.coalesce_batch_packets : 16u;
+  }
 
   [[nodiscard]] std::uint16_t mtu_bytes() const noexcept {
     return effective_mtu_.load(std::memory_order_relaxed);
   }
-  [[nodiscard]] Error sticky_error() const noexcept { return sticky_error_; }
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return sock_.local_endpoint(); }
-  [[nodiscard]] int native_handle() const noexcept { return sock_.native_handle(); }
+  [[nodiscard]] Error sticky_error() const noexcept {
+    return sticky_error_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return cached_local_ep_; }
+  [[nodiscard]] int native_handle() const noexcept {
+    return mux_ ? mux_->native_handle() : sock_.native_handle();
+  }
   [[nodiscard]] const std::size_t& max_payload_bytes() const noexcept { return max_payload_bytes_; }
 
  protected:
   virtual Result<void> drive(bool flush_data, detail::udp::ControlPoll poll) noexcept = 0;
 
+  void set_sticky_error(Error err) noexcept {
+    sticky_error_.store(err, std::memory_order_release);
+  }
+
+  [[nodiscard]] bool auto_flush_active() const noexcept {
+    if (bound_auto_flush_) return *bound_auto_flush_;
+    return cfg_.profile == Profile::LowLatency;
+  }
+
+  static std::size_t compute_mmsg_cap(const UdpConfig& cfg) noexcept {
+    if (cfg.tuning.send_batch_packets != 0) {
+      return std::clamp<std::size_t>(cfg.tuning.send_batch_packets, 1u,
+                                     DatagramSink::kMaxBatchPackets);
+    }
+    return (cfg.profile == Profile::LowLatency) ? 16u : DatagramSink::kDefaultBatchPackets;
+  }
+
+  static std::size_t compute_control_rx_cap(const UdpConfig& cfg, std::size_t def_cap) noexcept {
+    if (cfg.tuning.recv_batch_packets != 0) {
+      return std::clamp<std::size_t>(cfg.tuning.recv_batch_packets, 1u,
+                                     RecvBatchArena::kMaxBatchCap);
+    }
+    return def_cap;
+  }
+
   UdpTxDataPlane(const UdpConfig& cfg, detail::SchemaDescriptor schema,
                  std::uint32_t wire_family_mode, bool is_fixed, std::size_t unit_bytes,
                  std::uint64_t ring_capacity_units, UdpSocket sock, std::uint16_t producer_id,
                  std::atomic<std::uint32_t>* active_consumer_counter, std::uint64_t required_units,
-                 bool auto_mtu)
+                 bool auto_mtu, std::size_t default_ctrl_rx_cap = 32)
       : cfg_(cfg),
         auto_mtu_(auto_mtu),
         effective_mtu_(cfg.mtu_bytes),
@@ -289,12 +399,28 @@ class UdpTxDataPlane {
         producer_id_(producer_id),
         session_epoch_(make_session_epoch(
             (static_cast<std::uint64_t>(cfg.channel_id) << 16u) ^ producer_id)),
+        mmsg_cap_(compute_mmsg_cap(cfg)),
+        ctrl_rx_cap_(compute_control_rx_cap(cfg, default_ctrl_rx_cap)),
+        control_poll_interval_ns_(
+            static_cast<std::uint64_t>(cfg.tuning.control_poll_interval_us) * 1000ull),
+        control_poll_batch_limit_(cfg.tuning.control_poll_batch_limit),
         sock_(std::move(sock)),
-        rx_arena_(cfg.mtu_bytes + 64u),
-        active_consumer_counter_(active_consumer_counter) {
+        cached_local_ep_(sock_.local_endpoint()),
+        rx_arena_(cfg.mtu_bytes + 64u, ctrl_rx_cap_),
+        active_consumer_counter_(active_consumer_counter),
+        packets_(mmsg_cap_),
+        cursors_(mmsg_cap_),
+        frame_cursors_(mmsg_cap_) {
     max_payload_bytes_ = data_bytes(cfg.mtu_bytes, cfg.enable_crc32c,
                                     is_fixed_ ? unit_bytes_ : detail::udp::kVarFrameAlign);
     max_units_per_pkt_ = max_payload_bytes_ / unit_bytes_;
+    sink_.reserve_batch(mmsg_cap_);
+    control_inbox_.reserve(128u);
+    rtt_.configure(
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, cfg.tuning.initial_rtt.count())) *
+            1000ull,
+        static_cast<std::uint64_t>(std::max<std::int64_t>(0, cfg.tuning.min_pto.count())) *
+            1000ull);
   }
 
   // 只有自动探测的发送者允许对端降低预算。HELLO 始终声明本机原始上限。
@@ -321,6 +447,7 @@ class UdpTxDataPlane {
                                     is_fixed_ ? unit_bytes_ : detail::udp::kVarFrameAlign);
     max_units_per_pkt_ = max_payload_bytes_ / unit_bytes_;
     effective_mtu_.store(limit, std::memory_order_relaxed);
+    recompute_flush_threshold();
   }
 
   void reset_subscriber(Ipv4Endpoint endpoint, std::uint32_t token, Error reason,
@@ -340,6 +467,7 @@ class UdpTxDataPlane {
     } else if (endpoint.valid_port()) {
       (void)sink_.send_targeted(sock_, endpoint, pkt);
     }
+    did_work_ = true;
   }
 
   std::chrono::nanoseconds idle_timeout() const noexcept {
@@ -359,12 +487,64 @@ class UdpTxDataPlane {
 
   // 自动冲刷只在稳定流量中摊薄控制包轮询。显式 progress、握手和背压始终完整步进。
   bool control_due(std::uint64_t now, bool automatic, bool ready) noexcept {
-    if (automatic && ready && now - last_control_ns_ < 100'000 && ++auto_batches_ < 16) {
+    if (automatic && ready && control_poll_batch_limit_ > 0 &&
+        now - last_control_ns_ < control_poll_interval_ns_ &&
+        ++auto_batches_ < control_poll_batch_limit_) {
       return false;
     }
     auto_batches_ = 0;
     last_control_ns_ = now;
     return true;
+  }
+
+  Result<void> drain_control_socket_or_mux(std::uint64_t now_ns) noexcept {
+    if (has_queued_control_.load(std::memory_order_acquire)) {
+      std::vector<QueuedControlPacket> local_q;
+      {
+        std::lock_guard<std::mutex> lock(control_inbox_mu_);
+        local_q.swap(control_inbox_);
+        has_queued_control_.store(false, std::memory_order_relaxed);
+      }
+      for (auto& q : local_q) {
+        IncomingDatagram d{
+            .buffer = q.bytes.data(),
+            .capacity = q.bytes.size(),
+            .size = q.size,
+            .sender = q.sender,
+        };
+        if (d.size < kSludHeaderBytes) continue;
+        SludHeader hdr{};
+        std::memcpy(&hdr, d.buffer, sizeof(hdr));
+        process_control_datagram(hdr, d, now_ns);
+        did_work_ = true;
+        if (sticky_error() != Error::Ok) return unexpected(sticky_error());
+      }
+    }
+
+    if (mux_) {
+      auto polled = mux_->poll_once(std::this_thread::get_id(), this);
+      if (!polled) return unexpected(polled.error());
+      if (*polled != 0) did_work_ = true;
+      if (sticky_error() != Error::Ok) return unexpected(sticky_error());
+      return {};
+    }
+
+    auto buf = rx_arena_.prepare(ctrl_rx_cap_);
+    auto got = sock_.recv_batch(buf);
+    if (!got) return salias::unexpected(got.error());
+    if (*got == 0) return {};
+    did_work_ = true;
+    for (std::size_t i = 0; i < *got; ++i) {
+      const auto& d = buf[i];
+      if (d.size < kSludHeaderBytes) continue;
+      SludHeader hdr{};
+      std::memcpy(&hdr, d.buffer, sizeof(hdr));
+      if (hdr.magic != kSludMagic || unpack_version(hdr.ver_kind) != kSludVersion) continue;
+      if (hdr.channel_id != cfg_.channel_id || hdr.producer_id != producer_id_) continue;
+      process_control_datagram(hdr, d, now_ns);
+      if (sticky_error() != Error::Ok) return unexpected(sticky_error());
+    }
+    return {};
   }
 
   void read_cursors(std::uint64_t& acked, std::uint64_t& sent,
@@ -397,6 +577,7 @@ class UdpTxDataPlane {
   void set_remote_window(std::size_t units) noexcept {
     if (!is_fixed_) {
       var_ring_->set_remote_window_bytes(units);
+      recompute_flush_threshold();
     } else {
       fixed_ops_.set_remote_window(fixed_ops_.ctx, units);
     }
@@ -416,26 +597,29 @@ class UdpTxDataPlane {
     finalize_packet_crc(pkt, cfg_.enable_crc32c);
 
     last_tx_ns_ = now_ns;
+    did_work_ = true;
     auto r = sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
     if (!r) return salias::unexpected(r.error());
     return {};
   }
 
   Result<void> flush_unsent_range(std::uint64_t sent, std::uint64_t committed,
-                                  std::uint64_t now_ns) noexcept {
-    const std::size_t mmsg_cap =
-        (cfg_.profile == Profile::LowLatency) ? 16u : DatagramSink::kMaxBatchPackets;
+                                  std::uint64_t now_ns, bool allow_partial_tail) noexcept {
     auto& pkts = packets_;
     auto& next_cursors = cursors_;
+    auto& next_frame_cursors = frame_cursors_;
+    const std::size_t typed_stride =
+        (!is_fixed_ && schema_.typed) ? detail::udp::var_frame_bytes(schema_.payload_size, false)
+                                      : 0u;
 
     while (sent < committed) {
-      const auto end = sent + std::min<std::uint64_t>(committed - sent, mmsg_cap * max_payload_bytes_);
-      const bool has_expiry = !is_fixed_ && var_ring_->has_unsent_expiry();
-      const auto expiry_now = has_expiry ? now_monotonic_ns() : 0;
-      if (has_expiry) var_ring_->prepare_expiries(end, expiry_now);
+      const bool has_expiry = !is_fixed_ && var_ring_->has_unsent_expiry(sent);
+      const bool fixed_var_stride = !is_fixed_ && schema_.typed && !has_expiry;
+      std::uint64_t local_frame_cursor = !is_fixed_ ? var_ring_->pack_frame_cursor() : 0u;
+
       std::size_t batch_n = 0;
       std::uint64_t cursor = sent;
-      while (cursor < committed && batch_n < mmsg_cap) {
+      while (cursor < committed && batch_n < mmsg_cap_) {
         auto& pkt = pkts[batch_n];
         pkt.slice2 = {};
         pkt.header.magic = kSludMagic;
@@ -447,12 +631,22 @@ class UdpTxDataPlane {
 
         if (!is_fixed_) {
           const std::size_t chunk =
-              std::min<std::size_t>(static_cast<std::size_t>(committed - cursor), max_payload_bytes_);
+              fixed_var_stride
+                  ? var_ring_->next_coalesced_chunk<true>(cursor, committed, max_payload_bytes_,
+                                                          typed_stride, allow_partial_tail,
+                                                          local_frame_cursor)
+                  : var_ring_->next_coalesced_chunk<false>(cursor, committed, max_payload_bytes_,
+                                                           0u, allow_partial_tail,
+                                                           local_frame_cursor);
+          if (chunk == 0) break;
           pkt.slice1 = var_ring_->slice(cursor, chunk);
           pkt.header.payload_bytes = static_cast<std::uint16_t>(chunk);
           pkt.header.flags = 0;
           cursor += chunk;
+          next_frame_cursors[batch_n] = local_frame_cursor;
         } else {
+          const std::size_t avail_slots = static_cast<std::size_t>(committed - cursor);
+          if (!allow_partial_tail && avail_slots < max_units_per_pkt_) break;
           const auto slices = fixed_ops_.slice_slots(fixed_ops_.ctx, cursor, max_units_per_pkt_);
           if (slices.slot_count == 0) break;
           pkt.slice1 = slices.first;
@@ -466,24 +660,37 @@ class UdpTxDataPlane {
         if (cursor == committed) {
           pkt.header.flags = static_cast<std::uint8_t>(pkt.header.flags | kFlagEndOfBatch);
         }
-        finalize_packet_crc(pkt, cfg_.enable_crc32c);
         next_cursors[batch_n] = cursor;
         ++batch_n;
       }
       if (batch_n == 0) break;
 
+      const std::uint64_t batch_end = next_cursors[batch_n - 1];
+      const std::uint64_t expiry_now = has_expiry ? now_monotonic_ns() : 0;
+      if (has_expiry) {
+        var_ring_->prepare_expiries(sent, batch_end, expiry_now);
+      }
+      // TTL 转换为线上相对剩余时间后再计算每包 CRC32C，确保校验和与线上字节一致
+      for (std::size_t i = 0; i < batch_n; ++i) {
+        finalize_packet_crc(pkts[i], cfg_.enable_crc32c);
+      }
+
       auto sent_count =
           sink_.send_packets(sock_, std::span<const PreparedPacket>(pkts.data(), batch_n));
       if (has_expiry) {
         const auto accepted = sent_count && *sent_count ? next_cursors[*sent_count - 1] : sent;
-        var_ring_->finish_expiries(accepted, end, expiry_now);
+        var_ring_->finish_expiries(accepted, batch_end, expiry_now);
       }
       if (!sent_count) return salias::unexpected(sent_count.error());
       if (*sent_count == 0) break;  // 内核套接字缓冲区满，保留剩余于环内待下次 step() 冲刷
 
+      if (!is_fixed_) {
+        var_ring_->set_pack_frame_cursor(next_frame_cursors[*sent_count - 1]);
+      }
       sent = next_cursors[*sent_count - 1];
       advance_sent(sent);
       last_tx_ns_ = now_ns;
+      did_work_ = true;
       if (*sent_count < batch_n) break;
     }
     return {};
@@ -495,7 +702,7 @@ class UdpTxDataPlane {
     std::size_t batch_n = 0;
     std::uint64_t cursor = start;
 
-    while (cursor < end && batch_n < DatagramSink::kMaxBatchPackets) {
+    while (cursor < end && batch_n < mmsg_cap_) {
       auto& pkt = pkts[batch_n];
       pkt.slice2 = {};
       pkt.header.magic = kSludMagic;
@@ -530,12 +737,12 @@ class UdpTxDataPlane {
 
     if (batch_n > 0) {
       last_tx_ns_ = now_ns;
+      did_work_ = true;
+      const auto span_pkts = std::span<const PreparedPacket>(pkts.data(), batch_n);
       if (sink_.fanout() == UdpFanout::MultiUnicast && requester.valid_port()) {
-        for (std::size_t i = 0; i < batch_n; ++i) {
-          (void)sink_.send_targeted(sock_, requester, pkts[i]);
-        }
+        (void)sink_.send_targeted_batch(sock_, requester, span_pkts);
       } else {
-        (void)sink_.send_packets(sock_, std::span<const PreparedPacket>(pkts.data(), batch_n));
+        (void)sink_.send_packets(sock_, span_pkts);
       }
     }
   }
@@ -551,11 +758,17 @@ class UdpTxDataPlane {
   BridgeAdmission admission_;
   std::uint16_t producer_id_ = 0;
   std::uint32_t session_epoch_ = 1;
+  std::size_t mmsg_cap_ = 64;
+  std::size_t ctrl_rx_cap_ = 32;
+  std::uint64_t control_poll_interval_ns_ = 100'000;
+  std::uint16_t control_poll_batch_limit_ = 16;
 
   std::size_t max_payload_bytes_ = 1448;
   std::size_t max_units_per_pkt_ = 1448;
 
   UdpSocket sock_;
+  EndpointAddress cached_local_ep_{};
+  std::shared_ptr<SharedUdpMux> mux_{};
   DatagramSink sink_{};
   RecvBatchArena rx_arena_;
   RttEstimator rtt_{};
@@ -563,15 +776,23 @@ class UdpTxDataPlane {
 
   detail::udp::UdpVarTxRing* var_ring_ = nullptr;
   detail::udp::FixedTxRingOps fixed_ops_{};
+  std::size_t* bound_flush_threshold_ = nullptr;
+  bool* bound_auto_flush_ = nullptr;
+
+  std::mutex control_inbox_mu_;
+  std::vector<QueuedControlPacket> control_inbox_{};
+  std::atomic<bool> has_queued_control_{false};
 
   std::uint64_t last_hello_ns_ = 0;
   std::uint64_t last_tx_ns_ = 0;
   bool hello_pipelined_ = false;
-  Error sticky_error_ = Error::Ok;
+  bool did_work_ = false;
+  std::atomic<Error> sticky_error_{Error::Ok};
   std::uint64_t last_control_ns_ = 0;
   unsigned auto_batches_ = 0;
-  std::array<PreparedPacket, DatagramSink::kMaxBatchPackets> packets_{};
-  std::array<std::uint64_t, DatagramSink::kMaxBatchPackets> cursors_{};
+  std::vector<PreparedPacket> packets_{};
+  std::vector<std::uint64_t> cursors_{};
+  std::vector<std::uint64_t> frame_cursors_{};
 };
 
 class UdpSingleStreamTxCore : public UdpTxDataPlane {
@@ -583,7 +804,8 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
                         std::atomic<std::uint32_t>* active_consumer_counter,
                         std::uint64_t required_units, bool auto_mtu = false)
       : UdpTxDataPlane(cfg, schema, wire_family_mode, is_fixed, unit_bytes, ring_capacity_units,
-                       std::move(sock), producer_id, active_consumer_counter, required_units, auto_mtu) {
+                       std::move(sock), producer_id, active_consumer_counter, required_units,
+                       auto_mtu, /*default_ctrl_rx_cap=*/16) {
     sink_.configure_single(peer_ep, sock_.is_connected());
   }
 
@@ -594,18 +816,125 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
     }
   }
 
+  [[nodiscard]] bool is_peer_ready() const noexcept override {
+    return peer_ready_.load(std::memory_order_acquire) && sticky_error() == Error::Ok;
+  }
+
+  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
+    std::uint64_t acked = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t committed = 0;
+    read_cursors(acked, sent, committed);
+    if (sticky_error() != Error::Ok) return {};
+    if (!sink_.has_targets()) return idle_timeout();
+    if (committed > sent) return {};
+    const bool ready = peer_ready_.load(std::memory_order_relaxed);
+    if (admission_.strict() && !is_peer_ready()) {
+      return admission_.next_timeout(last_hello_ns_, rtt_.handshake_retry_ns());
+    }
+    if (!ready || sent > acked) {
+      const std::uint64_t now_ns = now_monotonic_ns();
+      const std::uint64_t target =
+          last_tx_ns_ + (ready ? rtt_.pto_ns() : rtt_.handshake_retry_ns());
+      if (now_ns >= target) return std::chrono::nanoseconds::zero();
+      return std::chrono::nanoseconds(target - now_ns);
+    }
+    return std::chrono::milliseconds{10};
+  }
+
+  void process_control_datagram(const SludHeader& hdr, const IncomingDatagram& d,
+                                std::uint64_t now_ns) noexcept override {
+    if (admission_.strict() && hdr.session_epoch != session_epoch_) return;
+    if (sink_.primary_target().valid_port() && d.sender != sink_.primary_target()) return;
+    const PacketKind kind = unpack_kind(hdr.ver_kind);
+    const bool require_crc = cfg_.enable_crc32c && kind != PacketKind::Ready;
+    if (!verify_incoming_crc(hdr, d.buffer, d.size, require_crc)) return;
+
+    if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
+      if (hdr.session_epoch == 0 || hdr.session_epoch == session_epoch_) {
+        ResetBody rb{};
+        std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
+        Error err = static_cast<Error>(rb.error_code);
+        if (err == Error::Ok) err = Error::SessionLost;
+        set_sticky_error(err);
+      }
+      return;
+    }
+
+    if (hdr.session_epoch != session_epoch_) return;
+    if (!sink_.has_targets() && kind != PacketKind::Ready) return;
+
+    std::uint64_t acked = 0;
+    std::uint64_t sent = 0;
+    std::uint64_t committed = 0;
+    read_cursors(acked, sent, committed);
+
+    if (kind == PacketKind::Ready && hdr.payload_bytes >= sizeof(ReadyBody)) {
+      MtuReady ready{};
+      const auto error = decode_ready(hdr, d.buffer + kSludHeaderBytes, ready);
+      const auto& rb = ready.base;
+      if (rb.consumed_pos > sent || (error != Error::Ok && !sink_.has_targets())) return;
+      if (error != Error::Ok) {
+        set_sticky_error(error);
+        if (rb.subscriber_token) {
+          reset_subscriber(d.sender, rb.subscriber_token, error, (hdr.flags & kFlagCrc32c) != 0);
+        }
+        return;
+      }
+      if (peer_ready_.load(std::memory_order_relaxed)) {
+        if (rb.subscriber_token != peer_token_) {
+          lose_subscriber(d.sender, rb.subscriber_token);
+          return;
+        }
+        if (rb.window_capacity != peer_window_) {
+          set_sticky_error(Error::BadConfig);
+          return;
+        }
+      }
+      limit_mtu(ready.mtu_bytes);
+      sink_.add_or_update_peer(d.sender);
+      peer_window_ = rb.window_capacity;
+      peer_token_ = rb.subscriber_token;
+      peer_ready_.store(true, std::memory_order_release);
+      if (active_consumer_counter_ != nullptr) {
+        active_consumer_counter_->store(1u, std::memory_order_relaxed);
+      }
+      if (rb.window_capacity > 0) {
+        set_remote_window(static_cast<std::size_t>(rb.window_capacity));
+      }
+      advance_acked(rb.consumed_pos);
+      observe_echo(now_ns, rb.echo_ts_us);
+    } else if (kind == PacketKind::Sm && hdr.payload_bytes >= sizeof(SmBody)) {
+      SmBody sm{};
+      std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
+      if (!peer_ready_.load(std::memory_order_relaxed) || peer_token_ != sm.subscriber_token ||
+          sm.consumed_pos > sent) {
+        return;
+      }
+      if (sm.window_capacity != peer_window_ || bool(hdr.flags & kFlagFixedSlots) != is_fixed_) {
+        set_sticky_error(Error::BadConfig);
+        return;
+      }
+      advance_acked(sm.consumed_pos);
+    } else if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
+      NakBody nak{};
+      std::memcpy(&nak, d.buffer + kSludHeaderBytes, sizeof(nak));
+      handle_retransmit_nak(nak, d.sender, now_ns);
+    }
+  }
+
  private:
   Result<void> drive(bool flush_data, detail::udp::ControlPoll poll) noexcept override {
     const std::uint64_t now_ns = now_monotonic_ns();
     if (admission_.expired(now_ns, is_peer_ready())) {
-      sticky_error_ = admission_.timeout_error;
-      return salias::unexpected(sticky_error_);
+      set_sticky_error(admission_.timeout_error);
+      return salias::unexpected(admission_.timeout_error);
     }
     if (poll != detail::udp::ControlPoll::AlreadyPolled &&
         control_due(now_ns, poll == detail::udp::ControlPoll::Automatic, is_peer_ready())) {
-      if (auto dr = drain_control_packets(now_ns); !dr) return salias::unexpected(dr.error());
+      if (auto dr = drain_control_socket_or_mux(now_ns); !dr) return salias::unexpected(dr.error());
     }
-    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    if (sticky_error() != Error::Ok) return salias::unexpected(sticky_error());
 
     std::uint64_t acked = 0;
     std::uint64_t sent = 0;
@@ -614,8 +943,9 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
 
     if (!sink_.has_targets()) return {};
 
+    const bool ready = peer_ready_.load(std::memory_order_relaxed);
     // 1. 0-RTT 建连保护：尚未收到 READY 时，随首个数据包前导发送（或按退避重发）HELLO
-    if (!peer_ready_) {
+    if (!ready) {
       if (last_hello_ns_ == 0 ||
           (now_ns - last_hello_ns_ >= rtt_.handshake_retry_ns()) ||
           (flush_data && sent == 0 && committed > 0 && !hello_pipelined_)) {
@@ -627,14 +957,16 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
     // 2. 冲刷 [sent, committed) 新提交区间（自动合并多帧至满 MTU 并单次 sendmmsg 下发）
     if (admission_.strict() && !is_peer_ready()) return {};
     if (flush_data && committed > sent) {
-      auto fl = flush_unsent_range(sent, committed, now_ns);
+      const bool allow_partial_tail =
+          (poll != detail::udp::ControlPoll::Automatic) || auto_flush_active();
+      auto fl = flush_unsent_range(sent, committed, now_ns, allow_partial_tail);
       if (!fl) return salias::unexpected(fl.error());
       read_cursors(acked, sent, committed);
     }
 
     // 3. Tail-Loss PTO 探测：存在在途未确认数据且超过 PTO 未发包时，发 24B 零净荷尾位置信标
     if (sent > acked && last_tx_ns_ != 0 && (now_ns - last_tx_ns_ >= rtt_.pto_ns())) {
-      if (!peer_ready_) {
+      if (!peer_ready_.load(std::memory_order_relaxed)) {
         (void)send_hello_packet(now_ns);
       }
       (void)send_tail_probe(sent, now_ns);
@@ -642,36 +974,13 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
     return {};
   }
 
- public:
-  [[nodiscard]] bool is_peer_ready() const noexcept override { return peer_ready_ && sticky_error_ == Error::Ok; }
-  [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept override {
-    std::uint64_t acked = 0;
-    std::uint64_t sent = 0;
-    std::uint64_t committed = 0;
-    read_cursors(acked, sent, committed);
-    if (sticky_error_ != Error::Ok) return {};
-    if (!sink_.has_targets()) return idle_timeout();
-    if (committed > sent) return {};
-    if (admission_.strict() && !is_peer_ready()) {
-      return admission_.next_timeout(last_hello_ns_, rtt_.handshake_retry_ns());
-    }
-    if (!peer_ready_ || sent > acked) {
-      const std::uint64_t now_ns = now_monotonic_ns();
-      const std::uint64_t target =
-          last_tx_ns_ + (peer_ready_ ? rtt_.pto_ns() : rtt_.handshake_retry_ns());
-      if (now_ns >= target) return std::chrono::nanoseconds::zero();
-      return std::chrono::nanoseconds(target - now_ns);
-    }
-    return std::chrono::milliseconds{10};
-  }
-
- private:
   Result<void> send_hello_packet(std::uint64_t now_ns) noexcept {
     CapacityHello hello{};
     auto pkt = build_hello_packet(hello, cfg_, schema_, wire_family_mode_, ring_capacity_units_,
                                   producer_id_, session_epoch_, admission_, now_ns, 0, auto_mtu_);
     last_hello_ns_ = now_ns;
     last_tx_ns_ = now_ns;
+    did_work_ = true;
     auto sent = sink_.send_packets(sock_, std::span<const PreparedPacket>(&pkt, 1));
     if (!sent) return salias::unexpected(sent.error());
     return {};
@@ -680,7 +989,7 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
   void handle_retransmit_nak(const NakBody& nak, const Ipv4Endpoint& requester,
                              std::uint64_t now_ns) noexcept {
     const auto token = nak.token_and_flags & ~kNakFlagNeedHello;
-    if (peer_ready_ && token != peer_token_) {
+    if (peer_ready_.load(std::memory_order_relaxed) && token != peer_token_) {
       if (token && (nak.token_and_flags & kNakFlagNeedHello)) lose_subscriber(requester, token);
       return;
     }
@@ -703,102 +1012,16 @@ class UdpSingleStreamTxCore : public UdpTxDataPlane {
 
   void lose_subscriber(Ipv4Endpoint peer, std::uint32_t token) noexcept {
     reset_subscriber(peer, token, Error::SessionLost);
-    sticky_error_ = Error::SessionLost;
-  }
-
-  Result<void> drain_control_packets(std::uint64_t now_ns) noexcept {
-    auto buf = rx_arena_.prepare(16);
-    auto got = sock_.recv_batch(buf);
-    if (!got) return salias::unexpected(got.error());
-    if (!*got) return {};
-    std::uint64_t acked, sent, committed;
-    read_cursors(acked, sent, committed);
-
-    for (std::size_t i = 0; i < *got; ++i) {
-      const auto& d = buf[i];
-      if (d.size < kSludHeaderBytes) continue;
-      SludHeader hdr{};
-      std::memcpy(&hdr, d.buffer, sizeof(hdr));
-      if (hdr.magic != kSludMagic || unpack_version(hdr.ver_kind) != kSludVersion) continue;
-      if (hdr.channel_id != cfg_.channel_id || hdr.producer_id != producer_id_) continue;
-      if (admission_.strict() && hdr.session_epoch != session_epoch_) continue;
-      if (sink_.primary_target().valid_port() &&
-          d.sender != sink_.primary_target()) continue;
-      const PacketKind kind = unpack_kind(hdr.ver_kind);
-      const bool require_crc = cfg_.enable_crc32c && kind != PacketKind::Ready;
-      if (!verify_incoming_crc(hdr, d.buffer, d.size, require_crc)) continue;
-
-      if (kind == PacketKind::Reset && hdr.payload_bytes >= sizeof(ResetBody)) {
-        if (hdr.session_epoch == 0 || hdr.session_epoch == session_epoch_) {
-          ResetBody rb{};
-          std::memcpy(&rb, d.buffer + kSludHeaderBytes, sizeof(rb));
-          sticky_error_ = static_cast<Error>(rb.error_code);
-          if (sticky_error_ == Error::Ok) sticky_error_ = Error::SessionLost;
-          return salias::unexpected(sticky_error_);
-        }
-        continue;
-      }
-
-      if (hdr.session_epoch != session_epoch_) continue;
-      if (!sink_.has_targets() && kind != PacketKind::Ready) continue;
-
-      if (kind == PacketKind::Ready && hdr.payload_bytes >= sizeof(ReadyBody)) {
-        MtuReady ready{};
-        const auto error = decode_ready(hdr, d.buffer + kSludHeaderBytes, ready);
-        const auto& rb = ready.base;
-        if (rb.consumed_pos > sent || (error != Error::Ok && !sink_.has_targets())) continue;
-        sticky_error_ = error;
-        if (error != Error::Ok) {
-          if (rb.subscriber_token) {
-            reset_subscriber(d.sender, rb.subscriber_token, error,
-                             (hdr.flags & kFlagCrc32c) != 0);
-          }
-          return unexpected(sticky_error_);
-        }
-        if (peer_ready_) {
-          if (rb.subscriber_token != peer_token_) lose_subscriber(d.sender, rb.subscriber_token);
-          else if (rb.window_capacity != peer_window_) sticky_error_ = Error::BadConfig;
-        }
-        if (sticky_error_ != Error::Ok) return unexpected(sticky_error_);
-        limit_mtu(ready.mtu_bytes);
-        sink_.add_or_update_peer(d.sender);
-        peer_window_ = rb.window_capacity;
-        peer_token_ = rb.subscriber_token;
-        peer_ready_ = true;
-        if (active_consumer_counter_ != nullptr) {
-          active_consumer_counter_->store(1u, std::memory_order_relaxed);
-        }
-        if (rb.window_capacity > 0) {
-          set_remote_window(static_cast<std::size_t>(rb.window_capacity));
-        }
-        advance_acked(rb.consumed_pos);
-        observe_echo(now_ns, rb.echo_ts_us);
-      } else if (kind == PacketKind::Sm && hdr.payload_bytes >= sizeof(SmBody)) {
-        SmBody sm{};
-        std::memcpy(&sm, d.buffer + kSludHeaderBytes, sizeof(sm));
-        if (!peer_ready_ || peer_token_ != sm.subscriber_token || sm.consumed_pos > sent) continue;
-        if (sm.window_capacity != peer_window_ || bool(hdr.flags & kFlagFixedSlots) != is_fixed_) {
-          sticky_error_ = Error::BadConfig;
-          return unexpected(sticky_error_);
-        }
-        advance_acked(sm.consumed_pos);
-      } else if (kind == PacketKind::Nak && hdr.payload_bytes >= sizeof(NakBody)) {
-        NakBody nak{};
-        std::memcpy(&nak, d.buffer + kSludHeaderBytes, sizeof(nak));
-        handle_retransmit_nak(nak, d.sender, now_ns);
-        if (sticky_error_ != Error::Ok) return unexpected(sticky_error_);
-      }
-    }
-    return {};
+    set_sticky_error(Error::SessionLost);
   }
 
   std::uint64_t peer_window_ = 0;
   std::uint32_t peer_token_ = 0;
-  bool peer_ready_ = false;
+  std::atomic<bool> peer_ready_{false};
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 统一单流/多 Lane 接收核心（编译期/配置期 O(1) 扁平 Lane 分发，零哈希表）
+// 统一单流/多 Lane 接收核心（支持独立 Socket、port_sharding 与 SharedUdpMux 共享端口多路复用）
 // ─────────────────────────────────────────────────────────────────────────────
 class UdpStreamRxCore {
  public:
@@ -819,6 +1042,14 @@ class UdpStreamRxCore {
     explicit LaneState(std::uint64_t seed = 1) noexcept : nak(seed) {}
   };
 
+  static std::size_t compute_rx_batch_limit(const UdpConfig& cfg) noexcept {
+    if (cfg.tuning.recv_batch_packets != 0) {
+      return std::clamp<std::size_t>(cfg.tuning.recv_batch_packets, 1u,
+                                     RecvBatchArena::kMaxBatchCap);
+    }
+    return (cfg.profile == Profile::LowLatency) ? 16u : 64u;
+  }
+
   UdpStreamRxCore(const UdpConfig& cfg, detail::SchemaDescriptor schema,
                   std::uint32_t wire_family_mode, bool is_fixed,
                   std::uint64_t window_capacity_units, std::size_t num_producers, UdpSocket sock,
@@ -830,14 +1061,38 @@ class UdpStreamRxCore {
         window_capacity_units_(window_capacity_units),
         subscriber_token_(subscriber_token(make_session_epoch(now_monotonic_ns() ^ 0xA5A5'5A5Aull))),
         is_multicast_(is_multicast),
+        rx_batch_limit_(compute_rx_batch_limit(cfg)),
         sock_(std::move(sock)),
+        cached_local_ep_(sock_.local_endpoint()),
         default_peer_(default_peer),
-        rx_arena_(cfg.mtu_bytes + 64u) {
+        rx_arena_(cfg.mtu_bytes + 64u, rx_batch_limit_) {
     lanes_.reserve(num_producers);
     for (std::size_t p = 0; p < num_producers; ++p) {
       lanes_.emplace_back(subscriber_token_ ^ (p + 1u) * 0x9E37'79B9ull);
       lanes_.back().sender_ep = default_peer_;
     }
+  }
+
+  ~UdpStreamRxCore() noexcept {
+    if (mux_) mux_->unregister_rx(cfg_.channel_id, this);
+  }
+
+  UdpStreamRxCore(const UdpStreamRxCore&) = delete;
+  UdpStreamRxCore& operator=(const UdpStreamRxCore&) = delete;
+
+  Result<void> attach_shared_mux(std::shared_ptr<SharedUdpMux> mux) noexcept {
+    if (!mux) return unexpected(Error::BadConfig);
+    try {
+      rx_inbox_.init(cfg_.mtu_bytes + 64u);
+    } catch (const std::bad_alloc&) {
+      return unexpected(Error::OutOfMemory);
+    }
+    auto reg = mux->register_rx(cfg_.channel_id, this, cfg_.mtu_bytes + 64u, rx_batch_limit_);
+    if (!reg) return reg;
+    mux_ = std::move(mux);
+    cached_local_ep_ = mux_->local_endpoint();
+    seen_mux_epoch_ = mux_->poll_epoch();
+    return {};
   }
 
   void bind_var_lanes(std::span<detail::udp::UdpVarRxRing> var_lanes) noexcept {
@@ -856,42 +1111,86 @@ class UdpStreamRxCore {
     return poll_group_.open(sock_, extra_socks_);
   }
 
-  Result<std::uint64_t> pump() noexcept {
+  [[nodiscard]] bool can_direct_ingest_on(std::thread::id caller_tid) const noexcept {
+    return caller_tid != std::thread::id{} &&
+           owner_thread_.load(std::memory_order_acquire) == caller_tid;
+  }
+
+  void enqueue_mux_rx(const IncomingDatagram& d) noexcept {
+    rx_inbox_.push(d);
+  }
+
+  /// 由 SharedUdpMux 在同线程单次 recvmmsg 后按 channel_id 直接回调分发（零二次拷贝）
+  void ingest_mux_datagram(const IncomingDatagram& d, std::uint64_t now_ns) noexcept {
+    if (!rx_inbox_.empty()) {
+      drain_queued_mux_rx(now_ns);
+    }
+    if (sticky_error_ != Error::Ok) return;
+    process_datagram(d, 0, now_ns);
+  }
+
+  void finish_mux_batch(std::uint64_t now_ns) noexcept {
+    if (sticky_error_ != Error::Ok) return;
+    finalize_batch_gaps(now_ns);
+  }
+
+  Result<std::uint64_t> pump(bool force_mux_poll = false) noexcept {
     if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
 
-    const std::size_t batch_limit = (cfg_.profile == Profile::LowLatency) ? 16u : 64u;
     std::uint64_t now_ns = 0;
 
-    auto drain_one = [&](UdpSocket& s, std::size_t sock_idx) noexcept -> Result<void> {
-      auto buf = rx_arena_.prepare(batch_limit);
-      auto got = s.recv_batch(buf);
-      if (!got) return salias::unexpected(got.error());
-      if (*got == 0) return {};
-      if (now_ns == 0) now_ns = now_monotonic_ns();
-      for (std::size_t i = 0; i < *got; ++i) {
-        process_datagram(buf[i], sock_idx, now_ns);
-        if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+    if (mux_) {
+      const std::thread::id self_tid = std::this_thread::get_id();
+      if (owner_thread_.load(std::memory_order_relaxed) != self_tid) {
+        owner_thread_.store(self_tid, std::memory_order_release);
       }
-      return {};
-    };
+      if (!rx_inbox_.empty()) {
+        drain_queued_mux_rx(now_ns);
+      }
+      const std::uint64_t cur_epoch = mux_->poll_epoch();
+      const bool same_thread_drained =
+          (mux_->last_poll_tid() == self_tid) && (seen_mux_epoch_ != cur_epoch);
+      if (force_mux_poll || !same_thread_drained) {
+        auto r = mux_->poll_once(self_tid, nullptr);
+        if (!r) return salias::unexpected(r.error());
+        if (*r != 0) now_ns = *r;
+      }
+      if (!rx_inbox_.empty()) {
+        drain_queued_mux_rx(now_ns);
+      }
+      seen_mux_epoch_ = mux_->poll_epoch();
+    } else {
+      auto drain_one = [&](UdpSocket& s, std::size_t sock_idx) noexcept -> Result<void> {
+        auto buf = rx_arena_.prepare(rx_batch_limit_);
+        auto got = s.recv_batch(buf);
+        if (!got) return salias::unexpected(got.error());
+        if (*got == 0) return {};
+        if (now_ns == 0) now_ns = now_monotonic_ns();
+        for (std::size_t i = 0; i < *got; ++i) {
+          process_datagram(buf[i], sock_idx, now_ns);
+          if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
+        }
+        return {};
+      };
 
-    std::uint64_t ready = 1;
-    if (!extra_socks_.empty()) {
-      auto mask = poll_group_.ready_mask();
-      if (!mask) return unexpected(mask.error());
-      ready = *mask;
+      std::uint64_t ready = 1;
+      if (!extra_socks_.empty()) {
+        auto mask = poll_group_.ready_mask();
+        if (!mask) return unexpected(mask.error());
+        ready = *mask;
+      }
+      const bool refresh = !extra_socks_.empty() && ready;
+      while (ready) {
+        const auto index = static_cast<std::size_t>(std::countr_zero(ready));
+        auto& socket = index ? extra_socks_[index - 1] : sock_;
+        if (auto result = drain_one(socket, index); !result) return unexpected(result.error());
+        ready &= ready - 1;
+      }
+      if (refresh) (void)poll_group_.ready_mask();
+      if (now_ns != 0) finalize_batch_gaps(now_ns);
     }
-    const bool refresh = !extra_socks_.empty() && ready;
-    while (ready) {
-      const auto index = static_cast<std::size_t>(std::countr_zero(ready));
-      auto& socket = index ? extra_socks_[index - 1] : sock_;
-      if (auto result = drain_one(socket, index); !result) return unexpected(result.error());
-      ready &= ready - 1;
-    }
-    // 清理水平触发队列中本轮已排空的事件，仍可读的分片会自动再次入队。
-    if (refresh) (void)poll_group_.ready_mask();
 
-    if (now_ns != 0) finalize_batch_gaps(now_ns);
+    if (sticky_error_ != Error::Ok) return salias::unexpected(sticky_error_);
 
     // 空轮询也可能读取上次收到的 TTL 帧，或重试因 SHM 背压而挂起的入站帧。
     const bool check_naks = has_active_nak();
@@ -919,7 +1218,7 @@ class UdpStreamRxCore {
     const std::uint64_t start = now_monotonic_ns();
     const auto limit_ns = timeout_ns(timeout);
     for (;;) {
-      auto p = pump();
+      auto p = pump(/*force_mux_poll=*/true);
       if (!p) return salias::unexpected(p.error());
       if (is_peer_ready()) return {};
       if (now_monotonic_ns() - start >= limit_ns) {
@@ -931,12 +1230,14 @@ class UdpStreamRxCore {
 
   [[nodiscard]] std::uint16_t mtu_bytes() const noexcept { return cfg_.mtu_bytes; }
   [[nodiscard]] Error sticky_error() const noexcept { return sticky_error_; }
-  [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return sock_.local_endpoint(); }
+  [[nodiscard]] EndpointAddress local_endpoint() const noexcept { return cached_local_ep_; }
   [[nodiscard]] int native_handle() const noexcept {
+    if (mux_) return mux_->native_handle();
     return extra_socks_.empty() ? sock_.native_handle() : poll_group_.native_handle();
   }
 
   [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
+    if (!rx_inbox_.empty()) return {};
     if (std::ranges::any_of(var_lanes_, &detail::udp::UdpVarRxRing::has_readable_frames)) return {};
     for (const auto& lane : fixed_lanes_) {
       std::uint64_t consumed, contiguous;
@@ -1001,8 +1302,7 @@ class UdpStreamRxCore {
     const PacketKind kind = unpack_kind(hdr.ver_kind);
     const bool require_crc = cfg_.enable_crc32c && kind != PacketKind::Hello;
     if (!verify_incoming_crc(hdr, d.buffer, d.size, require_crc)) {
-      // CRC 失败时 producer_id 也不可信。共享 socket 丢弃坏包，缺口由 NAK/PTO 修复。
-      if (cfg_.enable_crc32c && lanes_.size() == 1 &&
+      if (cfg_.enable_crc32c && !mux_ && lanes_.size() == 1 &&
           (!lanes_[0].schema_validated || d.sender == lanes_[0].sender_ep)) {
         sticky_error_ = Error::ChecksumMismatch;
       }
@@ -1040,16 +1340,13 @@ class UdpStreamRxCore {
       }
       const std::uint32_t my_token = subscriber_token_;
       if (rb.target_subscriber_token != 0 && rb.target_subscriber_token != my_token) {
-        return;  // 组播下针对其他慢订阅者的定向驱逐 RESET，本健康节点直接忽略
+        return;
       }
       fail_lane(lane, rb.error_code ? static_cast<Error>(rb.error_code) : Error::SessionLost);
       return;
     }
 
-    // 只让验证通过的 HELLO 建立反向路径，旧会话和未知来源不能重定向控制报文。
     if (!d.sender.valid_port()) return;
-    // 同一主机重启后临时源端口可能改变。仅让新会话的 HELLO 进入完整校验，
-    // 不允许其他端口改变既有会话的回包地址或通过畸形握手终止它。
     const bool changed_port = lane.schema_validated && d.sender != lane.sender_ep;
     if (lane.schema_validated) {
       if (rx_sock_idx != lane.rx_sock_idx || d.sender.ip_net() != lane.sender_ep.ip_net()) return;
@@ -1061,7 +1358,6 @@ class UdpStreamRxCore {
     }
     if (kind == PacketKind::Hello) {
       const bool peer_crc = (hdr.flags & kFlagCrc32c) != 0;
-      // 握手被拒时尚未写入接收环，允许修正配置的生产者重新握手。
       if (lane.error != Error::Ok && lane.active_epoch != 0) {
         send_reset(lane_idx, hdr.session_epoch, lane.error, d.sender, rx_sock_idx, peer_crc);
         return;
@@ -1089,8 +1385,8 @@ class UdpStreamRxCore {
                         required % detail::udp::kVarFrameAlign != 0 ||
                         required > hb.ring_capacity || required > window_capacity_units_)) ||
           (lane.schema_validated && hdr.session_epoch == lane.active_epoch &&
-           (lane.peer_mtu != hb.mtu_bytes || lane.auto_mtu != auto_mtu ||
-            lane.required_frame_bytes != required))) {
+            (lane.peer_mtu != hb.mtu_bytes || lane.auto_mtu != auto_mtu ||
+             lane.required_frame_bytes != required))) {
         if (err == Error::Ok) err = Error::BadConfig;
       }
       if (err != Error::Ok) {
@@ -1104,7 +1400,6 @@ class UdpStreamRxCore {
         fail_lane(lane, Error::SessionLost);
         return;
       }
-      // 新成员从组播 HELLO 指定的整帧边界开始。重复 HELLO 不得跳过现有成员的未读消息。
       if (is_multicast_ && !lane.schema_validated && hdr.stream_pos != 0) {
         if (is_fixed_) {
           fixed_lanes_[lane_idx].reset_session(fixed_lanes_[lane_idx].ctx, hdr.stream_pos);
@@ -1157,7 +1452,6 @@ class UdpStreamRxCore {
     }
 
     if (kind == PacketKind::Data) {
-      // 0-RTT 数据可能先于降 MTU 的 READY。超出本机预算的片段由 NAK/PTO 补发。
       if (lane.auto_mtu && d.size > cfg_.mtu_bytes) return;
       if (lane.schema_validated && d.size > lane.peer_mtu) {
         send_reset(lane_idx, hdr.session_epoch, Error::BadConfig, d.sender, rx_sock_idx);
@@ -1165,13 +1459,11 @@ class UdpStreamRxCore {
         return;
       }
       if (!lane.schema_validated) {
-        // 0-RTT 首包 HELLO 丢失而 DATA 先到：绝不交付未校验 Schema 的载荷，立即带 NEED_HELLO 请求补发
         send_nak(lane_idx, hdr.session_epoch, 0, 0, true, &d.sender, rx_sock_idx);
         return;
       }
       const std::span<const std::byte> payload(d.buffer + kSludHeaderBytes, hdr.payload_bytes);
 
-      // 处理 24B 零净荷 PTO 尾位置探测包（延迟至整批 recvmmsg 落环后统一判定，消除同批乱序假 NAK）
       if (payload.empty()) {
         lane.pto_probe_pos =
             lane.saw_pto_probe ? std::max(lane.pto_probe_pos, hdr.stream_pos) : hdr.stream_pos;
@@ -1231,7 +1523,6 @@ class UdpStreamRxCore {
             send_nak(idx, lane.active_epoch, cont, gap, false);
           }
         } else if (probe_pos == cont) {
-          // 所有数据均已收齐，说明此前反向 SM 可能丢失，立即补发 SM 解除发送端满窗等待
           send_sm(idx, cons);
         }
       }
@@ -1288,7 +1579,6 @@ class UdpStreamRxCore {
       fill_outgoing_iov(out, pkt);
       if (!active_sock.send_one(out)) sticky_error_ = Error::PlatformFail;
     }
-    // 组播 NAK 抑制：若配置了组播组，同时向对应分片组播组广播 NAK 以便同组兄弟订阅者抑制自身 NAK！
     if (multicast_also && is_multicast_ && active_mcast_peer.valid_port() &&
         active_mcast_peer != peer) {
       OutgoingDatagram mcast_out{};
@@ -1386,6 +1676,78 @@ class UdpStreamRxCore {
     send_control_to_producer(lane_idx, pkt, false, &sender, rx_sock_idx, force_crc);
   }
 
+  // 预分配无锁 SPSC 收件箱（生产者由 SharedUdpMux::mu_ 串行化，消费者为 RX 所属单线程），热路径零堆分配。
+  struct MuxRxInbox {
+    static constexpr std::size_t kSlots = 256;
+    static constexpr std::size_t kMask = kSlots - 1u;
+
+    struct SlotMeta {
+      std::size_t size = 0;
+      Ipv4Endpoint sender{};
+    };
+
+    void init(std::size_t max_pkt_bytes) {
+      stride = std::clamp<std::size_t>((max_pkt_bytes + 63u) & ~std::size_t{63u}, 2048u,
+                                       kMaxSludDatagramBytes);
+      slab.resize(stride * kSlots);
+      head.store(0, std::memory_order_relaxed);
+      tail.store(0, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+      return head.load(std::memory_order_relaxed) == tail.load(std::memory_order_acquire);
+    }
+
+    void push(const IncomingDatagram& d) noexcept {
+      if (d.size == 0 || d.size > stride || slab.empty()) return;
+      const std::uint64_t t = tail.load(std::memory_order_relaxed);
+      const std::uint64_t h = head.load(std::memory_order_acquire);
+      if (t - h >= kSlots) return;
+      const std::size_t idx = static_cast<std::size_t>(t) & kMask;
+      std::memcpy(slab.data() + idx * stride, d.buffer, d.size);
+      meta[idx] = SlotMeta{.size = d.size, .sender = d.sender};
+      tail.store(t + 1u, std::memory_order_release);
+    }
+
+    template <class Fn>
+    bool drain(Fn&& fn) noexcept {
+      std::uint64_t h = head.load(std::memory_order_relaxed);
+      const std::uint64_t t = tail.load(std::memory_order_acquire);
+      if (h == t) return false;
+      while (h < t) {
+        const std::size_t idx = static_cast<std::size_t>(h) & kMask;
+        IncomingDatagram d{
+            .buffer = slab.data() + idx * stride,
+            .capacity = stride,
+            .size = meta[idx].size,
+            .sender = meta[idx].sender,
+        };
+        fn(d);
+        ++h;
+      }
+      head.store(h, std::memory_order_release);
+      return true;
+    }
+
+    std::size_t stride = 0;
+    std::vector<std::byte> slab{};
+    std::array<SlotMeta, kSlots> meta{};
+    alignas(64) std::atomic<std::uint64_t> head{0};
+    alignas(64) std::atomic<std::uint64_t> tail{0};
+  };
+
+  void drain_queued_mux_rx(std::uint64_t& now_ns) noexcept {
+    const bool any = rx_inbox_.drain([&](const IncomingDatagram& d) noexcept {
+      if (now_ns == 0) now_ns = now_monotonic_ns();
+      if (sticky_error_ == Error::Ok) {
+        process_datagram(d, 0, now_ns);
+      }
+    });
+    if (any && sticky_error_ == Error::Ok) {
+      finalize_batch_gaps(now_ns);
+    }
+  }
+
   UdpConfig cfg_;
   detail::SchemaDescriptor schema_;
   std::uint32_t wire_family_mode_ = 0;
@@ -1393,8 +1755,14 @@ class UdpStreamRxCore {
   std::uint64_t window_capacity_units_ = 0;
   std::uint32_t subscriber_token_ = 1;
   bool is_multicast_ = false;
+  std::size_t rx_batch_limit_ = 64;
 
   UdpSocket sock_;
+  EndpointAddress cached_local_ep_{};
+  std::shared_ptr<SharedUdpMux> mux_{};
+  std::uint64_t seen_mux_epoch_ = 0;
+  std::atomic<std::thread::id> owner_thread_{};
+  MuxRxInbox rx_inbox_{};
   std::vector<UdpSocket> extra_socks_{};
   RxPollGroup poll_group_;
   Ipv4Endpoint default_peer_{};

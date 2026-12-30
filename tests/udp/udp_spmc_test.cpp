@@ -1390,4 +1390,111 @@ TEST(UdpSpmcTest, MulticastRxIsolatesDistinctGroupsSharingSamePort) {
 }
 #endif
 
+TEST(UdpSpmcTest, MultiUnicastSharedIovBatchesLargeFanoutAndTargetedBatchRetransmit) {
+  EXPECT_GE(salias::udp::platform_max_mmsg_vlen(), 16u);
+
+  constexpr std::size_t kPeers = 8;
+  constexpr std::size_t kMessages = 640;
+  constexpr std::size_t kPayloadBytes = 168;
+
+  using RawSpmc = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
+                                  salias::Transport::Udp>;
+  using RawSpsc = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                                  salias::Transport::Udp>;
+
+  std::vector<RawSpsc> rx_chs;
+  std::vector<salias::Subscriber<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                                 salias::Transport::Udp>>
+      subs;
+  rx_chs.reserve(kPeers);
+  subs.reserve(kPeers);
+
+  salias::UdpConfig rx_base{
+      .channel_id = 3190,
+      .local = {"127.0.0.1", 0},
+      .ring_bytes = 512u << 10,
+      .enable_crc32c = true,
+      .nak_delay = 20us,
+  };
+  for (std::size_t i = 0; i < kPeers; ++i) {
+    auto ch = RawSpsc::create(rx_base).value();
+    subs.push_back(ch.subscriber().value());
+    rx_chs.push_back(std::move(ch));
+  }
+
+  // Peer 0 置于周期丢包代理后（触发多包 NAK 批量定向补包），Peer 1 置于零丢包统计代理后（验证健康节点 0 重传污染）
+  CountingUdpProxy lossy_proxy(rx_chs[0].local_endpoint(), /*drop_every_nth_data=*/6);
+  CountingUdpProxy healthy_proxy(rx_chs[1].local_endpoint(), /*drop_every_nth_data=*/0);
+
+  std::vector<salias::EndpointAddress> peers;
+  peers.push_back(lossy_proxy.endpoint());
+  peers.push_back(healthy_proxy.endpoint());
+  for (std::size_t i = 2; i < kPeers; ++i) {
+    peers.push_back(rx_chs[i].local_endpoint());
+  }
+
+  salias::UdpConfig tx_cfg = rx_base;
+  tx_cfg.num_consumers = static_cast<std::uint16_t>(kPeers);
+  tx_cfg.fanout = salias::UdpFanout::MultiUnicast;
+  tx_cfg.unicast_peers = peers;
+  tx_cfg.profile = salias::Profile::Throughput;
+  // 故意将 max_mmsg_vlen 设为 24（小于 batch * kPeers），同时覆盖跨分段共享 iovec sendmmsg 切分路径
+  tx_cfg.tuning.max_mmsg_vlen = 24;
+  tx_cfg.tuning.coalesce_batch_packets = 8;
+
+  auto tx_ch = RawSpmc::connect(tx_cfg).value();
+  auto pub = tx_ch.publisher().value();
+
+  const auto hs_dl = std::chrono::steady_clock::now() + 2s;
+  while (!pub.wait_ready(0ms) && std::chrono::steady_clock::now() < hs_dl) {
+    (void)pub.progress();
+    for (auto& s : subs) (void)s.progress();
+    std::this_thread::sleep_for(50us);
+  }
+  ASSERT_TRUE(pub.wait_ready(0ms));
+
+  std::array<std::size_t, kPeers> got_counts{};
+  std::vector<std::byte> buf(kPayloadBytes);
+
+  auto poll_all = [&]() {
+    for (std::size_t p = 0; p < kPeers; ++p) {
+      subs[p].poll<64>([&, p](const salias::Message& msg) noexcept {
+        ASSERT_EQ(msg.payload.size(), kPayloadBytes);
+        std::uint64_t seq = 0;
+        std::memcpy(&seq, msg.payload.data(), sizeof(seq));
+        EXPECT_EQ(seq, got_counts[p]);
+        EXPECT_EQ(msg.payload.back(), static_cast<std::byte>((seq * 13u) & 0xFFu));
+        ++got_counts[p];
+      });
+    }
+  };
+
+  for (std::size_t i = 0; i < kMessages; ++i) {
+    const std::uint64_t seq = i;
+    std::memcpy(buf.data(), &seq, sizeof(seq));
+    std::fill(buf.begin() + sizeof(seq), buf.end(), static_cast<std::byte>((seq * 13u) & 0xFFu));
+    while (!pub.send(buf)) {
+      (void)pub.progress();
+      poll_all();
+    }
+    if ((i & 31u) == 31u) poll_all();
+  }
+  ASSERT_TRUE(pub.progress());
+
+  const auto dl = std::chrono::steady_clock::now() + 3s;
+  while (std::ranges::any_of(got_counts, [](std::size_t c) { return c < kMessages; }) &&
+         std::chrono::steady_clock::now() < dl) {
+    (void)pub.progress();
+    poll_all();
+    std::this_thread::sleep_for(50us);
+  }
+
+  for (std::size_t p = 0; p < kPeers; ++p) {
+    EXPECT_EQ(got_counts[p], kMessages) << "peer index " << p;
+  }
+  EXPECT_GT(lossy_proxy.dropped_packets(), 0u);
+  EXPECT_GT(lossy_proxy.retransmit_packets(), 0u);
+  EXPECT_EQ(healthy_proxy.retransmit_packets(), 0u);
+}
+
 }  // namespace

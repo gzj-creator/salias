@@ -131,8 +131,8 @@ REMOVED_TYPE_EXPRESSIONS = {
 REMOVED_TYPE_EXPRESSIONS.update({f"salias::{name}": f"salias::{name}" for name in V7_REMOVED})
 NEGATIVE_CONTRACT_TESTS = {REMOVED_TEST}
 CODE_ROOTS = ("include", "src", "tests", "checks/modules", "checks/consumer", "bench", "example")
-EXPECTED_COUNTS = {"core": 41, "compat": 0, "extras": 0, "removed": 36}
-EXPECTED_MODULE_COUNTS = {"core": 41, "extras": 0}
+EXPECTED_COUNTS = {"core": 42, "compat": 0, "extras": 0, "removed": 36}
+EXPECTED_MODULE_COUNTS = {"core": 42, "extras": 0}
 FREEZE_PACKAGING_FILES = ("mcpp.toml", "build.mcpp")
 
 

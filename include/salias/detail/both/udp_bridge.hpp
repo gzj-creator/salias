@@ -19,9 +19,9 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -40,7 +40,20 @@
 namespace salias::detail::both {
 
 inline constexpr std::size_t kMaxStepBatch = 64;
+inline constexpr std::size_t kMaxBridgeBatchCap = 256;
 inline constexpr std::size_t kIngressLaneBatch = 16;
+
+inline constexpr std::size_t normalize_bridge_step_batch(std::uint16_t configured) noexcept {
+  return configured == 0
+             ? kMaxStepBatch
+             : std::clamp<std::size_t>(configured, 1u, kMaxBridgeBatchCap);
+}
+
+inline constexpr std::size_t normalize_ingress_lane_batch(std::uint16_t configured) noexcept {
+  return configured == 0
+             ? kIngressLaneBatch
+             : std::clamp<std::size_t>(configured, 1u, kMaxBridgeBatchCap);
+}
 
 /// 非模板不透明后台 I/O 泵运行器（所有 OS 线程绑核与 cpu_relax 封装在 src/both/bridge_runner.cpp）
 class BridgePump {
@@ -53,7 +66,9 @@ class BridgePump {
   BridgePump& operator=(const BridgePump&) = delete;
 
   static Result<BridgePump> start(std::shared_ptr<BridgeState> engine, IoWaitPolicy wait_policy,
-                                  int cpu_index) noexcept;
+                                  int cpu_index, std::uint32_t spin_budget_us = 50,
+                                  std::uint32_t idle_sleep_us = 0,
+                                  bool ingress = false) noexcept;
   void stop() noexcept;
   [[nodiscard]] bool running() const noexcept;
 
@@ -69,9 +84,11 @@ class BridgePump {
 // 具名 IPC 保持原 Mode。保留槽在发布 ready 之前标记，仅桥接入口可领取。
 struct BridgeAccess {
   template <Mode M, class Schema>
-  static Result<Channel<M, Schema>> create(const Config& config, bool open_existing, bool ingress) {
+  static Result<Channel<M, Schema>> create(const Config& config, bool open_existing,
+                                           bool ingress) noexcept {
     const auto bridge = ingress ? ShmBridgeSlot::Ingress : ShmBridgeSlot::Egress;
-    auto raw = Channel<M>::create_with_schema(config, channel_schema<Schema>(), open_existing, bridge);
+    auto raw = Channel<M>::create_with_schema(config, channel_schema<Schema>(), open_existing,
+                                              bridge);
     if (!raw) return unexpected(raw.error());
     return Channel<M, Schema>(std::move(*raw));
   }
@@ -85,7 +102,7 @@ struct BridgeAccess {
   }
 
   template <Mode M, class Schema>
-  static Result<Subscriber<M, Schema>> subscribe(Channel<M, Schema>& ch) {
+  static Result<Subscriber<M, Schema>> subscribe(Channel<M, Schema>& ch) noexcept {
     if constexpr (std::same_as<Schema, RawPayloadSchema>) {
       return ch.open_subscriber(true);
     } else {
@@ -96,12 +113,11 @@ struct BridgeAccess {
   }
 };
 
-inline UdpConfig egress_config(const UdpConfig& udp_cfg) {
-  UdpConfig eff = udp_cfg;
-  if (eff.num_consumers == 1) {
-    eff.num_consumers = eff.fanout == UdpFanout::Unicast && eff.unicast_peers.empty() ? 1 : 64;
+inline std::uint16_t resolve_egress_consumers(const UdpConfig& udp_cfg) noexcept {
+  if (udp_cfg.num_consumers == 1) {
+    return (udp_cfg.fanout == UdpFanout::Unicast && udp_cfg.unicast_peers.empty()) ? 1u : 64u;
   }
-  return eff;
+  return udp_cfg.num_consumers;
 }
 
 // UDP 端点本身持有通道状态。定长与变长桥共用端点的地址和调度接口。
@@ -146,34 +162,42 @@ class VarEgressEngine : public EgressEngine {
 
   static Result<std::shared_ptr<VarEgressEngine>> create(
       ShmSub shm_sub, const UdpConfig& udp_cfg, std::size_t publication_window,
-      BothBackpressurePolicy bp_policy) {
+      BothBackpressurePolicy bp_policy, std::uint16_t step_batch = 0) noexcept {
     constexpr auto schema = channel_schema<Schema>();
-    const auto eff = egress_config(udp_cfg);
-    const bool multi_remote = eff.num_consumers > 1;
-    const Mode wire_mode = eff.num_producers > 1
+    const std::uint16_t eff_consumers = resolve_egress_consumers(udp_cfg);
+    const bool multi_remote = eff_consumers > 1;
+    const Mode wire_mode = udp_cfg.num_producers > 1
         ? (multi_remote ? Mode::FifoMpmc : Mode::FifoMpsc)
         : (multi_remote ? Mode::FifoSpmc : Mode::FifoSpsc);
-    auto udp_state =
-        detail::udp::open_var_udp_channel(wire_mode, eff, schema, /*is_connect=*/true);
+    auto udp_state = detail::udp::open_var_udp_channel(
+        wire_mode, udp_cfg, schema, /*is_connect=*/true, eff_consumers);
     if (!udp_state) return unexpected(udp_state.error());
     const auto maximum_frame = schema.typed ? udp::var_frame_bytes(schema.payload_size, true)
                                             : publication_window & ~(udp::kVarFrameAlign - 1u);
     const auto required = bp_policy == BothBackpressurePolicy::StrictReliable ? maximum_frame : 0;
-    auto pub_bind = udp::open_var_udp_publisher(*udp_state, eff.producer_id, required);
+    auto pub_bind = udp::open_var_udp_publisher(*udp_state, udp_cfg.producer_id, required);
     if (!pub_bind) return unexpected(pub_bind.error());
 
+#if defined(__cpp_exceptions)
     try {
-      auto eng = std::make_shared<VarEgressEngine>(std::move(shm_sub), std::move(*pub_bind), bp_policy);
-      return eng;
+#endif
+      return std::make_shared<VarEgressEngine>(
+          std::move(shm_sub), std::move(*pub_bind), bp_policy,
+          normalize_bridge_step_batch(step_batch));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
     }
+#endif
   }
 
-  VarEgressEngine(ShmSub shm_sub, detail::udp::VarTxBinding pub_bind, BothBackpressurePolicy bp_policy) noexcept
+  VarEgressEngine(ShmSub shm_sub, detail::udp::VarTxBinding pub_bind,
+                  BothBackpressurePolicy bp_policy,
+                  std::size_t step_batch = kMaxStepBatch) noexcept
       : EgressEngine(bp_policy, std::move(pub_bind.handle)),
         shm_sub_(std::move(shm_sub)),
-        udp_ring_(pub_bind.ring) {}
+        udp_ring_(pub_bind.ring),
+        step_batch_(step_batch) {}
 
  private:
   bool has_local_work() const noexcept override {
@@ -193,7 +217,7 @@ class VarEgressEngine : public EgressEngine {
     }
 
     bool did_work = false;
-    for (std::size_t i = 0; i < kMaxStepBatch; ++i) {
+    for (std::size_t i = 0; i < step_batch_; ++i) {
       if (!pending_) pending_ = reader.try_recv();
       const auto& message = pending_;
       if (!message) break;
@@ -240,6 +264,7 @@ class VarEgressEngine : public EgressEngine {
 
   ShmSub shm_sub_;
   detail::udp::UdpVarTxRing* udp_ring_ = nullptr;
+  std::size_t step_batch_ = kMaxStepBatch;
   std::optional<Message> pending_{};
 };
 
@@ -249,30 +274,39 @@ class VarIngressEngine : public IngressEngine {
   using ShmPub = Publisher<M, Schema, Transport::Ipc>;
 
   static Result<std::shared_ptr<VarIngressEngine>> create(
-      ShmPub shm_pub, const UdpConfig& udp_cfg, BothBackpressurePolicy bp_policy) {
+      ShmPub shm_pub, const UdpConfig& udp_cfg, BothBackpressurePolicy bp_policy,
+      std::uint16_t step_batch = 0, std::uint16_t lane_batch = 0) noexcept {
     constexpr auto schema = channel_schema<Schema>();
-    UdpConfig eff = udp_cfg;
-    eff.num_consumers = 1;
-    const Mode wire_mode = (eff.num_producers > 1) ? Mode::FifoMpsc : Mode::FifoSpsc;
-    auto udp_state =
-        detail::udp::open_var_udp_channel(wire_mode, eff, schema, /*is_connect=*/false);
+    const Mode wire_mode = (udp_cfg.num_producers > 1) ? Mode::FifoMpsc : Mode::FifoSpsc;
+    auto udp_state = detail::udp::open_var_udp_channel(
+        wire_mode, udp_cfg, schema, /*is_connect=*/false, /*override_consumers=*/1u);
     if (!udp_state) return unexpected(udp_state.error());
     auto sub_bind = detail::udp::open_var_udp_subscriber(*udp_state, 0);
     if (!sub_bind) return unexpected(sub_bind.error());
 
+#if defined(__cpp_exceptions)
     try {
-      return std::make_shared<VarIngressEngine>(std::move(shm_pub), std::move(*sub_bind), bp_policy);
+#endif
+      return std::make_shared<VarIngressEngine>(
+          std::move(shm_pub), std::move(*sub_bind), bp_policy,
+          normalize_bridge_step_batch(step_batch), normalize_ingress_lane_batch(lane_batch));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
     }
+#endif
   }
 
-  VarIngressEngine(ShmPub shm_pub, detail::udp::VarRxBinding rx_bind, BothBackpressurePolicy bp_policy) noexcept
+  VarIngressEngine(ShmPub shm_pub, detail::udp::VarRxBinding rx_bind,
+                   BothBackpressurePolicy bp_policy, std::size_t step_batch = kMaxStepBatch,
+                   std::size_t lane_batch = kIngressLaneBatch) noexcept
       : IngressEngine(bp_policy, std::move(rx_bind.handle)),
         shm_pub_(std::move(shm_pub)),
         lanes_(rx_bind.lanes),
         last_sm_pos_(rx_bind.last_sm_pos),
-        sm_threshold_(rx_bind.sm_threshold_bytes) {}
+        sm_threshold_(rx_bind.sm_threshold_bytes),
+        step_batch_(step_batch),
+        lane_batch_(lane_batch) {}
 
  private:
   [[nodiscard]] bool has_buffered_work() const noexcept {
@@ -298,14 +332,14 @@ class VarIngressEngine : public IngressEngine {
             : pumped_now;
     std::size_t count = 0;
     std::size_t empty = 0;
-    const auto lane_limit = lanes_.size() == 1 ? kMaxStepBatch : kIngressLaneBatch;
-    while (count < kMaxStepBatch && empty < lanes_.size()) {
+    const auto lane_limit = lanes_.size() == 1 ? step_batch_ : lane_batch_;
+    while (count < step_batch_ && empty < lanes_.size()) {
       const auto idx = rr_;
       auto& lane = lanes_[idx];
       if (++rr_ == lanes_.size()) rr_ = 0;
       if (pending_ && pending_->next_position <= lane.consumed_head()) pending_.reset();
       if constexpr (std::same_as<Schema, RawPayloadSchema>) {
-        const auto limit = std::min(kMaxStepBatch - count, lane_limit);
+        const auto limit = std::min(step_batch_ - count, lane_limit);
         // 背压期间保留同一条流的只读前缀。GAP 跳读后原描述符立即失效。
         if (retry_frames_ && retry_position_ != lane.read_cursor()) retry_frames_ = 0;
         auto frames = std::exchange(retry_frames_, 0u);
@@ -393,7 +427,10 @@ class VarIngressEngine : public IngressEngine {
   std::span<detail::udp::UdpVarRxRing> lanes_{};
   std::uint64_t* last_sm_pos_ = nullptr;
   std::size_t sm_threshold_ = 0;
-  std::array<std::span<const std::byte>, std::same_as<Schema, RawPayloadSchema> ? kMaxStepBatch : 0>
+  std::size_t step_batch_ = kMaxStepBatch;
+  std::size_t lane_batch_ = kIngressLaneBatch;
+  std::array<std::span<const std::byte>,
+             std::same_as<Schema, RawPayloadSchema> ? kMaxBridgeBatchCap : 0>
       batch_{};
   std::size_t rr_ = 0;
   std::size_t retry_frames_ = 0;
@@ -415,24 +452,36 @@ class FixedEgressEngine : public EgressEngine {
   using TxRing = udp::UdpFixedTxRing<sizeof(T), kSlots, alignof(T)>;
 
   static Result<std::shared_ptr<FixedEgressEngine>> create(
-      ShmSub shm_sub, const UdpConfig& udp_cfg, BothBackpressurePolicy policy) {
-    const auto cfg = egress_config(udp_cfg);
-    const auto topology = cfg.num_producers > 1
-        ? (cfg.num_consumers > 1 ? FixedTopology::Mpmc : FixedTopology::Mpsc)
-        : (cfg.num_consumers > 1 ? FixedTopology::Spmc : FixedTopology::Spsc);
-    auto channel = udp::open_fixed_udp_channel(static_cast<std::uint8_t>(topology), cfg,
-        schema_descriptor<Schema>(), kSlots, cfg.num_producers, cfg.num_consumers, true);
+      ShmSub shm_sub, const UdpConfig& udp_cfg, BothBackpressurePolicy policy,
+      std::uint16_t step_batch = 0) noexcept {
+    const std::uint16_t eff_consumers = resolve_egress_consumers(udp_cfg);
+    const auto topology = udp_cfg.num_producers > 1
+        ? (eff_consumers > 1 ? FixedTopology::Mpmc : FixedTopology::Mpsc)
+        : (eff_consumers > 1 ? FixedTopology::Spmc : FixedTopology::Spsc);
+    auto channel = udp::open_fixed_udp_channel(
+        static_cast<std::uint8_t>(topology), udp_cfg, schema_descriptor<Schema>(), kSlots,
+        udp_cfg.num_producers, eff_consumers, /*is_connect=*/true);
     if (!channel) return unexpected(channel.error());
-    auto engine = std::make_shared<FixedEgressEngine>(std::move(shm_sub), policy);
-    auto tx = udp::open_fixed_udp_publisher(*channel, cfg.producer_id,
-                                            udp::make_fixed_tx_ops(&engine->ring_), engine->strict());
-    if (!tx) return unexpected(tx.error());
-    engine->tx_ = std::move(*tx);
-    return engine;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+      auto engine = std::make_shared<FixedEgressEngine>(
+          std::move(shm_sub), policy, normalize_bridge_step_batch(step_batch));
+      auto tx = udp::open_fixed_udp_publisher(
+          *channel, udp_cfg.producer_id, udp::make_fixed_tx_ops(&engine->ring_), engine->strict());
+      if (!tx) return unexpected(tx.error());
+      engine->tx_ = std::move(*tx);
+      return engine;
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+      return unexpected(Error::OutOfMemory);
+    }
+#endif
   }
 
-  FixedEgressEngine(ShmSub shm_sub, BothBackpressurePolicy policy)
-      : EgressEngine(policy), shm_sub_(std::move(shm_sub)) {}
+  FixedEgressEngine(ShmSub shm_sub, BothBackpressurePolicy policy,
+                    std::size_t step_batch = kMaxStepBatch) noexcept
+      : EgressEngine(policy), shm_sub_(std::move(shm_sub)), step_batch_(step_batch) {}
 
  private:
   bool has_local_work() const noexcept override {
@@ -454,7 +503,7 @@ class FixedEgressEngine : public EgressEngine {
     }
     auto& reader = shm_sub_.consumer_;
     bool did_work = false;
-    for (std::size_t i = 0; i < kMaxStepBatch; ++i) {
+    for (std::size_t i = 0; i < step_batch_; ++i) {
       // 私有发送环只有本线程写入。先查窗口，避免阻塞时持有未释放的 SHM 借用。
       if (strict() && !ring_.has_space()) {
         (void)finish_frame(Error::BackPressured);
@@ -488,6 +537,7 @@ class FixedEgressEngine : public EgressEngine {
 
   ShmSub shm_sub_;
   TxRing ring_;
+  std::size_t step_batch_ = kMaxStepBatch;
 };
 
 template <class ShmFixedChannel>
@@ -500,24 +550,47 @@ class FixedIngressEngine : public IngressEngine {
   using RxRing = udp::UdpFixedRxRing<sizeof(T), kSlots, alignof(T)>;
 
   static Result<std::shared_ptr<FixedIngressEngine>> create(
-      ShmPub shm_pub, const UdpConfig& cfg, BothBackpressurePolicy policy) {
+      ShmPub shm_pub, const UdpConfig& cfg, BothBackpressurePolicy policy,
+      std::uint16_t step_batch = 0, std::uint16_t lane_batch = 0) noexcept {
     const auto topology = cfg.num_producers > 1 ? FixedTopology::Mpsc : FixedTopology::Spsc;
-    auto channel = udp::open_fixed_udp_channel(static_cast<std::uint8_t>(topology), cfg,
-        schema_descriptor<Schema>(), kSlots, cfg.num_producers, 1, false);
+    auto channel = udp::open_fixed_udp_channel(
+        static_cast<std::uint8_t>(topology), cfg, schema_descriptor<Schema>(), kSlots,
+        cfg.num_producers, 1, /*is_connect=*/false);
     if (!channel) return unexpected(channel.error());
-    auto engine = std::make_shared<FixedIngressEngine>(std::move(shm_pub), cfg.num_producers, policy);
-    std::vector<udp::FixedRxLaneOps> ops;
-    ops.reserve(cfg.num_producers);
-    for (auto& lane : engine->lanes_) ops.push_back(udp::make_fixed_rx_lane_ops(&lane));
-    auto rx = udp::open_fixed_udp_subscriber(*channel, 0, ops);
-    if (!rx) return unexpected(rx.error());
-    engine->rx_ = std::move(*rx);
-    return engine;
+#if defined(__cpp_exceptions)
+    try {
+#endif
+      auto engine = std::make_shared<FixedIngressEngine>(
+          std::move(shm_pub), policy, cfg.num_producers,
+          normalize_bridge_step_batch(step_batch), normalize_ingress_lane_batch(lane_batch),
+          udp::fixed_udp_sm_divisor((*channel).get()));
+      std::vector<udp::FixedRxLaneOps> ops;
+      ops.reserve(cfg.num_producers);
+      for (auto& lane : engine->lanes_) {
+        ops.push_back(udp::make_fixed_rx_lane_ops(&lane));
+      }
+      auto rx = udp::open_fixed_udp_subscriber(*channel, 0, ops);
+      if (!rx) return unexpected(rx.error());
+      engine->rx_ = std::move(*rx);
+      return engine;
+#if defined(__cpp_exceptions)
+    } catch (const std::bad_alloc&) {
+      return unexpected(Error::OutOfMemory);
+    }
+#endif
   }
 
-  FixedIngressEngine(ShmPub shm_pub, std::size_t producers, BothBackpressurePolicy policy)
-      : IngressEngine(policy), shm_pub_(std::move(shm_pub)),
-        lanes_(producers), last_sm_(producers) {}
+  FixedIngressEngine(ShmPub shm_pub, BothBackpressurePolicy policy, std::size_t producers,
+                     std::size_t step_batch = kMaxStepBatch,
+                     std::size_t lane_batch = kIngressLaneBatch,
+                     std::size_t sm_divisor = 4)
+      : IngressEngine(policy),
+        shm_pub_(std::move(shm_pub)),
+        lanes_(producers),
+        last_sm_(producers),
+        step_batch_(step_batch),
+        lane_batch_(lane_batch),
+        sm_threshold_slots_(std::max<std::size_t>(1, kSlots / std::max<std::size_t>(1, sm_divisor))) {}
 
  private:
   [[nodiscard]] bool has_buffered_work() const noexcept {
@@ -539,11 +612,11 @@ class FixedIngressEngine : public IngressEngine {
     // 每批只收包一次。严格背压时保持当前槽，直到 SHM 成功提交后才归还窗口。
     std::size_t empty = 0;
     std::size_t count = 0;
-    const auto lane_limit = lanes_.size() == 1 ? kMaxStepBatch : kIngressLaneBatch;
-    while (count < kMaxStepBatch && empty < lanes_.size()) {
+    const auto lane_limit = lanes_.size() == 1 ? step_batch_ : lane_batch_;
+    while (count < step_batch_ && empty < lanes_.size()) {
       const auto index = next_;
       auto& lane = lanes_[index];
-      const auto limit = std::min({lane.readable_slots(), kMaxStepBatch - count, lane_limit});
+      const auto limit = std::min({lane.readable_slots(), step_batch_ - count, lane_limit});
       if (++next_ == lanes_.size()) next_ = 0;
       if (!limit) {
         ++empty;
@@ -565,7 +638,7 @@ class FixedIngressEngine : public IngressEngine {
       }
       count += burst;
       const auto consumed = lane.consumed_head();
-      if (consumed - last_sm_[index] >= std::max<std::size_t>(1, kSlots / 4)) {
+      if (consumed - last_sm_[index] >= sm_threshold_slots_) {
         udp::notify_udp_rx_consumed(rx_.get(), index, consumed);
         last_sm_[index] = consumed;
       }
@@ -590,6 +663,9 @@ class FixedIngressEngine : public IngressEngine {
   ShmPub shm_pub_;
   std::vector<RxRing> lanes_;
   std::vector<std::uint64_t> last_sm_;
+  std::size_t step_batch_ = kMaxStepBatch;
+  std::size_t lane_batch_ = kIngressLaneBatch;
+  std::size_t sm_threshold_slots_ = 1;
   std::size_t next_ = 0;
 };
 
@@ -635,12 +711,15 @@ class ExternalBridgeBase {
   explicit ExternalBridgeBase(std::shared_ptr<BridgeState> engine) noexcept
       : engine_(std::move(engine)) {}
 
-  Result<void> start(BothDriveMode mode, IoWaitPolicy wait, int cpu) noexcept {
+  Result<void> start(BothDriveMode mode, IoWaitPolicy wait, int cpu,
+                     std::uint32_t spin_budget_us = 50, std::uint32_t idle_sleep_us = 0,
+                     bool ingress = false) noexcept {
     if (mode != BothDriveMode::DedicatedThread && mode != BothDriveMode::Inline) {
       return unexpected(Error::BadConfig);
     }
     if (mode == BothDriveMode::DedicatedThread) {
-      auto started = BridgePump::start(engine_, wait, cpu);
+      auto started =
+          BridgePump::start(engine_, wait, cpu, spin_budget_us, idle_sleep_us, ingress);
       if (!started) return unexpected(started.error());
       pump_ = std::move(*started);
     }
@@ -665,7 +744,9 @@ class UdpEgressBridge : public detail::both::ExternalBridgeBase {
                                         IoWaitPolicy wait_policy = IoWaitPolicy::AdaptiveSpin,
                                         BothBackpressurePolicy bp =
                                             BothBackpressurePolicy::StrictReliable,
-                                        int cpu_index = -1) {
+                                        int cpu_index = -1,
+                                        std::uint32_t spin_budget_us = 50,
+                                        std::uint32_t idle_sleep_us = 0) noexcept {
     if (drive_mode != BothDriveMode::DedicatedThread && drive_mode != BothDriveMode::Inline) {
       return unexpected(Error::BadConfig);
     }
@@ -684,7 +765,8 @@ class UdpEgressBridge : public detail::both::ExternalBridgeBase {
         std::move(*shm_sub), udp_cfg, shm_ch->publication_window(), bp);
     if (!eng) return unexpected(eng.error());
     UdpEgressBridge bridge(std::move(*eng));
-    auto started = bridge.start(drive_mode, wait_policy, cpu_index);
+    auto started = bridge.start(drive_mode, wait_policy, cpu_index, spin_budget_us, idle_sleep_us,
+                                /*ingress=*/false);
     if (!started) return unexpected(started.error());
     return bridge;
   }
@@ -702,7 +784,9 @@ class UdpIngressBridge : public detail::both::ExternalBridgeBase {
                                          IoWaitPolicy wait_policy = IoWaitPolicy::AdaptiveSpin,
                                          BothBackpressurePolicy bp =
                                              BothBackpressurePolicy::StrictReliable,
-                                         int cpu_index = -1) {
+                                         int cpu_index = -1,
+                                         std::uint32_t spin_budget_us = 50,
+                                         std::uint32_t idle_sleep_us = 0) noexcept {
     if (drive_mode != BothDriveMode::DedicatedThread && drive_mode != BothDriveMode::Inline) {
       return unexpected(Error::BadConfig);
     }
@@ -720,7 +804,8 @@ class UdpIngressBridge : public detail::both::ExternalBridgeBase {
         std::move(*shm_pub), udp_cfg, bp);
     if (!eng) return unexpected(eng.error());
     UdpIngressBridge bridge(std::move(*eng));
-    auto started = bridge.start(drive_mode, wait_policy, cpu_index);
+    auto started = bridge.start(drive_mode, wait_policy, cpu_index, spin_budget_us, idle_sleep_us,
+                                /*ingress=*/true);
     if (!started) return unexpected(started.error());
     return bridge;
   }

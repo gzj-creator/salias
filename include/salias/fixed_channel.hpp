@@ -76,8 +76,10 @@ class FixedSharedSegment {
 
   static Result<FixedSharedSegment> open(std::string_view name, std::optional<HugePage> create,
                                          SchemaDescriptor schema, FixedLayout layout,
-                                         ShmBridgeSlot slot, ShmOptions options, bool open_existing);
-  static Result<void> unlink(std::string_view name, SchemaDescriptor schema, FixedLayout layout);
+                                         ShmBridgeSlot slot, ShmOptions options,
+                                         bool open_existing) noexcept;
+  static Result<void> unlink(std::string_view name, SchemaDescriptor schema,
+                             FixedLayout layout) noexcept;
   bool newly_created() const noexcept;
   ShmBridgeSlot bridge_slot() const noexcept;
   Result<std::shared_ptr<void>> endpoint_owner(std::shared_ptr<void> owner, std::size_t index,
@@ -367,20 +369,20 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
 
   /// 创建固定布局通道。name 为 1 至 128 字节的字母、数字或 -_.，默认使用普通页。
   static Result<FixedChannel> create(std::string_view name, HugePage huge = HugePage::None,
-                                     ShmOptions options = {}) {
+                                     ShmOptions options = {}) noexcept {
     return open(name, huge, detail::ShmBridgeSlot::None, options, false);
   }
 
   static Result<FixedChannel> open_or_create(std::string_view name, HugePage huge = HugePage::None,
-                                             ShmOptions options = {}) {
+                                             ShmOptions options = {}) noexcept {
     return open(name, huge, detail::ShmBridgeSlot::None, options, true);
   }
 
-  static Result<void> unlink(std::string_view name) {
+  static Result<void> unlink(std::string_view name) noexcept {
     return detail::FixedSharedSegment::unlink(name, detail::schema_descriptor<Schema>(), layout());
   }
 
-  static Result<FixedChannel> connect(std::string_view name) {
+  static Result<FixedChannel> connect(std::string_view name) noexcept {
     return open(name, std::nullopt, detail::ShmBridgeSlot::None, {}, false);
   }
 
@@ -390,8 +392,10 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
 
   static Result<FixedChannel> open(std::string_view name, std::optional<HugePage> huge,
                                    detail::ShmBridgeSlot slot, ShmOptions options,
-                                   bool open_existing) {
+                                   bool open_existing) noexcept {
+#if defined(__cpp_exceptions)
     try {
+#endif
       auto segment = detail::FixedSharedSegment::open(
           name, huge, detail::schema_descriptor<Schema>(), layout(), slot, options, open_existing);
       if (!segment) {
@@ -405,9 +409,13 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
       auto state = std::make_shared<State>(std::move(*segment), std::move(*ring));
       if (slot == detail::ShmBridgeSlot::None) state->segment.publish_ready();
       return FixedChannel(std::move(state));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return salias::detail::unexpected(Error::OutOfMemory);
+    } catch (...) {
+      return salias::detail::unexpected(Error::PlatformFail);
     }
+#endif
   }
 
  public:

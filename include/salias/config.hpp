@@ -128,6 +128,24 @@ struct Config {
   ShmOptions shm_options{};
 };
 
+/// UDP 协议栈与内核 Socket 的高级微调参数（默认 0/预设值表示由 Profile 与平台自适应）。
+struct UdpTuningOptions {
+  std::uint32_t mux_capacity = 64;             ///< share_socket 开放寻址路由表初始容量（自动向上取 2 的幂）。
+  std::uint32_t busy_poll_us = 50;             ///< busy_poll 开启时的内核 SO_BUSY_POLL 微秒预算。
+  std::size_t socket_sndbuf_bytes = 0;         ///< 0 默认 4 MiB 自适应回退，非 0 优先按指定字节请求 SO_SNDBUF。
+  std::size_t socket_rcvbuf_bytes = 0;         ///< 0 默认 4 MiB 自适应回退，非 0 优先按指定字节请求 SO_RCVBUF。
+  std::uint16_t coalesce_batch_packets = 0;    ///< Throughput 自动冲刷攒批满 MTU 包数（0 默认 16 包，1 单包即刷）。
+  std::uint16_t send_batch_packets = 0;        ///< 单次逻辑发包批上限（0 按 Profile 默认：LowLatency 16，Throughput 64）。
+  std::uint16_t recv_batch_packets = 0;        ///< 单次 recvmmsg 收包批上限（0 按 Profile 默认：LowLatency 16，Throughput 64）。
+  std::uint16_t max_mmsg_vlen = 0;             ///< 单次 sendmmsg 内核向量上限（0 自适应，上限受系统 IOV_MAX 封顶）。
+  std::uint8_t sm_window_divisor = 4;          ///< 稀疏 SM 回传窗口分母（1..64，每消费 1/N 窗口回传一次 SM）。
+  std::uint32_t control_poll_interval_us = 100;  ///< 自动批刷时控制面轮询最小微秒间隔。
+  std::uint16_t control_poll_batch_limit = 16;   ///< 自动批刷时强制轮询控制面的最大连续批次数。
+  std::chrono::microseconds initial_rtt{500};    ///< 握手前初始 SRTT 估计值。
+  std::chrono::microseconds min_pto{400};        ///< 尾包探测（Tail-Loss PTO）最小超时下限。
+  std::chrono::milliseconds multicast_discovery_interval{50};  ///< 组播就绪后周期发现新成员的 HELLO 间隔。
+};
+
 /// 创建或连接跨机 UDP 通道所需的参数。
 struct UdpConfig {
   std::uint32_t channel_id = 0;                ///< 非零通道标识，收发两端须一致。
@@ -153,6 +171,9 @@ struct UdpConfig {
   std::chrono::microseconds nak_delay{50};     ///< 乱序容忍等待 / 组播 NAK 随机退避上限（0 表示立即发 NAK）。
   std::chrono::milliseconds handshake_timeout{1000};   ///< 严格出站桥等待兼容接收端的期限。
   std::chrono::milliseconds slow_consumer_timeout{0};  ///< SPMC/MPMC 慢远端熔断阈值（0 表示不驱逐）。
+
+  bool share_socket = false;                   ///< 同进程同本地地址端口的多 channel_id 通道共享单 Socket 收发。
+  UdpTuningOptions tuning{};                   ///< 高级 Socket 与 SLUD 协议微调参数。
 };
 
 /// 创建或连接混合模式（本机具名 SHM + 远端 UDP）通道所需的参数。
@@ -164,6 +185,10 @@ struct BothConfig {
   BothBackpressurePolicy backpressure = BothBackpressurePolicy::StrictReliable;
   int io_thread_cpu = -1;                      ///< DedicatedThread 模式下后台 I/O 泵线程绑核编号（-1 不绑核）。
   bool ingress = false;                        ///< false=本机写 SHM 并向远端 UDP Egress 广播；true=收远端 UDP 灌入本机 SHM。
+  std::uint32_t spin_budget_us = 50;           ///< AdaptiveSpin 纯用户态 PAUSE 自旋驻留微秒预算。
+  std::uint32_t idle_sleep_us = 0;             ///< 自旋耗尽后休眠/poll 步长（微秒；0 按策略默认：AdaptiveSpin 50，Sleep 200）。
+  std::uint16_t bridge_batch_size = 64;        ///< 桥接器单步最大搬运帧数（0 视为默认 64）。
+  std::uint16_t ingress_lane_batch = 16;       ///< 多生产者入站桥单流连续排空配额（0 视为默认 16）。
 };
 
 }  // namespace salias

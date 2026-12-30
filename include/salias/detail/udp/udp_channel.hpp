@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <concepts>
@@ -38,8 +39,8 @@ template <Mode M, class Schema>
   requires (std::same_as<Schema, RawPayloadSchema> || detail::WireSchema<Schema>)
 class Channel<M, Schema, Transport::Udp> : public detail::ChannelTypes<Schema> {
  public:
-  static Result<Channel> create(const UdpConfig& config) { return open(config, false); }
-  static Result<Channel> connect(const UdpConfig& config) { return open(config, true); }
+  static Result<Channel> create(const UdpConfig& config) noexcept { return open(config, false); }
+  static Result<Channel> connect(const UdpConfig& config) noexcept { return open(config, true); }
 
   Channel(Channel&&) noexcept = default;
   Channel& operator=(Channel&&) noexcept = default;
@@ -79,7 +80,7 @@ class Channel<M, Schema, Transport::Udp> : public detail::ChannelTypes<Schema> {
   }
 
  private:
-  static Result<Channel> open(const UdpConfig& config, bool is_connect) {
+  static Result<Channel> open(const UdpConfig& config, bool is_connect) noexcept {
     auto state = detail::udp::open_var_udp_channel(
         M, config, detail::channel_schema<Schema>(), is_connect);
     if (!state) return unexpected(state.error());
@@ -166,10 +167,7 @@ class UdpFixedPublisher {
       pushed = state_->ring.try_push(detail::as_bytes(value));
     }
     if (!pushed) return unexpected(map_udp_ring_error(pushed.error()));
-    if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= *state_->max_payload_bytes) {
-      return step_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
-    }
-    return {};
+    return after_commit();
   }
 
   template <class Writer>
@@ -210,11 +208,7 @@ class UdpFixedPublisher {
     if (!committed) return unexpected(map_udp_ring_error(committed.error()));
     claim.owner_ = nullptr;
     claim.payload_ = {};
-
-    if (auto_flush_ || state_->ring.unsent_slots() * sizeof(T) >= *state_->max_payload_bytes) {
-      return step_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
-    }
-    return {};
+    return after_commit();
   }
 
   Result<void> progress() noexcept {
@@ -228,7 +222,10 @@ class UdpFixedPublisher {
   [[nodiscard]] bool is_ready() const noexcept {
     return state_ && udp_tx_ready(state_->tx.get());
   }
-  void set_auto_flush(bool enabled) noexcept { auto_flush_ = enabled; }
+  void set_auto_flush(bool enabled) noexcept {
+    auto_flush_ = enabled;
+    if (state_ && state_->tx) set_udp_tx_auto_flush(state_->tx.get(), enabled);
+  }
   [[nodiscard]] bool auto_flush() const noexcept { return auto_flush_; }
   [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
     return state_ ? udp_local_endpoint(state_->tx.get()) : EndpointAddress{};
@@ -250,7 +247,20 @@ class UdpFixedPublisher {
     TxRingType ring{};
     std::shared_ptr<UdpTxImpl> tx{};
     const std::size_t* max_payload_bytes = nullptr;
+    std::size_t coalesce_packets = 16;
   };
+
+  Result<void> after_commit() noexcept {
+    const std::size_t max_pkt = *state_->max_payload_bytes;
+    const std::size_t half_ring = std::max<std::size_t>(
+        max_pkt, (TxRingType::capacity_slots() * sizeof(T)) / 2u);
+    const std::size_t threshold =
+        auto_flush_ ? 1u : std::min<std::size_t>(state_->coalesce_packets * max_pkt, half_ring);
+    if (state_->ring.unsent_slots() * sizeof(T) >= threshold) [[unlikely]] {
+      return step_udp_tx(state_->tx.get(), true, ControlPoll::Automatic);
+    }
+    return {};
+  }
 
   UdpFixedPublisher(std::unique_ptr<State> state, Profile profile) noexcept
       : state_(std::move(state)), auto_flush_(profile == Profile::LowLatency) {}
@@ -265,7 +275,7 @@ class UdpFixedPublisher {
 template <class RxRingType, WireSchema Schema, std::size_t ProducerCount>
 class UdpFixedSubscriber {
   static constexpr bool kSingleProducer = (ProducerCount == 1);
-  static constexpr std::uint32_t kLaneBatch = 32;
+  static constexpr std::uint32_t kDefaultLaneBatch = 32;
 
  public:
   using T = typename Schema::message_type;
@@ -309,10 +319,11 @@ class UdpFixedSubscriber {
   }
 
   /// 原位零拷贝内联轮询：环槽已按 max(64, alignof(T)) 严格对齐，直接向 handler 交付 const T& 引用！
-  template <std::uint32_t Chunk = 32, std::uint32_t MaxMessages = Chunk, class Handler>
-    requires(Chunk > 0 && MaxMessages > 0 && requires(Handler& handle, const T& value) {
-      { handle(value) } noexcept;
-    })
+  template <std::uint32_t Chunk = 32, std::uint32_t MaxMessages = Chunk,
+            std::uint32_t LaneBatch = (Chunk < kDefaultLaneBatch ? Chunk : kDefaultLaneBatch),
+            class Handler>
+    requires(Chunk > 0 && MaxMessages > 0 && LaneBatch > 0 &&
+             requires(Handler& handle, const T& value) { { handle(value) } noexcept; })
   std::size_t poll(Handler&& handler) noexcept {
     if (!state_ || !state_->rx) return 0;
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
@@ -343,7 +354,7 @@ class UdpFixedSubscriber {
         const std::size_t idx = rr_cursor_;
         auto& ring = state_->lanes[idx];
         const std::uint32_t burst_limit =
-            std::min<std::uint32_t>({Chunk, kLaneBatch, MaxMessages - received});
+            std::min<std::uint32_t>({Chunk, LaneBatch, MaxMessages - received});
         std::uint32_t burst = 0;
         while (burst < burst_limit) {
           const std::byte* slot = ring.peek_slot();
@@ -370,7 +381,9 @@ class UdpFixedSubscriber {
 
   Result<void> progress() noexcept {
     if (!state_ || !state_->rx) return unexpected(Error::BadConfig);
-    if (auto r = pump_udp_rx(state_->rx.get()); !r) return unexpected(r.error());
+    if (auto r = pump_udp_rx(state_->rx.get(), /*force_mux_poll=*/true); !r) {
+      return unexpected(r.error());
+    }
     const Error sticky = udp_rx_sticky_error(state_->rx.get());
     if (sticky != Error::Ok) return unexpected(sticky);
     return {};
@@ -463,7 +476,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   FixedChannel& operator=(const FixedChannel&) = default;
   ~FixedChannel() noexcept = default;
 
-  static Result<FixedChannel> create(const UdpConfig& config) {
+  static Result<FixedChannel> create(const UdpConfig& config) noexcept {
     auto state = detail::udp::open_fixed_udp_channel(
         static_cast<std::uint8_t>(Topology), config, detail::schema_descriptor<Schema>(),
         CapacitySlotCount, ProducerCount, ConsumerCount, /*is_connect=*/false);
@@ -471,7 +484,7 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
     return FixedChannel(std::move(*state));
   }
 
-  static Result<FixedChannel> connect(const UdpConfig& config) {
+  static Result<FixedChannel> connect(const UdpConfig& config) noexcept {
     auto state = detail::udp::open_fixed_udp_channel(
         static_cast<std::uint8_t>(Topology), config, detail::schema_descriptor<Schema>(),
         CapacitySlotCount, ProducerCount, ConsumerCount, /*is_connect=*/true);
@@ -511,24 +524,35 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
 
   Result<Publisher> open_publisher(std::size_t index) noexcept {
     if (!state_ || index >= ProducerCount) return unexpected(Error::BadConfig);
+#if defined(__cpp_exceptions)
     try {
+#endif
       auto pub_state = std::make_unique<typename Publisher::State>();
       auto tx = detail::udp::open_fixed_udp_publisher(
           state_, index, detail::udp::make_fixed_tx_ops(&pub_state->ring), false);
       if (!tx) return unexpected(tx.error());
       pub_state->max_payload_bytes = detail::udp::udp_tx_payload(tx->get());
+      pub_state->coalesce_packets = detail::udp::udp_tx_coalesce_packets(tx->get());
       pub_state->tx = std::move(*tx);
       return Publisher(std::move(pub_state), detail::udp::fixed_udp_profile(state_.get()));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
+    } catch (...) {
+      return unexpected(Error::PlatformFail);
     }
+#endif
   }
 
   Result<Subscriber> open_subscriber(std::size_t index) noexcept {
     if (!state_ || index >= ConsumerCount) return unexpected(Error::BadConfig);
+#if defined(__cpp_exceptions)
     try {
+#endif
       auto sub_state = std::make_unique<typename Subscriber::State>();
-      sub_state->sm_threshold_slots = std::max<std::size_t>(1u, CapacitySlotCount / 4u);
+      const std::size_t div =
+          std::max<std::size_t>(1u, detail::udp::fixed_udp_sm_divisor(state_.get()));
+      sub_state->sm_threshold_slots = std::max<std::size_t>(1u, CapacitySlotCount / div);
       std::array<detail::udp::FixedRxLaneOps, ProducerCount> ops{};
       for (std::size_t p = 0; p < ProducerCount; ++p) {
         ops[p] = detail::udp::make_fixed_rx_lane_ops(&sub_state->lanes[p]);
@@ -537,9 +561,13 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
       if (!rx) return unexpected(rx.error());
       sub_state->rx = std::move(*rx);
       return Subscriber(std::move(sub_state));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
+    } catch (...) {
+      return unexpected(Error::PlatformFail);
     }
+#endif
   }
 
   std::shared_ptr<detail::udp::UdpFixedChannelImpl> state_{};

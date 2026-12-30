@@ -3,9 +3,10 @@
  * @brief SPSC/MPSC 单播、SPMC/MPMC 硬件组播与共享 iovec 多单播（MultiUnicast）数据面发送器。
  * @details 严格遵循设计文档 §5.2：
  *          - UnicastSink / MulticastSink：O(1) 单次 send_batch 发往唯一目标地址（单播对端或组播组）；
- *          - MultiUnicastSink：针对禁用组播的云 VPC 环境，一次组帧后为所有活跃订阅者构造扁平 OutgoingDatagram 批次，
- *            其中所有项的 iovec 指向同一份 24B SludHeader 与同一块 Ring/SHM 物理内存切片，单次 sendmmsg 下发内核；
- *            且当单个订阅者发起 NAK 时，支持 send_targeted_one 单点精准单播补包，零健康节点带宽浪费！
+ *          - MultiUnicastSink：针对禁用组播的云 VPC 环境，每个逻辑包仅生成 1 份 OutgoingIov，
+ *            N 个订阅者的 mmsghdr 直接共享同一份 msg_iov（24B SludHeader + Ring 物理内存切片），
+ *            合并进单次 sendmmsg 系统调用下发内核；
+ *          - 当单个订阅者发起 NAK 时，支持 send_targeted_batch 单次 sendmmsg 单点精准补包，零健康节点带宽浪费！
  */
 #pragma once
 
@@ -29,7 +30,8 @@ struct PreparedPacket {
   bool has_crc32c = false;
 };
 
-inline void fill_outgoing_iov(OutgoingDatagram& out, const PreparedPacket& pkt) noexcept {
+template <class Desc>
+inline void fill_packet_iov(Desc& out, const PreparedPacket& pkt) noexcept {
   std::size_t k = 0;
   out.iov[k].iov_base = const_cast<SludHeader*>(&pkt.header);
   out.iov[k].iov_len = sizeof(SludHeader);
@@ -52,9 +54,23 @@ inline void fill_outgoing_iov(OutgoingDatagram& out, const PreparedPacket& pkt) 
   out.iov_count = k;
 }
 
+inline void fill_outgoing_iov(OutgoingDatagram& out, const PreparedPacket& pkt) noexcept {
+  fill_packet_iov(out, pkt);
+}
+
 class DatagramSink {
  public:
-  static constexpr std::size_t kMaxBatchPackets = 64;
+  static constexpr std::size_t kDefaultBatchPackets = 64;
+  static constexpr std::size_t kMaxBatchPackets = 256;
+  static constexpr std::size_t kMaxFanoutPeers = 64;
+
+  DatagramSink() { reserve_batch(kDefaultBatchPackets); }
+
+  void reserve_batch(std::size_t max_logical_packets) {
+    const std::size_t cap = std::clamp<std::size_t>(max_logical_packets, 1u, kMaxBatchPackets);
+    if (batch_.size() < cap) batch_.resize(cap);
+    if (iov_batch_.size() < cap) iov_batch_.resize(cap);
+  }
 
   void configure_single(Ipv4Endpoint target, bool socket_connected) noexcept {
     fanout_ = UdpFanout::Unicast;
@@ -73,12 +89,12 @@ class DatagramSink {
   void configure_multi_unicast(std::span<const Ipv4Endpoint> initial_peers) {
     fanout_ = UdpFanout::MultiUnicast;
     socket_connected_ = false;
-    peers_.reserve(kMaxBatchPackets);
+    peers_.reserve(kMaxFanoutPeers);
     peers_.assign(initial_peers.begin(), initial_peers.end());
   }
 
   /// 动态注册或刷新远端对端（用于 SPSC 被动端学习发送源或 MultiUnicast 动态订阅者握手接入）
-  void add_or_update_peer(const Ipv4Endpoint& ep) {
+  void add_or_update_peer(const Ipv4Endpoint& ep) noexcept {
     if (!ep.valid_port()) return;
     if (fanout_ == UdpFanout::Unicast) {
       if (!primary_target_.valid_port()) primary_target_ = ep;
@@ -88,7 +104,12 @@ class DatagramSink {
       for (const auto& existing : peers_) {
         if (existing == ep) return;
       }
-      peers_.push_back(ep);
+      if (peers_.size() < kMaxFanoutPeers) {
+        try {
+          peers_.push_back(ep);
+        } catch (...) {
+        }
+      }
     }
   }
 
@@ -100,7 +121,7 @@ class DatagramSink {
     }
   }
 
-  /// 发送一批数据包（单播/组播为 1:1 mmsg 批次；MultiUnicast 为共享 iovec 的单次 mmsg 扇出批次）。
+  /// 发送一批数据包（单播/组播为 1:1 mmsg 批次；MultiUnicast 为零冗余 iovec 共享的单次 sendmmsg 扇出批次）。
   /// 返回成功完整发出的逻辑 PreparedPacket 数量。
   Result<std::size_t> send_packets(UdpSocket& sock,
                                    std::span<const PreparedPacket> packets) noexcept {
@@ -108,55 +129,43 @@ class DatagramSink {
 
     if (fanout_ != UdpFanout::MultiUnicast) {
       if (!socket_connected_ && !primary_target_.valid_port()) return std::size_t{0};
-      const std::size_t count = std::min(packets.size(), kMaxBatchPackets);
-      auto& batch = batch_;
+      const std::size_t count = std::min(packets.size(), batch_.size());
       for (std::size_t i = 0; i < count; ++i) {
-        batch[i].peer = socket_connected_ ? nullptr : &primary_target_;
-        fill_outgoing_iov(batch[i], packets[i]);
+        batch_[i].peer = socket_connected_ ? nullptr : &primary_target_;
+        fill_packet_iov(batch_[i], packets[i]);
       }
-      return sock.send_batch(std::span<OutgoingDatagram>(batch.data(), count));
+      return sock.send_batch(std::span<OutgoingDatagram>(batch_.data(), count));
     }
 
-    // MultiUnicast：共享物理内存 iovec，单次 sendmmsg 向所有对端扇出
     if (peers_.empty()) return std::size_t{0};
-    const std::size_t num_peers = peers_.size();
-    auto& fanout_batch = batch_;
-    std::size_t logical_sent = 0;
+    if (peers_.size() > kMaxFanoutPeers) return unexpected(Error::BadConfig);
 
-    if (num_peers > kMaxBatchPackets) return unexpected(Error::BadConfig);
-    const std::size_t pkts_per_call = kMaxBatchPackets / num_peers;
-    while (logical_sent < packets.size()) {
-      const std::size_t group = std::min(pkts_per_call, packets.size() - logical_sent);
-      std::size_t m = 0;
-      for (std::size_t i = 0; i < group; ++i) {
-        OutgoingDatagram proto{};
-        fill_outgoing_iov(proto, packets[logical_sent + i]);
-        for (std::size_t p = 0; p < num_peers; ++p) {
-          fanout_batch[m] = proto;  // 共享同一 iovec 数组（零 payload 拷贝）
-          fanout_batch[m].peer = &peers_[p];
-          ++m;
-        }
-      }
-      auto sent_dgrams = sock.send_batch(std::span<OutgoingDatagram>(fanout_batch.data(), m));
-      if (!sent_dgrams) {
-        if (logical_sent > 0) break;
-        return salias::unexpected(sent_dgrams.error());
-      }
-      const std::size_t completed_pkts = *sent_dgrams / num_peers;
-      // 只确认全部目标都已发出的前缀。下一轮重发部分完成的包，接收环按流位置去重。
-      logical_sent += completed_pkts;
-      if (completed_pkts < group) break;
+    const std::size_t count = std::min(packets.size(), iov_batch_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      fill_packet_iov(iov_batch_[i], packets[i]);
     }
-    return logical_sent;
+    return sock.send_fanout_batch(std::span<const OutgoingIov>(iov_batch_.data(), count), peers_);
   }
 
-  /// MultiUnicast / SPSC 精准单对端发送（用于 READY/SM/NAK 回复，以及 MultiUnicast 下仅向丢包节点单播重传！）
+  /// 精准单对端单包发送（用于 READY/SM/RESET/单包 HELLO 回复）
   Result<bool> send_targeted(UdpSocket& sock, const Ipv4Endpoint& target,
                              const PreparedPacket& pkt) noexcept {
     OutgoingDatagram out{};
     out.peer = socket_connected_ ? nullptr : &target;
-    fill_outgoing_iov(out, pkt);
+    fill_packet_iov(out, pkt);
     return sock.send_one(out);
+  }
+
+  /// 精准单对端批量重传（将 MultiUnicast 下向单一丢包节点的 N 个补包合并为 1 次 sendmmsg）
+  Result<std::size_t> send_targeted_batch(UdpSocket& sock, const Ipv4Endpoint& target,
+                                          std::span<const PreparedPacket> packets) noexcept {
+    if (packets.empty()) return std::size_t{0};
+    const std::size_t count = std::min(packets.size(), batch_.size());
+    for (std::size_t i = 0; i < count; ++i) {
+      batch_[i].peer = socket_connected_ ? nullptr : &target;
+      fill_packet_iov(batch_[i], packets[i]);
+    }
+    return sock.send_batch(std::span<OutgoingDatagram>(batch_.data(), count));
   }
 
   [[nodiscard]] UdpFanout fanout() const noexcept { return fanout_; }
@@ -168,7 +177,8 @@ class DatagramSink {
   [[nodiscard]] std::span<const Ipv4Endpoint> peers() const noexcept { return peers_; }
 
  private:
-  std::array<OutgoingDatagram, kMaxBatchPackets> batch_{};
+  std::vector<OutgoingDatagram> batch_{};
+  std::vector<OutgoingIov> iov_batch_{};
   UdpFanout fanout_ = UdpFanout::Unicast;
   Ipv4Endpoint primary_target_{};
   std::vector<Ipv4Endpoint> peers_{};

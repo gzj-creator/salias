@@ -1726,4 +1726,157 @@ TEST(BothTransportTest, ExternalBridgeAttachRejectsExternalBridgeDriveModeAndMul
   }
 }
 
+TEST(BothTransportTest, LowLatencyEqual4MiBShmAndUdpRingAutoAlignsStopHeaderAndSupportsReopen) {
+  constexpr std::size_t kFourMiB = 4u << 20;
+
+  // 1) Ingress 同配 4 MiB + Profile::LowLatency 绝不静默翻倍 shm.capacity，明确返回 BadConfig
+  {
+    salias::BothConfig bad_cfg{};
+    bad_cfg.shm.name = unique_shm_name("both-ll-4m-reject");
+    bad_cfg.shm.capacity = kFourMiB;
+    bad_cfg.shm.profile = salias::Profile::LowLatency;
+    bad_cfg.udp.channel_id = 2190;
+    bad_cfg.udp.ring_bytes = kFourMiB;
+    bad_cfg.ingress = true;
+    bad_cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto rejected = RawBoth::create(bad_cfg);
+    ASSERT_FALSE(rejected.has_value());
+    EXPECT_EQ(rejected.error(), salias::Error::BadConfig);
+  }
+
+  // 2) 显式配置 shm.capacity = 8 MiB + publication_window = 4 MiB 时成功，且与纯 IPC open_or_create 一致
+  {
+    salias::BothConfig in_cfg{};
+    in_cfg.shm.name = unique_shm_name("both-ll-4m-in");
+    in_cfg.shm.capacity = 2u * kFourMiB;
+    in_cfg.shm.publication_window = kFourMiB;
+    in_cfg.shm.profile = salias::Profile::LowLatency;
+    in_cfg.shm.shm_options.lifetime = salias::ShmLifetime::Persistent;
+    in_cfg.udp.channel_id = 2190;
+    in_cfg.udp.ring_bytes = kFourMiB;
+    in_cfg.ingress = true;
+    in_cfg.drive_mode = salias::BothDriveMode::Inline;
+
+    {
+      auto in_ch = RawBoth::open_or_create(in_cfg);
+      ASSERT_TRUE(in_ch.has_value()) << "error=" << static_cast<int>(in_ch.error());
+      EXPECT_EQ(in_ch->publication_window(), kFourMiB);
+      EXPECT_EQ(in_ch->capacity(), 2u * kFourMiB);
+      EXPECT_EQ(in_ch->profile(), salias::Profile::LowLatency);
+
+      auto local_ipc = salias::Channel<salias::Mode::FifoSpsc>::connect(in_cfg.shm.name);
+      ASSERT_TRUE(local_ipc.has_value());
+      EXPECT_EQ(local_ipc->capacity(), 2u * kFourMiB);
+      EXPECT_EQ(local_ipc->publication_window(), kFourMiB);
+      auto local_sub = local_ipc->subscriber().value();
+
+      salias::UdpConfig tx_cfg = in_cfg.udp;
+      tx_cfg.peer = in_ch->local_endpoint();
+      auto remote_tx = RawUdp::connect(tx_cfg).value();
+      auto remote_pub = remote_tx.publisher().value();
+
+      ASSERT_TRUE(drive_handshake(*in_ch).value());
+      ASSERT_TRUE(remote_pub.wait_ready(1s));
+      ASSERT_TRUE(remote_pub.send(20261230).has_value());
+      ASSERT_TRUE(remote_pub.progress().has_value());
+
+      std::optional<int> got;
+      const auto dl = std::chrono::steady_clock::now() + 1s;
+      while (!got && std::chrono::steady_clock::now() < dl) {
+        (void)in_ch->progress();
+        got = local_sub.try_recv_copy<int>().value();
+      }
+      EXPECT_EQ(got, 20261230);
+    }
+
+    {
+      auto reopened = RawBoth::open_or_create(in_cfg);
+      ASSERT_TRUE(reopened.has_value()) << "reopen error=" << static_cast<int>(reopened.error());
+      EXPECT_EQ(reopened->publication_window(), kFourMiB);
+      EXPECT_EQ(reopened->capacity(), 2u * kFourMiB);
+    }
+    ASSERT_TRUE(RawBoth::unlink(in_cfg.shm.name).has_value());
+  }
+
+  // 3) Egress 显式 publication_window == capacity == 4 MiB + LowLatency 同样拒绝（缺少 8B 停止头）
+  {
+    salias::BothConfig eg_cfg{};
+    eg_cfg.shm.name = unique_shm_name("both-ll-4m-eg");
+    eg_cfg.shm.capacity = kFourMiB;
+    eg_cfg.shm.publication_window = kFourMiB;
+    eg_cfg.shm.profile = salias::Profile::LowLatency;
+    eg_cfg.udp.channel_id = 2191;
+    eg_cfg.udp.ring_bytes = kFourMiB;
+    eg_cfg.ingress = false;
+    eg_cfg.drive_mode = salias::BothDriveMode::Inline;
+
+    auto eg_ch = RawBoth::create(eg_cfg);
+    ASSERT_FALSE(eg_ch.has_value());
+    EXPECT_EQ(eg_ch.error(), salias::Error::BadConfig);
+  }
+}
+
+TEST(BothTransportTest, SpinBudgetMicroBurstsAndSharedSocketDemuxAcrossBridges) {
+  // 两个独立 Both Ingress 通道共享同一个本地 UDP 端口，且配置 spin_budget_us = 1500 微秒驻留自旋
+  salias::BothConfig in1_cfg{};
+  in1_cfg.shm.name = unique_shm_name("both-mux-spin-1");
+  in1_cfg.shm.profile = salias::Profile::LowLatency;
+  in1_cfg.udp.channel_id = 2195;
+  in1_cfg.udp.local = {"127.0.0.1", 0};
+  in1_cfg.udp.ring_bytes = 256u << 10;
+  in1_cfg.udp.share_socket = true;
+  in1_cfg.ingress = true;
+  in1_cfg.drive_mode = salias::BothDriveMode::DedicatedThread;
+  in1_cfg.io_wait = salias::IoWaitPolicy::AdaptiveSpin;
+  in1_cfg.spin_budget_us = 1500;
+  in1_cfg.idle_sleep_us = 50;
+  in1_cfg.bridge_batch_size = 32;
+  in1_cfg.ingress_lane_batch = 8;
+
+  auto in1 = RawBoth::create(in1_cfg).value();
+  const auto shared_ep = in1.local_endpoint();
+  ASSERT_NE(shared_ep.port, 0u);
+
+  salias::BothConfig in2_cfg = in1_cfg;
+  in2_cfg.shm.name = unique_shm_name("both-mux-spin-2");
+  in2_cfg.udp.channel_id = 2196;
+  in2_cfg.udp.local = shared_ep;
+  auto in2 = RawBoth::create(in2_cfg).value();
+  EXPECT_EQ(in2.local_endpoint(), shared_ep);
+
+  auto sub1 = in1.subscriber().value();
+  auto sub2 = in2.subscriber().value();
+
+  salias::BothConfig eg1_cfg{};
+  eg1_cfg.shm.name = unique_shm_name("both-mux-eg-1");
+  eg1_cfg.shm.profile = salias::Profile::LowLatency;
+  eg1_cfg.udp.channel_id = 2195;
+  eg1_cfg.udp.peer = shared_ep;
+  eg1_cfg.udp.share_socket = true;
+  eg1_cfg.spin_budget_us = 1500;
+  auto eg1 = RawBoth::create(eg1_cfg).value();
+
+  salias::BothConfig eg2_cfg = eg1_cfg;
+  eg2_cfg.shm.name = unique_shm_name("both-mux-eg-2");
+  eg2_cfg.udp.channel_id = 2196;
+  eg2_cfg.udp.local = eg1.local_endpoint();
+  auto eg2 = RawBoth::create(eg2_cfg).value();
+  EXPECT_EQ(eg2.local_endpoint(), eg1.local_endpoint());
+
+  ASSERT_TRUE(drive_handshake(eg1).value());
+  ASSERT_TRUE(drive_handshake(eg2).value());
+
+  auto pub1 = eg1.publisher().value();
+  auto pub2 = eg2.publisher().value();
+
+  // 模拟 400 µs 间隔微突发（处于 1500 µs 用户态自旋预算内）
+  for (int i = 1; i <= 10; ++i) {
+    ASSERT_TRUE(pub1.send(1000 + i).has_value());
+    ASSERT_TRUE(pub2.send(2000 + i).has_value());
+    EXPECT_EQ(sub1.recv_copy<int>().value(), 1000 + i);
+    EXPECT_EQ(sub2.recv_copy<int>().value(), 2000 + i);
+    std::this_thread::sleep_for(400us);
+  }
+}
+
 }  // namespace

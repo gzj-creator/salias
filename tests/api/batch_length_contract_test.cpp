@@ -6,10 +6,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <source_location>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,8 +25,8 @@ constexpr std::size_t batch_size = 4;
 
 void require(bool condition, std::source_location location = std::source_location::current()) {
   if (!condition) {
-    throw std::runtime_error("batch length contract failed at line " +
-                             std::to_string(location.line()));
+    std::cerr << "batch length contract failed at line " << location.line() << '\n';
+    std::exit(1);
   }
 }
 
@@ -87,14 +87,8 @@ void ipc_roundtrip(salias::Profile profile) {
     const auto child = ::fork();
     require(child >= 0);
     if (child == 0) {
-      int result = 0;
-      try {
-        publish_in_child<M>(name);
-      } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
-        result = 1;
-      }
-      ::_exit(result);
+      publish_in_child<M>(name);
+      ::_exit(0);
     }
     std::vector<std::size_t> received(subscribers.size());
     bool valid = true;
@@ -122,19 +116,14 @@ void ipc_roundtrip(salias::Profile profile) {
 }  // namespace
 
 int main() {
-  try {
-    for (auto profile : {salias::Profile::Throughput, salias::Profile::LowLatency}) {
-      ipc_roundtrip<salias::Mode::FifoSpsc>(profile);
-      ipc_roundtrip<salias::Mode::FifoSpmc>(profile);
-      ipc_roundtrip<salias::Mode::FifoMpsc>(profile);
-      ipc_roundtrip<salias::Mode::FifoMpmc>(profile);
-      ipc_roundtrip<salias::Mode::OrderedMpsc>(profile);
-      ipc_roundtrip<salias::Mode::OrderedMpmc>(profile);
-    }
-    std::cout << "Batch lengths, bytes, wraparound, IPC fanout and cleanup passed\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
+  for (auto profile : {salias::Profile::Throughput, salias::Profile::LowLatency}) {
+    ipc_roundtrip<salias::Mode::FifoSpsc>(profile);
+    ipc_roundtrip<salias::Mode::FifoSpmc>(profile);
+    ipc_roundtrip<salias::Mode::FifoMpsc>(profile);
+    ipc_roundtrip<salias::Mode::FifoMpmc>(profile);
+    ipc_roundtrip<salias::Mode::OrderedMpsc>(profile);
+    ipc_roundtrip<salias::Mode::OrderedMpmc>(profile);
   }
+  std::cout << "Batch lengths, bytes, wraparound, IPC fanout and cleanup passed\n";
+  return 0;
 }

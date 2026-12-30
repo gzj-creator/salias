@@ -66,4 +66,11 @@ eval "$CXX_CMD" -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude \
   -o "$work/cxx20_abi_consumer"
 
 "$work/cxx20_abi_consumer"
-echo "C++20 header closure & C++20/C++23 libsalias.a mixed-ABI link check passed ($LIB_PATH)"
+
+# 3. 同时验证下游用户开启 -fno-exceptions 时可零警告包含全部公开头并混链运行
+eval "$CXX_CMD" -std=c++20 -fno-exceptions -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude \
+  checks/consumer/cxx20_abi_consumer.cpp "$LIB_PATH" -pthread "${EXTRA_LD[@]+"${EXTRA_LD[@]}"}" \
+  -o "$work/cxx20_abi_consumer_noexcept"
+
+"$work/cxx20_abi_consumer_noexcept"
+echo "C++20 (default + -fno-exceptions) header closure & C++20/C++23 libsalias.a mixed-ABI link check passed ($LIB_PATH)"

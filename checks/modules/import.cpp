@@ -3,12 +3,12 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <expected>
 #include <iostream>
 #include <span>
 #include <string>
 #include <source_location>
-#include <stdexcept>
 #include <utility>
 #include <optional>
 #include <string_view>
@@ -24,8 +24,8 @@ bool header_typed_publish(std::string_view name, const salias_mcpp::TypedPayload
 namespace {
 void require(bool condition, std::source_location location = std::source_location::current()) {
   if (!condition) {
-    throw std::runtime_error("salias module/header IPC check failed at line " +
-                             std::to_string(location.line()));
+    std::cerr << "salias module/header IPC check failed at line " << location.line() << '\n';
+    std::exit(1);
   }
 }
 
@@ -72,9 +72,9 @@ void roundtrip() {
       ++received;
     });
     if (!valid || polled != 3 || received != 3) {
-      throw std::runtime_error(
-          "mode=" + std::to_string(static_cast<int>(M)) + " polled=" + std::to_string(polled) +
-          " received=" + std::to_string(received) + " valid=" + std::to_string(valid));
+      std::cerr << "mode=" << static_cast<int>(M) << " polled=" << polled
+                << " received=" << received << " valid=" << valid << '\n';
+      std::exit(1);
     }
 
     auto expired = publisher.send_for(payload, std::chrono::nanoseconds{0});
@@ -106,10 +106,9 @@ void roundtrip() {
 }  // namespace
 
 int main() {
-  try {
-    static_assert(
-        std::is_same_v<salias_mcpp::TypedPayloadSchema,
-                       salias::Schema<salias_mcpp::TypedPayload, 0x53414C4941534D43ull, 1>>);
+  static_assert(
+      std::is_same_v<salias_mcpp::TypedPayloadSchema,
+                     salias::Schema<salias_mcpp::TypedPayload, 0x53414C4941534D43ull, 1>>);
     static_assert(std::is_same_v<salias::Channel<salias::Mode::FifoMpsc>,
                                  salias::Channel<salias::Mode::FifoMpsc, salias::RawPayloadSchema>>);
     roundtrip<salias::Mode::FifoSpsc>();
@@ -199,11 +198,7 @@ int main() {
     require(fixed_sub->poll([&](const salias_mcpp::TypedPayload& value) noexcept {
       ok = value == schema_payload;
     }) == 1 && ok);
-    std::cout << "Module/header IPC, TTL, message windows, claim, batch, poll, checked lag and "
-                 "seek passed for six reliable modes, Latest and Fixed\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
+  std::cout << "Module/header IPC, TTL, message windows, claim, batch, poll, checked lag and "
+               "seek passed for six reliable modes, Latest and Fixed\n";
+  return 0;
 }

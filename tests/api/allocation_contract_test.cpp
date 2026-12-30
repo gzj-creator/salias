@@ -8,10 +8,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
+#include <memory>
 #include <new>
-#include "salias/channel.hpp"
-#include "salias/fixed_channel.hpp"
-#include "salias/latest_channel.hpp"
+#include "salias/salias.hpp"
 #include <string>
 
 namespace {
@@ -76,17 +76,16 @@ class FailureInjection {
 // Fail each allocation in turn, including vector construction inside the shared engine.
 template <class Channel>
 bool check_create_allocations(const auto& config) {
+  static_assert(noexcept(Channel::create(config)));
   for (std::int64_t budget = 0; budget < 128; ++budget) {
     bool succeeded = false;
-    try {
+    {
       FailureInjection injection(budget);
       auto channel = Channel::create(config);
       succeeded = channel.has_value();
       if (!channel && channel.error() != salias::Error::OutOfMemory) {
         return false;
       }
-    } catch (const std::bad_alloc&) {
-      return false;
     }
     {
       auto recreated = Channel::create(config);
@@ -107,21 +106,18 @@ bool check_connect_allocations(const auto& config) {
     if constexpr (requires { config.name; }) return config.name;
     else return config;
   }();
+  static_assert(noexcept(Channel::connect(name)));
   auto owner = Channel::create(config);
   if (!owner) {
     return false;
   }
   for (std::int64_t budget = 0; budget < 128; ++budget) {
-    try {
-      FailureInjection injection(budget);
-      auto channel = Channel::connect(name);
-      if (channel) {
-        return true;
-      }
-      if (channel.error() != salias::Error::OutOfMemory) {
-        return false;
-      }
-    } catch (const std::bad_alloc&) {
+    FailureInjection injection(budget);
+    auto channel = Channel::connect(name);
+    if (channel) {
+      return true;
+    }
+    if (channel.error() != salias::Error::OutOfMemory) {
       return false;
     }
   }
@@ -155,16 +151,16 @@ bool check_subscriber_allocations(const salias::Config& config) {
 void* operator new(std::size_t size) {
   allocation_count.fetch_add(1, std::memory_order_relaxed);
   if (fail_next_allocation.exchange(false, std::memory_order_relaxed)) {
-    throw std::bad_alloc();
+    return std::allocator<std::uint64_t>{}.allocate(std::numeric_limits<std::size_t>::max());
   }
   if (allocations_before_failure.load(std::memory_order_relaxed) >= 0 &&
       allocations_before_failure.fetch_sub(1, std::memory_order_relaxed) == 0) {
-    throw std::bad_alloc();
+    return std::allocator<std::uint64_t>{}.allocate(std::numeric_limits<std::size_t>::max());
   }
   if (void* memory = std::malloc(size)) {
     return memory;
   }
-  throw std::bad_alloc();
+  return std::allocator<std::uint64_t>{}.allocate(std::numeric_limits<std::size_t>::max());
 }
 
 void operator delete(void* memory) noexcept { std::free(memory); }
@@ -237,16 +233,77 @@ int main() {
     return 1;
   }
 
-  try {
-    fail_next_allocation.store(true, std::memory_order_relaxed);
-    auto failed_latest = Latest::create(create_failure_config.name);
-    fail_next_allocation.store(false, std::memory_order_relaxed);
-    if (failed_latest || failed_latest.error() != salias::Error::OutOfMemory) {
-      return 4;
+  static_assert(noexcept(Latest::create(create_failure_config.name)));
+  fail_next_allocation.store(true, std::memory_order_relaxed);
+  auto failed_latest = Latest::create(create_failure_config.name);
+  fail_next_allocation.store(false, std::memory_order_relaxed);
+  if (failed_latest || failed_latest.error() != salias::Error::OutOfMemory) {
+    return 4;
+  }
+
+  {
+    using UdpCh =
+        salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Udp>;
+    salias::UdpConfig udp_cfg{};
+    udp_cfg.channel_id = 1;
+    udp_cfg.local = salias::EndpointAddress{"127.0.0.1", 0};
+    udp_cfg.peer = salias::EndpointAddress{"127.0.0.1", 59999};
+    udp_cfg.share_socket = false;
+    if (!check_create_allocations<UdpCh>(udp_cfg)) {
+      return 44;
     }
-  } catch (const std::bad_alloc&) {
-    fail_next_allocation.store(false, std::memory_order_relaxed);
-    return 5;
+    using BothCh =
+        salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Both>;
+    salias::BothConfig both_cfg{};
+    both_cfg.shm.name = "alloc-both-" + std::to_string(::getpid());
+    both_cfg.shm.capacity = 1u << 20;
+    both_cfg.udp = udp_cfg;
+    both_cfg.drive_mode = salias::BothDriveMode::Inline;
+    if (!check_create_allocations<BothCh>(both_cfg)) {
+      return 45;
+    }
+
+    // SharedUdpMux 同端口收发双工热路径必须严格零堆分配
+    {
+      salias::UdpConfig rcfg1{};
+      rcfg1.channel_id = 7701;
+      rcfg1.local = salias::EndpointAddress{"127.0.0.1", 0};
+      rcfg1.profile = salias::Profile::LowLatency;
+      rcfg1.share_socket = true;
+      auto rch1 = UdpCh::create(rcfg1);
+      if (!rch1) return 46;
+      const auto shared_ep = rch1->local_endpoint();
+      auto sub1 = rch1->subscriber();
+      if (!sub1) return 47;
+
+      salias::UdpConfig tcfg1 = rcfg1;
+      tcfg1.local = shared_ep;
+      tcfg1.peer = shared_ep;
+      auto tch1 = UdpCh::connect(tcfg1);
+      if (!tch1) return 48;
+      auto pub1 = tch1->publisher();
+      if (!pub1) return 49;
+
+      // 完成握手后再测稳态热路径零分配
+      for (int i = 0; i < 100 && !pub1->wait_ready(std::chrono::milliseconds{0}); ++i) {
+        (void)pub1->progress();
+        (void)sub1->progress();
+      }
+      const std::array<std::byte, 32> body{};
+      const auto before = allocation_count.load(std::memory_order_relaxed);
+      std::size_t got = 0;
+      for (int i = 0; i < 64; ++i) {
+        if (!pub1->send(body)) return 50;
+        (void)pub1->progress();
+        got += sub1->poll<16>([](const salias::Message&) noexcept {});
+      }
+      for (int i = 0; i < 64 && got < 64; ++i) {
+        (void)pub1->progress();
+        got += sub1->poll<16>([](const salias::Message&) noexcept {});
+      }
+      const auto after = allocation_count.load(std::memory_order_relaxed);
+      if (got != 64 || after != before) return 51;
+    }
   }
 
   // 使用存活通道，保证 connect 会分配端点状态，即使字符串分配由系统库接管。

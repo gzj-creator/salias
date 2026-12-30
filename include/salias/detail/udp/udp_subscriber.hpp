@@ -42,7 +42,7 @@ struct VarRxBinding {
 Result<VarRxBinding> open_var_udp_subscriber(const std::shared_ptr<UdpVarChannelImpl>& ch,
                                              std::size_t consumer_index) noexcept;
 EndpointAddress udp_local_endpoint(const UdpRxImpl* rx) noexcept;
-Result<std::uint64_t> pump_udp_rx(UdpRxImpl* rx) noexcept;
+Result<std::uint64_t> pump_udp_rx(UdpRxImpl* rx, bool force_mux_poll = false) noexcept;
 bool udp_rx_ready(const UdpRxImpl* rx) noexcept;
 std::uint16_t udp_rx_mtu(const UdpRxImpl* rx) noexcept;
 Error udp_rx_sticky_error(const UdpRxImpl* rx) noexcept;
@@ -97,7 +97,7 @@ namespace salias {
 template <Mode M>
 class Subscriber<M, RawPayloadSchema, Transport::Udp> {
   static constexpr bool kSingleProducer = (M == Mode::FifoSpsc || M == Mode::FifoSpmc);
-  static constexpr std::uint32_t kLaneBatch = 32;
+  static constexpr std::uint32_t kDefaultLaneBatch = 32;
 
  public:
   Subscriber() noexcept = default;
@@ -148,10 +148,11 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
     return std::optional<T>{value};
   }
 
-  template <std::uint32_t Chunk, std::uint32_t MaxMessages = Chunk, class Handler>
-    requires(Chunk > 0 && MaxMessages > 0 && requires(Handler& handle, const Message& msg) {
-      { handle(msg) } noexcept;
-    })
+  template <std::uint32_t Chunk, std::uint32_t MaxMessages = Chunk,
+            std::uint32_t LaneBatch = (Chunk < kDefaultLaneBatch ? Chunk : kDefaultLaneBatch),
+            class Handler>
+    requires(Chunk > 0 && MaxMessages > 0 && LaneBatch > 0 &&
+             requires(Handler& handle, const Message& msg) { { handle(msg) } noexcept; })
   std::size_t poll(Handler&& handler) noexcept {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {
       if (!handler) return 0;
@@ -185,7 +186,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
         const std::size_t idx = *rr_cursor_;
         auto& ring = lanes_[idx];
         const std::uint32_t burst_limit =
-            std::min<std::uint32_t>({Chunk, kLaneBatch, MaxMessages - total});
+            std::min<std::uint32_t>({Chunk, LaneBatch, MaxMessages - total});
         std::uint32_t burst = 0;
         while (burst < burst_limit) {
           auto msg = ring.try_read(now_ns);
@@ -226,7 +227,7 @@ class Subscriber<M, RawPayloadSchema, Transport::Udp> {
 
   Result<void> progress() noexcept {
     if (!rx_) return unexpected(Error::BadConfig);
-    auto r = detail::udp::pump_udp_rx(rx_.get());
+    auto r = detail::udp::pump_udp_rx(rx_.get(), /*force_mux_poll=*/true);
     if (!r) return unexpected(r.error());
     const Error sticky = detail::udp::udp_rx_sticky_error(rx_.get());
     if (sticky != Error::Ok) return unexpected(sticky);
@@ -343,7 +344,7 @@ class Subscriber<M, Schema, Transport::Udp> {
   Subscriber() noexcept = default;
 
   template <std::uint32_t... Limits, class Handler>
-    requires(sizeof...(Limits) <= 2 && ((Limits > 0) && ...) &&
+    requires(sizeof...(Limits) <= 3 && ((Limits > 0) && ...) &&
              requires(Handler& handle, const T& value) { { handle(value) } noexcept; })
   std::size_t poll(Handler&& handler) noexcept {
     if constexpr (std::is_pointer_v<std::remove_reference_t<Handler>>) {

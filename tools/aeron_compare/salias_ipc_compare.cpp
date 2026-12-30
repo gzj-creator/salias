@@ -50,12 +50,12 @@
 #endif
 
 namespace instrumentation {
-constexpr int kLevel = INSTRUMENTATION_LEVEL;
-constexpr bool kEnabled = (kLevel > 0);
-constexpr bool kCountSuccess = (kLevel >= 1);
-constexpr bool kCountBackpressure = (kLevel >= 2);
-constexpr bool kCountPollDetail = (kLevel >= 3);
-constexpr bool kEnableTiming = (kLevel >= 4);
+[[maybe_unused]] constexpr int kLevel = INSTRUMENTATION_LEVEL;
+[[maybe_unused]] constexpr bool kEnabled = (kLevel > 0);
+[[maybe_unused]] constexpr bool kCountSuccess = (kLevel >= 1);
+[[maybe_unused]] constexpr bool kCountBackpressure = (kLevel >= 2);
+[[maybe_unused]] constexpr bool kCountPollDetail = (kLevel >= 3);
+[[maybe_unused]] constexpr bool kEnableTiming = (kLevel >= 4);
 }  // namespace instrumentation
 
 /// 匿名命名空间：本文件内部使用的工具函数、类型与基准驱动逻辑，
@@ -103,7 +103,7 @@ struct Options {
 };
 
 /// timed 模式每 1000 个成功消息采样一次，把 steady_clock 读取开销摊薄到可忽略。
-constexpr std::uint64_t kDiagnosticTimingStride = 1000;
+[[maybe_unused]] constexpr std::uint64_t kDiagnosticTimingStride = 1000;
 
 /// 诊断共享区随 SharedRunState 一起 mmap；不修改产品通道布局。
 struct alignas(64) DiagnosticCounters {

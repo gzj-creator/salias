@@ -59,13 +59,13 @@ class Channel<M, RawPayloadSchema> {
    * @note 模板参数 M 决定排序与拓扑，Config::profile 选择提交协议。
    *       创建成功后该进程成为通道 owner，负责初始化共享元数据。
    */
-  static Result<Channel> create(const Config& config);
+  static Result<Channel> create(const Config& config) noexcept;
 
   /// 创建或挂载配置一致的已有通道，保留已提交消息、原有订阅和游标。
-  static Result<Channel> open_or_create(const Config& config);
+  static Result<Channel> open_or_create(const Config& config) noexcept;
 
   /// 退役并移除本账号、同模式、同 schema 的持久通道，唤醒阻塞接收者。
-  static Result<void> unlink(std::string_view name);
+  static Result<void> unlink(std::string_view name) noexcept;
 
   /**
    * @brief 连接已有或即将创建的具名 IPC 通道。
@@ -77,7 +77,7 @@ class Channel<M, RawPayloadSchema> {
    * @note 会有限等待 owner 发布 ready 标记，并在映射环形区前校验共享元数据。
    *       连接者不拥有共享段，仅映射并附加为生产者/消费者。
    */
-  static Result<Channel> connect(std::string_view name);
+  static Result<Channel> connect(std::string_view name) noexcept;
 
   /// @brief 移动构造通道句柄；底层共享状态保持有效。
   Channel(Channel&&) noexcept = default;
@@ -120,11 +120,12 @@ class Channel<M, RawPayloadSchema> {
   Result<Subscriber<M>> open_subscriber(bool egress) noexcept;
   static Result<Channel> create_with_schema(
       const Config& config, detail::SchemaDescriptor schema, bool open_existing = false,
-      detail::ShmBridgeSlot bridge = detail::ShmBridgeSlot::None);
+      detail::ShmBridgeSlot bridge = detail::ShmBridgeSlot::None) noexcept;
   void publish_ready() noexcept;
-  static Result<void> unlink_with_schema(std::string_view name, detail::SchemaDescriptor schema);
+  static Result<void> unlink_with_schema(std::string_view name,
+                                         detail::SchemaDescriptor schema) noexcept;
   static Result<Channel> connect_with_schema(std::string_view name,
-                                             detail::SchemaDescriptor schema);
+                                             detail::SchemaDescriptor schema) noexcept;
 
   /// 封装 create/connect 成功后得到的共享通道状态。
   explicit Channel(std::shared_ptr<ChannelState<M>> state) noexcept;
@@ -142,25 +143,25 @@ class Channel<M, Schema> {
   using T = typename Schema::message_type;
 
   /// 按 Schema 绑定消息布局。窗口放不下一条普通帧时返回 BadConfig。
-  static Result<Channel> create(const Config& config) {
+  static Result<Channel> create(const Config& config) noexcept {
     auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
         config, detail::schema_descriptor<Schema>());
     if (!raw) return salias::detail::unexpected(raw.error());
     return Channel(std::move(*raw));
   }
 
-  static Result<Channel> open_or_create(const Config& config) {
+  static Result<Channel> open_or_create(const Config& config) noexcept {
     auto raw = Channel<M, RawPayloadSchema>::create_with_schema(
         config, detail::schema_descriptor<Schema>(), true);
     if (!raw) return salias::detail::unexpected(raw.error());
     return Channel(std::move(*raw));
   }
 
-  static Result<void> unlink(std::string_view name) {
+  static Result<void> unlink(std::string_view name) noexcept {
     return Channel<M, RawPayloadSchema>::unlink_with_schema(name, detail::schema_descriptor<Schema>());
   }
 
-  static Result<Channel> connect(std::string_view name) {
+  static Result<Channel> connect(std::string_view name) noexcept {
     auto raw = Channel<M, RawPayloadSchema>::connect_with_schema(
         name, detail::schema_descriptor<Schema>());
     if (!raw) return salias::detail::unexpected(raw.error());

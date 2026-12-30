@@ -28,10 +28,13 @@ inline constexpr std::uint16_t compute_shard_port_offset(const UdpConfig& cfg,
 /// 将 EndpointAddress 端口平移指定偏移并检测 16 位端口溢出。
 inline Result<EndpointAddress> shift_endpoint_port(const EndpointAddress& ep,
                                                    std::uint16_t offset) noexcept {
-  if (offset == 0u || ep.port == 0u) return ep;
+  if (ep.address.size() > 15u) return salias::unexpected(Error::BadConfig);
+  EndpointAddress out{};
+  out.address.assign(ep.address.data(), ep.address.size());
+  out.port = ep.port;
+  if (offset == 0u || ep.port == 0u) return out;
   const std::uint32_t shifted = static_cast<std::uint32_t>(ep.port) + offset;
   if (shifted > 65535u) return salias::unexpected(Error::BadConfig);
-  EndpointAddress out = ep;
   out.port = static_cast<std::uint16_t>(shifted);
   return out;
 }
@@ -101,13 +104,15 @@ inline Result<ShardedRxExtras> open_sharded_rx_extras(const UdpConfig& cfg,
       if (!shifted_group) return salias::unexpected(shifted_group.error());
       auto group_ep = parse_ipv4_endpoint(*shifted_group, /*allow_zero_port=*/false);
       if (!group_ep) return salias::unexpected(group_ep.error());
-      auto s = UdpSocket::open_multicast_rx(*shifted_local, *shifted_group,
-                                            cfg.multicast_interface, cfg.busy_poll);
+      auto s = UdpSocket::open_multicast_rx_tuned(*shifted_local, *shifted_group,
+                                                  cfg.multicast_interface,
+                                                  make_socket_tune_options(cfg));
       if (!s) return salias::unexpected(s.error());
       out.sockets.push_back(std::move(*s));
       out.mcast_peers.push_back(*group_ep);
     } else {
-      auto s = UdpSocket::open_unicast(*shifted_local, /*reuse_port=*/false, cfg.busy_poll);
+      auto s = UdpSocket::open_unicast_tuned(*shifted_local, /*reuse_port=*/false,
+                                             make_socket_tune_options(cfg));
       if (!s) return salias::unexpected(s.error());
       out.sockets.push_back(std::move(*s));
       out.mcast_peers.push_back(Ipv4Endpoint{});

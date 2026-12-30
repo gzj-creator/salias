@@ -1445,4 +1445,293 @@ TEST(UdpSpscChannelTest, AsymmetricCrcConfigFailsHandshakeOnBothDirectionsAndSec
   }
 }
 
+class PacketSizeSpyProxy {
+ public:
+  explicit PacketSizeSpyProxy(salias::EndpointAddress real_rx) {
+    fd_ = ::socket(AF_INET, SOCK_DGRAM, 0);
+    const int flags = ::fcntl(fd_, F_GETFL, 0);
+    (void)::fcntl(fd_, F_SETFL, flags | O_NONBLOCK);
+
+    sockaddr_in bind_addr{};
+    bind_addr.sin_family = AF_INET;
+    (void)::inet_pton(AF_INET, "127.0.0.1", &bind_addr.sin_addr);
+    bind_addr.sin_port = 0;
+    (void)::bind(fd_, reinterpret_cast<const sockaddr*>(&bind_addr), sizeof(bind_addr));
+
+    sockaddr_in actual{};
+    socklen_t len = sizeof(actual);
+    (void)::getsockname(fd_, reinterpret_cast<sockaddr*>(&actual), &len);
+    proxy_ep_ = salias::EndpointAddress{"127.0.0.1", ntohs(actual.sin_port)};
+
+    rx_addr_.sin_family = AF_INET;
+    (void)::inet_pton(AF_INET, real_rx.address.c_str(), &rx_addr_.sin_addr);
+    rx_addr_.sin_port = htons(real_rx.port);
+
+    worker_ = std::jthread([this](std::stop_token st) { run(st); });
+  }
+
+  ~PacketSizeSpyProxy() {
+    worker_.request_stop();
+    if (worker_.joinable()) worker_.join();
+    if (fd_ >= 0) ::close(fd_);
+  }
+
+  [[nodiscard]] salias::EndpointAddress endpoint() const noexcept { return proxy_ep_; }
+  [[nodiscard]] std::uint32_t data_packets() const noexcept {
+    return data_packets_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] std::uint32_t runt_split_packets() const noexcept {
+    return runt_split_packets_.load(std::memory_order_relaxed);
+  }
+
+ private:
+  void run(std::stop_token st) {
+    std::array<std::uint8_t, 9216> buf{};
+    while (!st.stop_requested()) {
+      sockaddr_in sender{};
+      socklen_t slen = sizeof(sender);
+      const ssize_t n = ::recvfrom(fd_, buf.data(), buf.size(), 0,
+                                   reinterpret_cast<sockaddr*>(&sender), &slen);
+      if (n < 0) {
+        std::this_thread::sleep_for(25us);
+        continue;
+      }
+      if (sender.sin_port == rx_addr_.sin_port) {
+        if (tx_known_) {
+          (void)::sendto(fd_, buf.data(), static_cast<std::size_t>(n), 0,
+                         reinterpret_cast<const sockaddr*>(&tx_addr_), sizeof(tx_addr_));
+        }
+        continue;
+      }
+      tx_addr_ = sender;
+      tx_known_ = true;
+      if (n >= 24) {
+        const std::uint8_t kind = buf[2] & 0x0Fu;
+        const std::uint16_t payload_len =
+            static_cast<std::uint16_t>(buf[6]) | (static_cast<std::uint16_t>(buf[7]) << 8u);
+        if (kind == 3 && payload_len > 0) {
+          data_packets_.fetch_add(1u, std::memory_order_relaxed);
+          // 168B 消息整帧长度为 8 + 168 = 176B；任何非 176B 整数倍的数据包即意味着小帧被跨包劈裂
+          if ((payload_len % 176u) != 0u) {
+            runt_split_packets_.fetch_add(1u, std::memory_order_relaxed);
+          }
+        }
+      }
+      (void)::sendto(fd_, buf.data(), static_cast<std::size_t>(n), 0,
+                     reinterpret_cast<const sockaddr*>(&rx_addr_), sizeof(rx_addr_));
+    }
+  }
+
+  int fd_ = -1;
+  salias::EndpointAddress proxy_ep_{};
+  sockaddr_in rx_addr_{};
+  sockaddr_in tx_addr_{};
+  bool tx_known_ = false;
+  std::atomic<std::uint32_t> data_packets_{0};
+  std::atomic<std::uint32_t> runt_split_packets_{0};
+  std::jthread worker_;
+};
+
+TEST(UdpSpscChannelTest, ThroughputAutoCoalescesWhole168ByteFramesWithoutRuntSplits) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  constexpr std::size_t kCount = 400;
+  constexpr std::size_t kPayloadBytes = 168;  // 8 + 168 = 176B/帧，1472B MTU(1448B 数据区)每包精确装 8 帧 = 1408B
+
+  salias::UdpConfig rcfg{
+      .channel_id = 1190,
+      .local = {"127.0.0.1", 0},
+      .ring_bytes = 512u << 10,
+      .mtu_bytes = 1472,
+      .profile = salias::Profile::Throughput,
+  };
+  auto rx = Raw::create(rcfg).value();
+  auto sub = rx.subscriber().value();
+  PacketSizeSpyProxy spy(rx.local_endpoint());
+
+  salias::UdpConfig tcfg = rcfg;
+  tcfg.peer = spy.endpoint();
+  tcfg.tuning.coalesce_batch_packets = 16;
+  auto tx = Raw::connect(tcfg).value();
+  auto pub = tx.publisher().value();
+
+  const auto hs_dl = std::chrono::steady_clock::now() + 1s;
+  while (!pub.wait_ready(0ms) && std::chrono::steady_clock::now() < hs_dl) {
+    (void)pub.progress();
+    (void)sub.progress();
+    std::this_thread::sleep_for(50us);
+  }
+  ASSERT_TRUE(pub.wait_ready(1s));
+
+  std::vector<std::byte> payload(kPayloadBytes);
+  for (std::size_t i = 0; i < kCount; ++i) {
+    const std::uint64_t seq = i;
+    std::memcpy(payload.data(), &seq, sizeof(seq));
+    ASSERT_TRUE(pub.send(payload).has_value());
+  }
+  ASSERT_TRUE(pub.progress().has_value());
+
+  std::size_t got = 0;
+  const auto dl = std::chrono::steady_clock::now() + 2s;
+  while (got < kCount && std::chrono::steady_clock::now() < dl) {
+    (void)pub.progress();
+    sub.poll<64>([&](const salias::Message& m) noexcept {
+      ASSERT_EQ(m.payload.size(), kPayloadBytes);
+      std::uint64_t seq = 0;
+      std::memcpy(&seq, m.payload.data(), sizeof(seq));
+      EXPECT_EQ(seq, got);
+      ++got;
+    });
+    if (got < kCount) std::this_thread::sleep_for(50us);
+  }
+  ASSERT_EQ(got, kCount);
+  // 400 条 176B 整帧在 8 帧/包下理想仅需 50 个 UDP 数据包（远低于逐条发包的 400 包），且零跨包劈裂碎帧
+  EXPECT_EQ(spy.runt_split_packets(), 0u);
+  EXPECT_LE(spy.data_packets(), 55u);
+  EXPECT_GE(spy.data_packets(), 50u);
+}
+
+TEST(UdpSpscChannelTest, VarTxRingWraparoundBeforeTtlWithCrc32cDeliversIntactPayloads) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig rcfg{
+      .channel_id = 1191,
+      .local = {"127.0.0.1", 0},
+      .ring_bytes = 4096,
+      .mtu_bytes = 1472,
+      .profile = salias::Profile::LowLatency,
+      .enable_crc32c = true,
+  };
+  auto rx = Raw::create(rcfg).value();
+  auto sub = rx.subscriber().value();
+
+  salias::UdpConfig tcfg = rcfg;
+  tcfg.peer = rx.local_endpoint();
+  auto tx = Raw::connect(tcfg).value();
+  auto pub = tx.publisher().value();
+
+  const auto hs_dl = std::chrono::steady_clock::now() + 1s;
+  while (!pub.wait_ready(0ms) && std::chrono::steady_clock::now() < hs_dl) {
+    (void)pub.progress();
+    (void)sub.progress();
+    std::this_thread::sleep_for(50us);
+  }
+  ASSERT_TRUE(pub.wait_ready(1s));
+
+  // 先发送超过 3 倍 ring_bytes 的无 TTL 消息，且净荷刻意填充命中 kVarFlagHasExpiry (0x10) 的字节模式，
+  // 迫使环形缓冲区多次回绕覆盖物理偏移 0。
+  const std::size_t wrap_target_bytes = rx.capacity() * 3u + 1024u;
+  constexpr std::size_t kPayloadLen = 120;
+  std::vector<std::byte> filler(kPayloadLen, std::byte{0x1F});
+  std::size_t sent_bytes = 0;
+  std::size_t plain_count = 0;
+  while (sent_bytes < wrap_target_bytes) {
+    const std::uint64_t seq = plain_count;
+    std::memcpy(filler.data(), &seq, sizeof(seq));
+    while (!pub.send(filler)) {
+      (void)pub.progress();
+      (void)sub.poll<32>([](const salias::Message&) noexcept {});
+    }
+    (void)pub.progress();
+    while (sub.poll<32>([](const salias::Message&) noexcept {}) > 0) {}
+    sent_bytes += kPayloadLen + 8u;
+    ++plain_count;
+  }
+  // 排空所有无 TTL 消息，确保对端确认推进
+  const auto drain_dl = std::chrono::steady_clock::now() + 1s;
+  while (std::chrono::steady_clock::now() < drain_dl) {
+    (void)pub.progress();
+    if (sub.poll<32>([](const salias::Message&) noexcept {}) == 0) {
+      std::this_thread::sleep_for(200us);
+      if (sub.poll<32>([](const salias::Message&) noexcept {}) == 0) break;
+    }
+  }
+
+  // 回绕后发送带 TTL 的消息与紧随其后的普通消息（带 0x1F 填充），校验零篡改且 TTL 正确生效
+  std::vector<std::byte> ttl_payload(kPayloadLen, std::byte{0x5A});
+  constexpr std::uint64_t kTtlMagic = 0xCAFEBABE'12345678ULL;
+  std::memcpy(ttl_payload.data(), &kTtlMagic, sizeof(kTtlMagic));
+
+  std::vector<std::byte> after_payload(kPayloadLen, std::byte{0x1F});
+  constexpr std::uint64_t kAfterMagic = 0xDEADBEEF'87654321ULL;
+  std::memcpy(after_payload.data(), &kAfterMagic, sizeof(kAfterMagic));
+
+  ASSERT_TRUE(pub.send_for(ttl_payload, 5s).has_value());
+  ASSERT_TRUE(pub.send(after_payload).has_value());
+  ASSERT_TRUE(pub.progress().has_value());
+
+  std::vector<std::vector<std::byte>> received;
+  const auto recv_dl = std::chrono::steady_clock::now() + 1s;
+  while (received.size() < 2u && std::chrono::steady_clock::now() < recv_dl) {
+    (void)pub.progress();
+    sub.poll<16>([&](const salias::Message& msg) noexcept {
+      received.emplace_back(msg.payload.begin(), msg.payload.end());
+    });
+    if (received.size() < 2u) std::this_thread::sleep_for(50us);
+  }
+  ASSERT_EQ(received.size(), 2u);
+  EXPECT_EQ(received[0], ttl_payload);
+  EXPECT_EQ(received[1], after_payload);
+}
+
+TEST(UdpSpscChannelTest, FixedPublisherSetAutoFlushSynchronizesUnderlyingEngine) {
+  using Fixed = salias::FixedChannel<salias::FixedTopology::Spsc, Order24Schema, 1024, 1, 1,
+                                     salias::Transport::Udp>;
+  salias::UdpConfig rcfg{
+      .channel_id = 1192,
+      .local = {"127.0.0.1", 0},
+      .profile = salias::Profile::Throughput,
+  };
+  auto rx = Fixed::create(rcfg).value();
+  auto sub = rx.subscriber().value();
+
+  salias::UdpConfig tcfg = rcfg;
+  tcfg.peer = rx.local_endpoint();
+  auto tx = Fixed::connect(tcfg).value();
+  auto pub = tx.publisher().value();
+
+  const auto hs_dl = std::chrono::steady_clock::now() + 1s;
+  while (!pub.wait_ready(0ms) && std::chrono::steady_clock::now() < hs_dl) {
+    (void)pub.progress();
+    (void)sub.progress();
+    std::this_thread::sleep_for(50us);
+  }
+  ASSERT_TRUE(pub.wait_ready(1s));
+
+  // Throughput 下动态切换 set_auto_flush(true)，单条不满 MTU 的消息无需调用 progress() 即可发出
+  pub.set_auto_flush(true);
+  EXPECT_TRUE(pub.auto_flush());
+  ASSERT_TRUE(pub.send(Order24{.seq = 77, .price = 770, .qty = 7, .side = 1}).has_value());
+
+  std::optional<Order24> got;
+  const auto dl = std::chrono::steady_clock::now() + 1s;
+  while (!got && std::chrono::steady_clock::now() < dl) {
+    got = sub.try_recv_copy().value();
+    if (!got) std::this_thread::sleep_for(50us);
+  }
+  ASSERT_TRUE(got.has_value());
+  EXPECT_EQ(got->seq, 77u);
+  EXPECT_EQ(got->price, 770u);
+}
+
+TEST(UdpSpscChannelTest, OverlongIpv4AddressRejectedWithoutSilentTruncation) {
+  using Raw = salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema,
+                              salias::Transport::Udp>;
+  salias::UdpConfig bad_local{.channel_id = 1193, .local = {"192.168.100.1000", 0}};
+  auto r1 = Raw::create(bad_local);
+  ASSERT_FALSE(r1.has_value());
+  EXPECT_EQ(r1.error(), salias::Error::BadConfig);
+
+  salias::UdpConfig bad_ctrl{
+      .channel_id = 1194,
+      .fanout = salias::UdpFanout::Multicast,
+      .local = {"0.0.0.0", 0},
+      .peer = {"239.255.11.94", 19194},
+      .control_local = {"192.168.100.1000", 0},
+  };
+  auto r2 = Raw::connect(bad_ctrl);
+  ASSERT_FALSE(r2.has_value());
+  EXPECT_EQ(r2.error(), salias::Error::BadConfig);
+}
+
 }  // namespace

@@ -2,21 +2,23 @@
  * @brief 小型独立契约测试，便于在受限内存下执行 ASan/UBSan。
  */
 #include "salias/channel.hpp"
-#include <exception>
 #include <unistd.h>
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <stdexcept>
+#include <exception>
 #include <string>
 
 namespace {
 
-void require(bool condition) {
+void require(bool condition) noexcept {
   if (!condition) {
-    throw std::runtime_error("poll storage contract failed");
+    std::fprintf(stderr, "poll storage contract failed\n");
+    std::exit(1);
   }
 }
 

@@ -113,10 +113,12 @@ UDP 接收端用 `create(UdpConfig)`，发送端用 `connect(UdpConfig)`，两�
 纯 UDP 的 `OrderedMpsc` 和 `OrderedMpmc` 配置多个写者时返回 `BadConfig`。
 需要本机多个写者共享全局顺序时，可在具名 SHM 中排序，再通过一个 Both 出站桥转发。
 
-UDP 的变长和定长发布者在 `Profile::Throughput` 下默认合包。`send()` 和 `commit()`
-成功表示消息已进入发送环。积累到一个数据包的净荷量会自动刷新，**每批末尾和空闲前须调用
+UDP 的变长和定长发布者在 `Profile::Throughput` 下默认开启多帧整包合并（Multi-Frame MTU Coalescing）：`send()` 和 `commit()`
+成功表示消息已进入发送环，多条小帧自动按整帧边界拼入同一 MTU 数据报，积累到 `tuning.coalesce_batch_packets`（默认 16 包）的满包水位会自动经单次 `sendmmsg` 批量发出（余下不足一整包的尾帧保留至下一批或显式刷新），**每批末尾和空闲前须调用
 `progress()` 发出不足一包的尾批**，随后继续处理回执和重传。`send_batch()` 自带批末刷新。
 `Profile::LowLatency` 默认逐条刷新，可用 `set_auto_flush(bool)` 覆盖两种默认值。
+需要后台独立绑核 I/O 线程消除主线程 syscall 抖动时，请使用 `Transport::Both`（`BothDriveMode::DedicatedThread`）。
+同进程多个不同 `channel_id` 的单播或多单播通道绑定同一本地 `IP:Port` 时，可开启 `UdpConfig::share_socket = true`，底层自动共享单个 UDP Socket，单次 `recvmmsg` 后按 `channel_id` O(1) 分发并借助 Poll-Epoch 消除多流轮询空系统调用；Socket 缓冲、批大小、合包水位、SM 稀疏分母及 RTT/PTO 等高级参数统一收拢在 `UdpConfig::tuning`（`UdpTuningOptions`）中。
 多生产者的 `connected_consumer_count()` 返回各发送流活跃计数的最大值，静态预注册目标
 也计入其中。它不能表示所有生产者均已完成握手，需分别确认发布端就绪。
 
@@ -185,7 +187,8 @@ Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停
 为各远端写者建立独立接收环，轮询转发并保持各写者内部顺序。通过 `Both` 或 `Ipc::connect`
 打开这些索引会返回 `NoSubscriberSlots` 或 `NoPublisherSlots`。要同时本机和远端消费，
 请使用至少两个消费者的 SPMC 或 MPMC。固定槽 `ExternalBridge` 返回 `BadConfig`。
-后台等待策略 `IoWaitPolicy::Sleep` 在短暂自旋后休眠 200 µs，旧名称 `Futex` 仍可用。
+后台等待策略 `IoWaitPolicy::AdaptiveSpin` 支持通过 `spin_budget_us`（默认 50 µs）与 `idle_sleep_us` 配置纯用户态 `PAUSE` 自旋驻留预算及超时内核态等待步长；`IoWaitPolicy::Sleep` 在短暂自旋后休眠 200 µs，旧名称 `Futex` 仍可用。
+当 `BothConfig` 在 `StrictReliable` 且 `shm.profile = Profile::LowLatency` 下使用原始字节入站（`ingress = true`）时，须显式满足 `udp.ring_bytes <= shm.publication_window <= shm.capacity - 8`（不会静默修改 `shm.capacity`），否则返回 `BadConfig`。
 
 严格出站在收到兼容的 READY 后才开始读 SHM。静态多单播要求所有配置目标就绪，
 开放组播要求至少一个兼容成员就绪。单播和必需成员的窗口或包长不兼容时报 `BadConfig`。

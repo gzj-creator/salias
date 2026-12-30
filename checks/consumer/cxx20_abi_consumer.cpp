@@ -196,5 +196,80 @@ int main() {
     require(got_local && got_remote, "Both C++20 local+remote delivery");
   }
 
+  // 6. Shared-Socket Demux + UdpTuningOptions + BothConfig LowLatency (strict C++20)
+  {
+    using UdpChan =
+        salias::Channel<salias::Mode::FifoSpsc, TickSchema, salias::Transport::Udp>;
+    salias::UdpConfig mux_rx1{};
+    mux_rx1.channel_id = 9101;
+    mux_rx1.local = salias::EndpointAddress{"127.0.0.1", 0};
+    mux_rx1.share_socket = true;
+    mux_rx1.tuning.mux_capacity = 32;
+    auto rx1 = UdpChan::create(mux_rx1);
+    require(rx1.has_value(), "Shared socket rx1 create");
+
+    salias::UdpConfig mux_rx2 = mux_rx1;
+    mux_rx2.channel_id = 9102;
+    mux_rx2.local = rx1->local_endpoint();
+    auto rx2 = UdpChan::create(mux_rx2);
+    require(rx2.has_value(), "Shared socket rx2 create");
+    require(rx1->local_endpoint() == rx2->local_endpoint(), "Shared socket bound port match");
+
+    auto sub1 = rx1->subscriber();
+    auto sub2 = rx2->subscriber();
+    require(sub1.has_value() && sub2.has_value(), "Shared socket subscribers");
+
+    salias::UdpConfig tx1_cfg{};
+    tx1_cfg.channel_id = 9101;
+    tx1_cfg.peer = rx1->local_endpoint();
+    tx1_cfg.profile = salias::Profile::LowLatency;
+    tx1_cfg.tuning.coalesce_batch_packets = 4;
+    auto tx1 = UdpChan::connect(tx1_cfg);
+    require(tx1.has_value(), "Shared socket Udp connect");
+    auto pub1 = tx1->publisher();
+    require(pub1.has_value(), "Shared socket Udp publisher");
+
+    salias::UdpConfig tx2_cfg = tx1_cfg;
+    tx2_cfg.channel_id = 9102;
+    auto tx2 = UdpChan::connect(tx2_cfg);
+    require(tx2.has_value(), "Shared socket Udp connect 2");
+    auto pub2 = tx2->publisher();
+    require(pub2.has_value(), "Shared socket Udp publisher 2");
+
+    require(pub1->send(Tick{501, 10}).has_value(), "Shared socket Udp send 1");
+    require(pub2->send(Tick{502, 20}).has_value(), "Shared socket Udp send 2");
+
+    bool ok1 = false;
+    bool ok2 = false;
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while ((!ok1 || !ok2) && std::chrono::steady_clock::now() < dl) {
+      (void)pub1->progress();
+      (void)pub2->progress();
+      (void)sub1->poll<32, 32, 16>([&](const Tick& t) noexcept {
+        if (t.seq == 501 && t.price == 10) ok1 = true;
+      });
+      (void)sub2->poll<32, 32, 16>([&](const Tick& t) noexcept {
+        if (t.seq == 502 && t.price == 20) ok2 = true;
+      });
+      if (!ok1 || !ok2) std::this_thread::sleep_for(std::chrono::microseconds{50});
+    }
+    require(ok1 && ok2, "Shared socket C++20 delivery");
+
+    using RawBoth =
+        salias::Channel<salias::Mode::FifoSpsc, salias::RawPayloadSchema, salias::Transport::Both>;
+    salias::BothConfig ll_cfg{};
+    ll_cfg.shm.name = "salias-cxx20-both-ll4m-" + suffix;
+    ll_cfg.shm.capacity = 8u << 20;
+    ll_cfg.shm.publication_window = 4u << 20;
+    ll_cfg.shm.profile = salias::Profile::LowLatency;
+    ll_cfg.udp.channel_id = 9103;
+    ll_cfg.udp.ring_bytes = 4u << 20;
+    ll_cfg.ingress = true;
+    ll_cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto ll_ch = RawBoth::create(ll_cfg);
+    require(ll_ch.has_value(), "BothConfig LowLatency explicit 8MiB/4MiB create");
+    require(ll_ch->publication_window() == (4u << 20), "BothConfig LowLatency 4MiB window");
+  }
+
   return 0;
 }

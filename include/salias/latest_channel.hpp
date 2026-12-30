@@ -45,8 +45,8 @@ class LatestSharedSegment {
                                                            LatestLayout layout, OpenMode mode,
                                                            std::optional<HugePage> create,
                                                            ShmOptions options = {},
-                                                           bool open_existing = false);
-  static Result<void> unlink(std::string_view name, LatestLayout layout);
+                                                           bool open_existing = false) noexcept;
+  static Result<void> unlink(std::string_view name, LatestLayout layout) noexcept;
   ~LatestSharedSegment();
   LatestSharedSegment(const LatestSharedSegment&) = delete;
   LatestSharedSegment& operator=(const LatestSharedSegment&) = delete;
@@ -450,19 +450,20 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
 
   /// 创建读写映射。每个发布者独占一个从 0 开始的索引。
   static Result<LatestChannel> create(std::string_view name, HugePage huge = HugePage::None,
-                                      ShmOptions options = {}) {
+                                      ShmOptions options = {}) noexcept {
     return open(name, OpenMode::ReadWrite, huge, options, false);
   }
   /// 创建或按原布局读写挂载，保留各写者的已提交窗口。
   static Result<LatestChannel> open_or_create(std::string_view name, HugePage huge = HugePage::None,
-                                              ShmOptions options = {}) {
+                                              ShmOptions options = {}) noexcept {
     return open(name, OpenMode::ReadWrite, huge, options, true);
   }
-  static Result<void> unlink(std::string_view name) {
+  static Result<void> unlink(std::string_view name) noexcept {
     return Segment::unlink(name, layout());
   }
   /// 默认只读。跨进程发布须显式选择 ReadWrite。
-  static Result<LatestChannel> connect(std::string_view name, OpenMode mode = OpenMode::ReadOnly) {
+  static Result<LatestChannel> connect(std::string_view name,
+                                       OpenMode mode = OpenMode::ReadOnly) noexcept {
     return open(name, mode, std::nullopt, {}, false);
   }
   static constexpr std::size_t capacity() noexcept { return Capacity; }
@@ -482,23 +483,31 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
   Result<Subscriber> subscriber() const noexcept {
     if (!segment_) return salias::detail::unexpected(Error::BadConfig);
     if (!segment_->ready()) return salias::detail::unexpected(Error::SessionLost);
+#if defined(__cpp_exceptions)
     try {
+#endif
       return Subscriber(segment_, ring_.consumer());
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return salias::detail::unexpected(Error::OutOfMemory);
+    } catch (...) {
+      return salias::detail::unexpected(Error::PlatformFail);
     }
+#endif
   }
 
  private:
-  LatestChannel(std::shared_ptr<Segment> segment, Ring ring)
+  LatestChannel(std::shared_ptr<Segment> segment, Ring ring) noexcept
       : segment_(std::move(segment)), ring_(std::move(ring)) {}
   static constexpr detail::LatestLayout layout() noexcept {
     return {Format::schema, Topology, Capacity, ProducerCount, Ring::required_storage_size()};
   }
   static Result<LatestChannel> open(std::string_view name, OpenMode mode,
                                     std::optional<HugePage> huge, ShmOptions options,
-                                    bool open_existing) {
+                                    bool open_existing) noexcept {
+#if defined(__cpp_exceptions)
     try {
+#endif
       auto segment = Segment::open(name, layout(), mode, huge, options, open_existing);
       if (!segment) return salias::detail::unexpected(segment.error());
       const bool initialize = (*segment)->newly_created();
@@ -523,15 +532,21 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
       if (!ring) return salias::detail::unexpected(detail::map_fixed_ring_error(ring.error()));
       if (initialize) (*segment)->publish_ready();
       return LatestChannel(std::move(*segment), std::move(*ring));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return salias::detail::unexpected(Error::OutOfMemory);
+    } catch (...) {
+      return salias::detail::unexpected(Error::PlatformFail);
     }
+#endif
   }
   Result<Publisher> open_publisher(std::size_t index) noexcept {
     if (!segment_ || index >= ProducerCount) return salias::detail::unexpected(Error::BadConfig);
     auto lease = segment_->acquire(index);
     if (!lease) return salias::detail::unexpected(lease.error());
+#if defined(__cpp_exceptions)
     try {
+#endif
       auto producer = [&] {
         if constexpr (kSingle)
           return ring_.open_producer(lease->takeover);
@@ -546,10 +561,15 @@ class LatestChannel<Topology, Schema, Capacity, ProducerCount, Transport::Ipc> {
                                                                  std::move(*producer));
       writer->token = segment_->activate(index, lease->token);
       return Publisher(std::move(writer));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       segment_->release(index, lease->token, lease->takeover);
       return salias::detail::unexpected(Error::OutOfMemory);
+    } catch (...) {
+      segment_->release(index, lease->token, lease->takeover);
+      return salias::detail::unexpected(Error::PlatformFail);
     }
+#endif
   }
   std::shared_ptr<Segment> segment_;
   Ring ring_;

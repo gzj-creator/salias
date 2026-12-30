@@ -7,10 +7,13 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
+#include <new>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -65,7 +68,7 @@ class BothChannelBase {
 
  public:
   /// 仅退役本机共享内存。重启后的 UDP 桥仍须重新建立远端会话。
-  static Result<void> unlink(std::string_view name) { return ShmChannel::unlink(name); }
+  static Result<void> unlink(std::string_view name) noexcept { return ShmChannel::unlink(name); }
 
   [[nodiscard]] Result<bool> bridge_status() const noexcept {
     if (!state_ || !state_->engine) return unexpected(Error::BadConfig);
@@ -108,33 +111,41 @@ using VarChannelState = BothChannelState<Channel<M, Schema, Transport::Ipc>>;
 
 template <Mode M, class Schema>
 Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
-    const BothConfig& config, bool open_existing) {
+    const BothConfig& config, bool open_existing) noexcept {
   if (config.drive_mode != BothDriveMode::DedicatedThread &&
       config.drive_mode != BothDriveMode::Inline &&
       config.drive_mode != BothDriveMode::ExternalBridge) {
     return unexpected(Error::BadConfig);
   }
-  Config shm_cfg = config.shm;
-  // 让所有具名 SHM 写者在预留时就拒绝无法放入 UDP 环的帧，包括直接连接的 IPC 写者。
-  if (config.drive_mode != BothDriveMode::ExternalBridge &&
-      config.backpressure == BothBackpressurePolicy::StrictReliable) {
-    if constexpr (std::same_as<Schema, RawPayloadSchema>) {
-      if (!config.ingress && !shm_cfg.publication_window) {
-        auto bytes = udp::normalize_ring_bytes(config.udp.ring_bytes);
-        if (!bytes) return unexpected(bytes.error());
-        shm_cfg.publication_window = std::min(ipc_publication_window(shm_cfg), *bytes);
-      }
-    }
-    auto valid = validate_bridge_window<Schema>(ipc_publication_window(shm_cfg), config.udp.ring_bytes,
-                                                config.ingress);
-    if (!valid) return unexpected(valid.error());
-  }
-  auto shm_ch = BridgeAccess::create<M, Schema>(shm_cfg, open_existing, config.ingress);
-  if (!shm_ch) return unexpected(shm_ch.error());
-
+#if defined(__cpp_exceptions)
   try {
+#endif
+    Config shm = config.shm;
+    // 让所有具名 SHM 写者在预留时就拒绝无法放入 UDP 环的帧，包括直接连接的 IPC 写者；
+    // 绝不静默篡改用户配置的 shm.capacity（与 ExternalBridge / Ipc::open_or_create 保持一致）。
+    if (config.drive_mode != BothDriveMode::ExternalBridge &&
+        config.backpressure == BothBackpressurePolicy::StrictReliable) {
+      auto bytes = udp::normalize_ring_bytes(config.udp.ring_bytes);
+      if (!bytes) return unexpected(bytes.error());
+      if constexpr (std::same_as<Schema, RawPayloadSchema>) {
+        if (!config.ingress && !shm.publication_window) {
+          shm.publication_window = std::min(ipc_publication_window(shm), *bytes);
+        }
+      } else if (shm.profile == Profile::LowLatency && !shm.publication_window) {
+        constexpr auto maximum = udp::var_frame_bytes(sizeof(typename Schema::message_type), true);
+        if (shm.capacity > maximum && ipc_publication_window(shm) < maximum) {
+          shm.publication_window = maximum;
+        }
+      }
+      auto valid = validate_bridge_window<Schema>(
+          ipc_publication_window(shm), config.udp.ring_bytes, config.ingress);
+      if (!valid) return unexpected(valid.error());
+    }
+    auto shm_ch = BridgeAccess::create<M, Schema>(shm, open_existing, config.ingress);
+    if (!shm_ch) return unexpected(shm_ch.error());
+
     auto state = std::make_shared<VarChannelState<M, Schema>>(
-        std::move(*shm_ch), shm_cfg.name, config.drive_mode, config.ingress);
+        std::move(*shm_ch), config.shm.name, config.drive_mode, config.ingress);
 
     if (config.drive_mode == BothDriveMode::ExternalBridge) {
       BridgeAccess::publish_ready(state->shm_channel);
@@ -146,28 +157,35 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
       if (!shm_sub) return unexpected(shm_sub.error());
       auto eng = VarEgressEngine<M, Schema>::create(
           std::move(*shm_sub), config.udp, state->shm_channel.publication_window(),
-          config.backpressure);
+          config.backpressure, config.bridge_batch_size);
       if (!eng) return unexpected(eng.error());
       state->engine = std::move(*eng);
     } else {
       auto shm_pub = state->shm_channel.publisher();
       if (!shm_pub) return unexpected(shm_pub.error());
       auto eng = VarIngressEngine<M, Schema>::create(
-          std::move(*shm_pub), config.udp, config.backpressure);
+          std::move(*shm_pub), config.udp, config.backpressure,
+          config.bridge_batch_size, config.ingress_lane_batch);
       if (!eng) return unexpected(eng.error());
       state->engine = std::move(*eng);
     }
     if (config.drive_mode == BothDriveMode::DedicatedThread) {
       if (config.ingress) state->terminal = state->engine->share_terminal_error();
-      auto started = BridgePump::start(state->engine, config.io_wait, config.io_thread_cpu);
+      auto started = BridgePump::start(
+          state->engine, config.io_wait, config.io_thread_cpu,
+          config.spin_budget_us, config.idle_sleep_us, config.ingress);
       if (!started) return unexpected(started.error());
       state->pump = std::move(*started);
     }
     BridgeAccess::publish_ready(state->shm_channel);
     return state;
+#if defined(__cpp_exceptions)
   } catch (const std::bad_alloc&) {
     return unexpected(Error::OutOfMemory);
+  } catch (...) {
+    return unexpected(Error::PlatformFail);
   }
+#endif
 }
 
 }  // namespace detail::both
@@ -185,13 +203,13 @@ class Channel<M, Schema, Transport::Both>
   using Base::Base;
 
  public:
-  static Result<Channel> create(const BothConfig& config) {
+  static Result<Channel> create(const BothConfig& config) noexcept {
     auto st = detail::both::create_both_var_channel<M, Schema>(config, false);
     if (!st) return unexpected(st.error());
     return Channel(std::move(*st));
   }
 
-  static Result<Channel> open_or_create(const BothConfig& config) {
+  static Result<Channel> open_or_create(const BothConfig& config) noexcept {
     auto st = detail::both::create_both_var_channel<M, Schema>(config, true);
     if (!st) return unexpected(st.error());
     return Channel(std::move(*st));
@@ -258,11 +276,15 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
   using Publisher = typename ShmChan::Publisher;
   using Subscriber = typename ShmChan::Subscriber;
 
-  static Result<FixedChannel> create(const BothConfig& config) { return open(config, false); }
-  static Result<FixedChannel> open_or_create(const BothConfig& config) { return open(config, true); }
+  static Result<FixedChannel> create(const BothConfig& config) noexcept {
+    return open(config, false);
+  }
+  static Result<FixedChannel> open_or_create(const BothConfig& config) noexcept {
+    return open(config, true);
+  }
 
  private:
-  static Result<FixedChannel> open(const BothConfig& config, bool open_existing) {
+  static Result<FixedChannel> open(const BothConfig& config, bool open_existing) noexcept {
     if (config.shm.name.empty()) return unexpected(Error::BadConfig);
     if (config.drive_mode != BothDriveMode::DedicatedThread &&
         config.drive_mode != BothDriveMode::Inline) {
@@ -273,15 +295,18 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
                                 open_existing);
     if (!shm_ch) return unexpected(shm_ch.error());
 
+#if defined(__cpp_exceptions)
     try {
-      auto st = std::make_shared<State>(std::move(*shm_ch), config.shm.name, config.drive_mode, config.ingress);
+#endif
+      auto st = std::make_shared<State>(
+          std::move(*shm_ch), config.shm.name, config.drive_mode, config.ingress);
       if (!config.ingress) {
         // Egress：占用最后一个 SHM consumer 索引（C >= 2 时 0..C-2 全部留给本机 Ipc::connect 进程）
         auto shm_sub = st->shm_channel.open_subscriber(ConsumerCount - 1, true);
         if (!shm_sub) return unexpected(shm_sub.error());
 
         auto eng = detail::both::FixedEgressEngine<ShmChan>::create(
-            std::move(*shm_sub), config.udp, config.backpressure);
+            std::move(*shm_sub), config.udp, config.backpressure, config.bridge_batch_size);
         if (!eng) return unexpected(eng.error());
         st->engine = std::move(*eng);
       } else {
@@ -289,20 +314,27 @@ class FixedChannel<Topology, Schema, CapacitySlotCount, ProducerCount, ConsumerC
         if (!shm_pub) return unexpected(shm_pub.error());
 
         auto eng = detail::both::FixedIngressEngine<ShmChan>::create(
-            std::move(*shm_pub), config.udp, config.backpressure);
+            std::move(*shm_pub), config.udp, config.backpressure,
+            config.bridge_batch_size, config.ingress_lane_batch);
         if (!eng) return unexpected(eng.error());
         st->engine = std::move(*eng);
       }
       if (config.drive_mode == BothDriveMode::DedicatedThread) {
-        auto started = detail::both::BridgePump::start(st->engine, config.io_wait, config.io_thread_cpu);
+        auto started = detail::both::BridgePump::start(
+            st->engine, config.io_wait, config.io_thread_cpu,
+            config.spin_budget_us, config.idle_sleep_us, config.ingress);
         if (!started) return unexpected(started.error());
         st->pump = std::move(*started);
       }
       st->shm_channel.state_->segment.publish_ready();
       return FixedChannel(std::move(st));
+#if defined(__cpp_exceptions)
     } catch (const std::bad_alloc&) {
       return unexpected(Error::OutOfMemory);
+    } catch (...) {
+      return unexpected(Error::PlatformFail);
     }
+#endif
   }
 
  public:

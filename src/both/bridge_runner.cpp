@@ -1,21 +1,27 @@
 #include "both/bridge_runner.hpp"
 
+#include <algorithm>
 #include <chrono>
-#include <poll.h>
 #include <cstdint>
 #include <memory>
+#include <poll.h>
 #include <thread>
 
 #include "common/platform/cpu_affinity.hpp"
-#include "common/wait/cpu_relax.hpp"
+#include "common/wait/adaptive_io_waiter.hpp"
 #include "salias/detail/both/udp_bridge.hpp"
 
 namespace salias::both {
 
-BridgeRunner::BridgeRunner(Engine engine, IoWaitPolicy wait_policy, int cpu_index)
+BridgeRunner::BridgeRunner(Engine engine, IoWaitPolicy wait_policy, int cpu_index,
+                           std::uint32_t spin_budget_us, std::uint32_t idle_sleep_us, bool ingress)
     : engine_(std::move(engine)),
       wait_policy_(wait_policy),
       cpu_index_(cpu_index),
+      spin_budget_us_(spin_budget_us),
+      idle_sleep_us_(idle_sleep_us != 0 ? idle_sleep_us
+                                        : (wait_policy == IoWaitPolicy::Sleep ? 200u : 50u)),
+      ingress_(ingress),
       thread_([this](std::stop_token st) { run(st); }) {}
 
 BridgeRunner::~BridgeRunner() noexcept { stop(); }
@@ -30,40 +36,35 @@ void BridgeRunner::stop() noexcept {
 void BridgeRunner::run(std::stop_token st) noexcept {
   (void)platform::pin_current_thread_to_cpu(cpu_index_);
 
-  std::uint32_t idle_spins = 0;
-  while (!st.stop_requested()) {
-    const bool work = engine_->drive_once();
-    if (!engine_->bridge_status() && !engine_->drain_local_on_error()) return;
-    if (work) {
-      idle_spins = 0;
-      continue;
-    }
-
-    switch (wait_policy_) {
-      case IoWaitPolicy::BusySpin:
-        wait::cpu_relax();
-        break;
-      case IoWaitPolicy::AdaptiveSpin:
-        if (idle_spins < 256u) {
-          wait::cpu_relax();
-          ++idle_spins;
-        } else if (idle_spins < 288u) {
-          std::this_thread::yield();
-          ++idle_spins;
-        } else {
-          std::this_thread::sleep_for(std::chrono::microseconds{50});
+  const auto max_sleep_ns = std::chrono::nanoseconds(static_cast<std::int64_t>(idle_sleep_us_) * 1000LL);
+  wait::dispatch_io_loop(
+      wait_policy_, st, spin_budget_us_,
+      [this]() noexcept -> wait::IoStepOutcome {
+        const bool work = engine_->drive_once();
+        if (!engine_->bridge_status() && !engine_->drain_local_on_error()) {
+          return wait::IoStepOutcome::Stop;
         }
-        break;
-      case IoWaitPolicy::Sleep:
-        if (idle_spins < 16u) {
-          wait::cpu_relax();
-          ++idle_spins;
-        } else {
-          std::this_thread::sleep_for(std::chrono::microseconds{200});
+        return work ? wait::IoStepOutcome::DidWork : wait::IoStepOutcome::Idle;
+      },
+      [this, max_sleep_ns]() noexcept {
+        const auto timeout = engine_->next_timeout();
+        if (timeout <= std::chrono::nanoseconds::zero()) return;
+        const int fd = engine_->native_handle();
+        // 入站桥在自旋预算耗尽后使用 socket 可读事件等待：网卡来包瞬间由内核唤醒，且彻底空闲期极低功耗
+        if (ingress_ && fd >= 0 && timeout >= std::chrono::milliseconds{1}) {
+          pollfd pfd{fd, POLLIN, 0};
+          const auto cap_ms = std::clamp<long>(
+              static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::min<std::chrono::nanoseconds>(
+                                        timeout, std::max<std::chrono::nanoseconds>(
+                                                     max_sleep_ns, std::chrono::milliseconds{1})))
+                                    .count()),
+              1L, 10L);
+          (void)::poll(&pfd, 1, static_cast<int>(cap_ms));
+          return;
         }
-        break;
-    }
-  }
+        std::this_thread::sleep_for(std::min(timeout, max_sleep_ns));
+      });
 
   // 优雅退出前做最后一次尽力排空，确保析构前刚提交至 SHM 的尾帧发出
   if (engine_) {
@@ -91,8 +92,9 @@ void BridgeState::wait_input() const noexcept {
 }
 
 struct BridgePump::Impl {
-  Impl(std::shared_ptr<BridgeState> engine, IoWaitPolicy wait, int cpu)
-      : runner(std::move(engine), wait, cpu) {}
+  Impl(std::shared_ptr<BridgeState> engine, IoWaitPolicy wait, int cpu,
+       std::uint32_t spin_budget_us, std::uint32_t idle_sleep_us, bool ingress)
+      : runner(std::move(engine), wait, cpu, spin_budget_us, idle_sleep_us, ingress) {}
   salias::both::BridgeRunner runner;
 };
 
@@ -102,10 +104,14 @@ BridgePump::BridgePump(BridgePump&&) noexcept = default;
 BridgePump& BridgePump::operator=(BridgePump&&) noexcept = default;
 
 Result<BridgePump> BridgePump::start(std::shared_ptr<BridgeState> engine,
-                                     IoWaitPolicy wait_policy, int cpu_index) noexcept {
+                                     IoWaitPolicy wait_policy, int cpu_index,
+                                     std::uint32_t spin_budget_us,
+                                     std::uint32_t idle_sleep_us,
+                                     bool ingress) noexcept {
   try {
     BridgePump pump;
-    pump.impl_ = std::make_unique<Impl>(std::move(engine), wait_policy, cpu_index);
+    pump.impl_ = std::make_unique<Impl>(std::move(engine), wait_policy, cpu_index, spin_budget_us,
+                                        idle_sleep_us, ingress);
     return pump;
   } catch (const std::bad_alloc&) {
     return unexpected(Error::OutOfMemory);

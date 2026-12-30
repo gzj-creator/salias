@@ -7,6 +7,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <concepts>
@@ -82,13 +83,14 @@ enum class ControlPoll { Always, Automatic, AlreadyPolled };
 struct VarTxBinding {
   std::shared_ptr<UdpTxImpl> handle{};
   UdpVarTxRing* ring = nullptr;
-  const std::size_t* max_payload_bytes = nullptr;
+  const std::size_t* flush_threshold_bytes = nullptr;
   bool* auto_flush = nullptr;
 };
 
 Result<std::size_t> normalize_ring_bytes(std::size_t requested) noexcept;
 Result<std::shared_ptr<UdpVarChannelImpl>> open_var_udp_channel(
-    Mode mode, const UdpConfig& config, SchemaDescriptor schema, bool is_connect);
+    Mode mode, const UdpConfig& config, SchemaDescriptor schema, bool is_connect,
+    std::uint16_t override_consumers = 0) noexcept;
 EndpointAddress var_udp_local_endpoint(const UdpVarChannelImpl* ch) noexcept;
 std::size_t var_udp_capacity(const UdpVarChannelImpl* ch) noexcept;
 Profile var_udp_profile(const UdpVarChannelImpl* ch) noexcept;
@@ -107,6 +109,8 @@ Error udp_tx_sticky_error(const UdpTxImpl* tx) noexcept;
 int udp_tx_native_handle(const UdpTxImpl* tx) noexcept;
 std::chrono::nanoseconds udp_tx_next_timeout(const UdpTxImpl* tx) noexcept;
 Result<void> udp_tx_wait_ready(UdpTxImpl* tx, std::chrono::milliseconds timeout) noexcept;
+void set_udp_tx_auto_flush(UdpTxImpl* tx, bool enabled) noexcept;
+std::size_t udp_tx_coalesce_packets(const UdpTxImpl* tx) noexcept;
 
 // 定长环无虚函数类型擦除回调表（使任意用户 sizeof(T)/CapacitySlots 在用户 TU 内联操作环，同时复用 libsalias.a 网络栈）
 struct FixedSlicePair {
@@ -156,9 +160,10 @@ FixedTxRingOps make_fixed_tx_ops(FixedTxRingType* ring) noexcept {
 Result<std::shared_ptr<UdpFixedChannelImpl>> open_fixed_udp_channel(
     std::uint8_t topology, const UdpConfig& config, SchemaDescriptor schema,
     std::size_t capacity_slots, std::size_t producer_count, std::size_t consumer_count,
-    bool is_connect);
+    bool is_connect) noexcept;
 EndpointAddress fixed_udp_local_endpoint(const UdpFixedChannelImpl* ch) noexcept;
 std::uint32_t fixed_udp_connected_consumers(const UdpFixedChannelImpl* ch) noexcept;
+std::size_t fixed_udp_sm_divisor(const UdpFixedChannelImpl* ch) noexcept;
 
 Result<std::shared_ptr<UdpTxImpl>> open_fixed_udp_publisher(
     const std::shared_ptr<UdpFixedChannelImpl>& ch, std::size_t producer_index,
@@ -224,13 +229,13 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   Publisher(Publisher&& other) noexcept
       : tx_(std::move(other.tx_)),
         ring_(std::exchange(other.ring_, nullptr)),
-        max_payload_bytes_(std::exchange(other.max_payload_bytes_, nullptr)),
+        flush_threshold_bytes_(std::exchange(other.flush_threshold_bytes_, nullptr)),
         auto_flush_(std::exchange(other.auto_flush_, nullptr)) {}
   Publisher& operator=(Publisher&& other) noexcept {
     if (this != &other) {
       tx_ = std::move(other.tx_);
       ring_ = std::exchange(other.ring_, nullptr);
-      max_payload_bytes_ = std::exchange(other.max_payload_bytes_, nullptr);
+      flush_threshold_bytes_ = std::exchange(other.flush_threshold_bytes_, nullptr);
       auto_flush_ = std::exchange(other.auto_flush_, nullptr);
     }
     return *this;
@@ -298,7 +303,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
     }
     claim.mark_committed();
 
-    if (*auto_flush_ || ring_->unsent_bytes() >= *max_payload_bytes_) {
+    if (ring_->unsent_bytes() >= *flush_threshold_bytes_) [[unlikely]] {
       return detail::udp::step_udp_tx(tx_.get(), true, detail::udp::ControlPoll::Automatic);
     }
     return {};
@@ -358,7 +363,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
 
   /// Throughput 默认合包，批末须调用 progress()。LowLatency 默认逐条刷新。
   void set_auto_flush(bool enabled) noexcept {
-    if (tx_) *auto_flush_ = enabled;
+    if (tx_) detail::udp::set_udp_tx_auto_flush(tx_.get(), enabled);
   }
   [[nodiscard]] bool auto_flush() const noexcept { return tx_ && *auto_flush_; }
 
@@ -382,7 +387,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
   explicit Publisher(detail::udp::VarTxBinding binding) noexcept
       : tx_(std::move(binding.handle)),
         ring_(binding.ring),
-        max_payload_bytes_(binding.max_payload_bytes),
+        flush_threshold_bytes_(binding.flush_threshold_bytes),
         auto_flush_(binding.auto_flush) {}
 
   Result<std::size_t> send_batch_impl(std::span<const std::span<const std::byte>> payloads,
@@ -427,7 +432,7 @@ class Publisher<M, RawPayloadSchema, Transport::Udp> {
 
   std::shared_ptr<detail::udp::UdpTxImpl> tx_{};
   detail::udp::UdpVarTxRing* ring_ = nullptr;
-  const std::size_t* max_payload_bytes_ = nullptr;
+  const std::size_t* flush_threshold_bytes_ = nullptr;
   bool* auto_flush_ = nullptr;
 
   template <Mode, class, Transport>

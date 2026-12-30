@@ -37,9 +37,13 @@ class BadExpectedAccess : public std::exception {
 };
 
 template <class E>
-[[noreturn, gnu::cold]] inline void throw_bad_expected_access(E err) {
+[[noreturn, gnu::cold]] inline void throw_bad_expected_access(E err)
+#if !defined(__cpp_exceptions)
+    noexcept
+#endif
+{
 #if defined(__cpp_exceptions)
-  throw BadExpectedAccess<std::decay_t<E>>(std::move(err));
+  throw BadExpectedAccess<E>(std::move(err));
 #else
   (void)err;
   std::abort();

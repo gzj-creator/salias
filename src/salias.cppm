@@ -44,6 +44,7 @@ using ::salias::UdpConfig;
 using ::salias::UdpEgressBridge;
 using ::salias::UdpFanout;
 using ::salias::UdpIngressBridge;
+using ::salias::UdpTuningOptions;
 using ::salias::Unexpected;
 using ::salias::unexpected;
 }  // namespace salias

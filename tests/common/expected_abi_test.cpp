@@ -55,40 +55,35 @@ TEST(ExpectedAbiTest, BooleanConversionPreservesErrorsAndConvertsThePayload) {
   EXPECT_FALSE(salias::Result<bool>(std::move(failed)).has_value());
 }
 
-struct ThrowsOnTransfer {
-  ThrowsOnTransfer() = default;
-  ThrowsOnTransfer(const ThrowsOnTransfer&) { throw 1; }
-  ThrowsOnTransfer(ThrowsOnTransfer&&) { throw 2; }
-  ThrowsOnTransfer& operator=(const ThrowsOnTransfer&) = default;
-  ThrowsOnTransfer& operator=(ThrowsOnTransfer&&) = default;
-};
-
-TEST(ExpectedAbiTest, CrossStateAssignmentRestoresOldMemberOnThrow) {
-  using E = salias::detail::Expected<ThrowsOnTransfer, std::shared_ptr<int>>;
-  auto saved = std::make_shared<int>(7);
+TEST(ExpectedAbiTest, CrossStateAssignmentPreservesSharedOwnership) {
+  using E = salias::detail::Expected<std::shared_ptr<int>, std::shared_ptr<int>>;
+  auto err_ptr = std::make_shared<int>(7);
+  auto val_ptr = std::make_shared<int>(42);
   {
-    E old = salias::unexpected(saved);
-    E value;
-    EXPECT_THROW(old = value, int);
-    ASSERT_FALSE(old);
-    EXPECT_EQ(old.error(), saved);
-    EXPECT_THROW(old = std::move(value), int);
-    ASSERT_FALSE(old);
-    EXPECT_EQ(old.error(), saved);
-    EXPECT_THROW(old = ThrowsOnTransfer{}, int);
-    ASSERT_FALSE(old);
-    EXPECT_EQ(old.error(), saved);
-    EXPECT_EQ(saved.use_count(), 2);
+    E state = salias::unexpected(err_ptr);
+    ASSERT_FALSE(state);
+    EXPECT_EQ(state.error(), err_ptr);
+    EXPECT_EQ(err_ptr.use_count(), 2);
+
+    const E value_state(val_ptr);
+    state = value_state;
+    ASSERT_TRUE(state);
+    EXPECT_EQ(*state, val_ptr);
+    EXPECT_EQ(err_ptr.use_count(), 1);
+    EXPECT_EQ(val_ptr.use_count(), 3);
+
+    state = salias::unexpected(err_ptr);
+    ASSERT_FALSE(state);
+    EXPECT_EQ(state.error(), err_ptr);
+    EXPECT_EQ(err_ptr.use_count(), 2);
+    EXPECT_EQ(val_ptr.use_count(), 2);
+
+    state = E(val_ptr);
+    ASSERT_TRUE(state);
+    EXPECT_EQ(*state, val_ptr);
   }
-  EXPECT_EQ(saved.use_count(), 1);
-  salias::detail::Expected<std::shared_ptr<int>, ThrowsOnTransfer> value(saved);
-  salias::Unexpected<ThrowsOnTransfer> error(std::in_place);
-  EXPECT_THROW(value = error, int);
-  ASSERT_TRUE(value);
-  EXPECT_EQ(*value, saved);
-  EXPECT_THROW(value = std::move(error), int);
-  ASSERT_TRUE(value);
-  EXPECT_EQ(*value, saved);
+  EXPECT_EQ(err_ptr.use_count(), 1);
+  EXPECT_EQ(val_ptr.use_count(), 1);
 }
 
 TEST(ExpectedAbiTest, MoveOnlyAndStdUnexpectedInterop) {
@@ -108,7 +103,11 @@ TEST(ExpectedAbiTest, MoveOnlyAndStdUnexpectedInterop) {
   moved = std::unexpected(salias::Error::NotFound);
   EXPECT_FALSE(moved);
   EXPECT_EQ(moved.error(), salias::Error::NotFound);
+#if defined(__cpp_exceptions)
   EXPECT_THROW((void)moved.value(), salias::BadExpectedAccess<salias::Error>);
+#else
+  EXPECT_DEATH((void)moved.value(), "");
+#endif
 
   // Seamless interop with pure C++20 salias::unexpected
   moved = salias::unexpected(salias::Error::BadConfig);

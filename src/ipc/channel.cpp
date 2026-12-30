@@ -1309,36 +1309,38 @@ Channel<M, RawPayloadSchema>::Channel(std::shared_ptr<ChannelState<M>> state) no
 /// @retval Error 配置非法或平台创建失败。
 /// @note 公共入口校验后再委托 ChannelTraits 创建具名状态。
 template <Mode M>
-Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config) {
+Result<Channel<M>> Channel<M, RawPayloadSchema>::create(const Config& config) noexcept {
   return create_with_schema(config, detail::kRawPayloadSchema);
 }
 
 template <Mode M>
-Result<Channel<M>> Channel<M, RawPayloadSchema>::open_or_create(const Config& config) {
+Result<Channel<M>> Channel<M, RawPayloadSchema>::open_or_create(const Config& config) noexcept {
   return create_with_schema(config, detail::kRawPayloadSchema, true);
 }
 
 template <Mode M>
-Result<void> Channel<M, RawPayloadSchema>::unlink(std::string_view name) {
+Result<void> Channel<M, RawPayloadSchema>::unlink(std::string_view name) noexcept {
   return unlink_with_schema(name, detail::kRawPayloadSchema);
 }
 
 template <Mode M>
 Result<void> Channel<M, RawPayloadSchema>::unlink_with_schema(
-    std::string_view name, detail::SchemaDescriptor schema) {
+    std::string_view name, detail::SchemaDescriptor schema) noexcept {
   try {
     return shm_detail::NamedSegment::unlink(name, reliable_layout(), [schema](const std::byte* base) {
       return check_protocol<M>(*reinterpret_cast<const NamedControl*>(base), schema);
     });
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
+  } catch (...) {
+    return salias::detail::unexpected(Error::PlatformFail);
   }
 }
 
 template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
     const Config& config, detail::SchemaDescriptor schema, bool open_existing,
-    detail::ShmBridgeSlot bridge) {
+    detail::ShmBridgeSlot bridge) noexcept {
   try {
     if (!is_valid_huge_capacity(config.capacity, config.huge)) return salias::detail::unexpected(Error::BadConfig);
     auto named = ChannelTraits<M>::create(config, schema, open_existing, bridge);
@@ -1350,6 +1352,8 @@ Result<Channel<M>> Channel<M, RawPayloadSchema>::create_with_schema(
     return Channel(std::move(state));
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
+  } catch (...) {
+    return salias::detail::unexpected(Error::PlatformFail);
   }
 }
 
@@ -1363,21 +1367,23 @@ void Channel<M, RawPayloadSchema>::publish_ready() noexcept {
 /// @retval Channel 连接成功。
 /// @retval Error 未找到、版本不匹配或配置非法。
 template <Mode M>
-Result<Channel<M>> Channel<M, RawPayloadSchema>::connect(std::string_view name) {
+Result<Channel<M>> Channel<M, RawPayloadSchema>::connect(std::string_view name) noexcept {
   return connect_with_schema(name, detail::kRawPayloadSchema);
 }
 
 template <Mode M>
 Result<Channel<M>> Channel<M, RawPayloadSchema>::connect_with_schema(
-    std::string_view name, detail::SchemaDescriptor schema) {
+    std::string_view name, detail::SchemaDescriptor schema) noexcept {
   try {
     auto named = ChannelTraits<M>::connect(name, schema);
     if (!named) {
       return salias::detail::unexpected(named.error());
     }
-    return Channel(std::make_shared<ChannelState<M>>(std::move(named).value()));
+    return Channel(std::make_shared<ChannelState<M>>(std::move(*named)));
   } catch (const std::bad_alloc&) {
     return salias::detail::unexpected(Error::OutOfMemory);
+  } catch (...) {
+    return salias::detail::unexpected(Error::PlatformFail);
   }
 }
 
