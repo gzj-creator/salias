@@ -139,6 +139,11 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
         config.drive_mode != BothDriveMode::ExternalBridge) {
         return unexpected(Error::BadConfig);
     }
+    if (config.direction != BridgeDirection::LocalToRemote &&
+        config.direction != BridgeDirection::RemoteToLocal) {
+        return unexpected(Error::BadConfig);
+    }
+    const bool is_ingress = (config.direction == BridgeDirection::RemoteToLocal);
 #if defined(__cpp_exceptions)
     try {
 #endif
@@ -150,7 +155,7 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
             auto bytes = udp::normalize_ring_bytes(config.udp.ring_bytes);
             if (!bytes) return unexpected(bytes.error());
             if constexpr (std::same_as<Schema, RawPayloadSchema>) {
-                if (!config.ingress && !shm.publication_window) {
+                if (!is_ingress && !shm.publication_window) {
                     shm.publication_window = std::min(ipc_publication_window(shm), *bytes);
                 }
             } else if (shm.profile == Profile::LowLatency && !shm.publication_window) {
@@ -160,21 +165,21 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
                 }
             }
             auto valid = validate_bridge_window<Schema>(
-                ipc_publication_window(shm), config.udp.ring_bytes, config.ingress);
+                ipc_publication_window(shm), config.udp.ring_bytes, is_ingress);
             if (!valid) return unexpected(valid.error());
         }
-        auto shm_ch = BridgeAccess::create<M, Schema>(shm, open_existing, config.ingress);
+        auto shm_ch = BridgeAccess::create<M, Schema>(shm, open_existing, is_ingress);
         if (!shm_ch) return unexpected(shm_ch.error());
 
         auto state = std::make_shared<VarChannelState<M, Schema>>(
-            std::move(*shm_ch), config.shm.name, config.drive_mode, config.ingress);
+            std::move(*shm_ch), config.shm.name, config.drive_mode, is_ingress);
 
         if (config.drive_mode == BothDriveMode::ExternalBridge) {
             BridgeAccess::publish_ready(state->shm_channel);
             return state;
         }
 
-        if (!config.ingress) {
+        if (!is_ingress) {
             auto shm_sub = BridgeAccess::subscribe(state->shm_channel);
             if (!shm_sub) return unexpected(shm_sub.error());
             auto eng = VarEgressEngine<M, Schema>::create(
@@ -192,10 +197,10 @@ Result<std::shared_ptr<VarChannelState<M, Schema>>> create_both_var_channel(
             state->engine = std::move(*eng);
         }
         if (config.drive_mode == BothDriveMode::DedicatedThread) {
-            if (config.ingress) state->terminal = state->engine->share_terminal_error();
+            if (is_ingress) state->terminal = state->engine->share_terminal_error();
             auto started = BridgePump::start(
                 state->engine, config.io_wait, config.io_thread_cpu,
-                config.spin_budget_us, config.idle_sleep_us, config.ingress);
+                config.spin_budget_us, config.idle_sleep_us, is_ingress);
             if (!started) return unexpected(started.error());
             state->pump = std::move(*started);
         }
@@ -346,7 +351,12 @@ private:
             config.drive_mode != BothDriveMode::Inline) {
             return unexpected(Error::BadConfig);
         }
-        const auto slot = config.ingress ? detail::ShmBridgeSlot::Ingress : detail::ShmBridgeSlot::Egress;
+        if (config.direction != BridgeDirection::LocalToRemote &&
+            config.direction != BridgeDirection::RemoteToLocal) {
+            return unexpected(Error::BadConfig);
+        }
+        const bool is_ingress = (config.direction == BridgeDirection::RemoteToLocal);
+        const auto slot = is_ingress ? detail::ShmBridgeSlot::Ingress : detail::ShmBridgeSlot::Egress;
         auto shm_ch = ShmChan::open(config.shm.name, config.shm.huge, slot, config.shm.shm_options,
                                     open_existing);
         if (!shm_ch) return unexpected(shm_ch.error());
@@ -355,8 +365,8 @@ private:
         try {
 #endif
             auto st = std::make_shared<State>(
-                std::move(*shm_ch), config.shm.name, config.drive_mode, config.ingress);
-            if (!config.ingress) {
+                std::move(*shm_ch), config.shm.name, config.drive_mode, is_ingress);
+            if (!is_ingress) {
                 // Egress：占用最后一个 SHM consumer 索引（C >= 2 时 0..C-2 全部留给本机 Ipc::connect 进程）
                 auto shm_sub = st->shm_channel.open_subscriber(ConsumerCount - 1, true);
                 if (!shm_sub) return unexpected(shm_sub.error());
@@ -378,7 +388,7 @@ private:
             if (config.drive_mode == BothDriveMode::DedicatedThread) {
                 auto started = detail::both::BridgePump::start(
                     st->engine, config.io_wait, config.io_thread_cpu,
-                    config.spin_budget_us, config.idle_sleep_us, config.ingress);
+                    config.spin_budget_us, config.idle_sleep_us, is_ingress);
                 if (!started) return unexpected(started.error());
                 st->pump = std::move(*started);
             }

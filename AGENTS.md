@@ -6,7 +6,7 @@
 
 1. **运行期与用户接口严禁异常（Zero Runtime Exceptions）**：
    - **运行期路径**（包括数据面收发热路径、后台 IO/Bridge 线程、通道控制面运行期操作）**严禁抛出或逃逸任何 C++ 异常**；库内不编写业务 `throw`，所有可恢复/预期错误统一通过 `salias::Result<T>`（`salias::detail::Expected<T, salias::Error>`）显式传播。
-   - **暴露给用户的公开接口绝不抛异常**：`Channel`、`FixedChannel`、`LatestChannel`、`Publisher`、`Subscriber`、`UdpEgressBridge`、`UdpIngressBridge` 等公开 API 必须标记 `noexcept` 且确保无异常逃逸到用户侧；公开头文件（`include/salias/**/*.hpp`）内的边界 `try / catch` 须用 `#if defined(__cpp_exceptions)` 保护。
+   - **暴露给用户的公开接口绝不抛异常**：`Channel`、`FixedChannel`、`LatestChannel`、`Publisher`、`Subscriber`、`ChannelBridge` 等公开 API 必须标记 `noexcept` 且确保无异常逃逸到用户侧；公开头文件（`include/salias/**/*.hpp`）内的边界 `try / catch` 须用 `#if defined(__cpp_exceptions)` 保护。
    - **内部实现正常使用标准库，边界消化异常**：内部允许使用 `std::vector`、`std::string`、`std::make_shared`、`std::jthread` 等标准库设施（无需重复造自定义 `Nothrow*` 容器/线程封装轮子），但在模块/API 边界内部必须通过 `try / catch` 将 `std::bad_alloc`、`std::system_error` 等转换为 `Error::OutOfMemory` / `Error::PlatformFail`。
    - **热路径零分配**：`try_claim`、`commit`、`send`、`send_batch`、`try_publish`、`poll`、`try_recv` 等数据面热路径严禁动态堆内存分配。
 2. **启动前阶段允许抛出/终止以 Fail-Fast（Startup Fail-Fast Judgment）**：

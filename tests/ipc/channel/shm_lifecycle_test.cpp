@@ -1552,12 +1552,13 @@ TEST(ShmLifecycleTest, BothExternalBridgeStopsAndPropagatesSessionLostOnShmRetir
     const std::string name = unique_name("both-retire");
 
     auto creator = Chan::create({.name = name, .capacity = 16384}).value();
-    salias::UdpConfig udp_cfg{};
-    udp_cfg.channel_id = 1;
-    udp_cfg.local = {"127.0.0.1", 0};
-    udp_cfg.peer = {"127.0.0.1", 1};
-    auto bridge = salias::UdpEgressBridge<Mode::FifoSpsc>::attach(
-        name, udp_cfg, salias::BothDriveMode::Inline);
+    salias::BridgeConfig bridge_cfg{};
+    bridge_cfg.udp.channel_id = 1;
+    bridge_cfg.udp.local = {"127.0.0.1", 0};
+    bridge_cfg.udp.peer = {"127.0.0.1", 1};
+    bridge_cfg.direction = salias::BridgeDirection::LocalToRemote;
+    bridge_cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto bridge = salias::ChannelBridge::attach<Mode::FifoSpsc>(name, bridge_cfg);
     ASSERT_TRUE(bridge) << static_cast<int>(bridge.error());
     EXPECT_TRUE(bridge->bridge_status());
 

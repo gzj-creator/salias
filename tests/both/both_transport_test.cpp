@@ -120,7 +120,7 @@ TEST(BothTransportTest, TypedTtlSurvivesBothDirections) {
     ASSERT_EQ(remote.next_timeout(), 0ns);
     cfg.udp.peer = {};
     cfg.shm.name = unique_shm_name("typed-ttl-in");
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     auto in = Both::create(cfg).value();
     auto local = in.subscriber().value();
     cfg.udp.peer = in.local_endpoint();
@@ -144,29 +144,34 @@ TEST(BothTransportTest, TypedTtlSurvivesBothDirections) {
 TEST(BothTransportTest, StrictTypedBudgetIncludesDeadlineForBuiltInAndAttachedBridges) {
     using Both = salias::Channel<salias::Mode::FifoSpsc, Order24Schema, salias::Transport::Both>;
     using Ipc = salias::Channel<salias::Mode::FifoSpsc, Order24Schema>;
-    using Out = salias::UdpEgressBridge<salias::Mode::FifoSpsc, Order24Schema>;
-    using In = salias::UdpIngressBridge<salias::Mode::FifoSpsc, Order24Schema>;
     salias::BothConfig cfg;
     cfg.drive_mode = salias::BothDriveMode::Inline;
     cfg.udp.channel_id = 2061;
     cfg.shm.name = unique_shm_name("typed-budget");
     cfg.shm.publication_window = sizeof(Order24) + 8;
-    for (bool ingress : {false, true}) {
-        cfg.ingress = ingress;
+    for (auto dir : {salias::BridgeDirection::LocalToRemote, salias::BridgeDirection::RemoteToLocal}) {
+        cfg.direction = dir;
         auto ch = Both::create(cfg);
         ASSERT_FALSE(ch);
         EXPECT_EQ(ch.error(), salias::Error::BadConfig);
     }
     auto ipc = Ipc::create(cfg.shm).value();
-    EXPECT_FALSE(Out::attach(cfg.shm.name, cfg.udp, cfg.drive_mode));
-    EXPECT_FALSE(In::attach(cfg.shm.name, cfg.udp, cfg.drive_mode));
+    salias::BridgeConfig bridge_cfg{};
+    bridge_cfg.udp = cfg.udp;
+    bridge_cfg.drive_mode = cfg.drive_mode;
+    bridge_cfg.direction = salias::BridgeDirection::LocalToRemote;
+    EXPECT_FALSE((salias::ChannelBridge::attach<salias::Mode::FifoSpsc, Order24Schema>(
+        cfg.shm.name, bridge_cfg)));
+    bridge_cfg.direction = salias::BridgeDirection::RemoteToLocal;
+    EXPECT_FALSE((salias::ChannelBridge::attach<salias::Mode::FifoSpsc, Order24Schema>(
+        cfg.shm.name, bridge_cfg)));
 }
 
 TEST(BothTransportTest, DedicatedStopReleasesSocketAndShmWriterWhileReaderSurvives) {
     salias::BothConfig cfg;
     cfg.shm.name = unique_shm_name("reader-survives");
     cfg.udp.channel_id = 2062;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     auto reader = [&] {
         auto ch = RawBoth::create(cfg).value();
         cfg.udp.local = ch.local_endpoint();
@@ -185,7 +190,7 @@ TEST(BothTransportTest, BufferedFramesRequestImmediateProgressUntilShmBackpressu
     cfg.shm.name = unique_shm_name("buffered-timeout");
     cfg.udp.channel_id = 2063;
     cfg.shm.publication_window_messages = 64;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     cfg.drive_mode = salias::BothDriveMode::Inline;
     auto ch = RawBoth::create(cfg).value();
     auto sub = ch.subscriber().value();
@@ -211,11 +216,11 @@ TEST(BothTransportTest, MultipleEgressHostsKeepLaneIdsAndReportTerminalRestart) 
     cfg.shm.name = unique_shm_name("two-host-in");
     cfg.udp.channel_id = 2064;
     cfg.udp.num_producers = 2;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     cfg.drive_mode = salias::BothDriveMode::Inline;
     auto in = RawBoth::create(cfg).value();
     auto sub = in.subscriber().value();
-    cfg.ingress = false;
+    cfg.direction = salias::BridgeDirection::LocalToRemote;
     cfg.udp.peer = in.local_endpoint();
     auto host = [&](std::uint16_t lane) {
         cfg.shm.name = unique_shm_name("two-host-out");
@@ -263,7 +268,7 @@ TEST(BothTransportTest, ConcurrentInlineReadersShareOneIngress) {
     cfg.shm.name = unique_shm_name("inline-fan");
     cfg.shm.num_consumers = 2;
     cfg.udp.channel_id = 2050;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     cfg.drive_mode = salias::BothDriveMode::Inline;
     auto ch = Fan::create(cfg).value();
     auto first = ch.subscriber().value();
@@ -299,7 +304,7 @@ TEST(BothTransportTest, DedicatedFailureEndsBlockingReceives) {
     salias::BothConfig cfg;
     cfg.shm.name = unique_shm_name("dedicated-error");
     cfg.udp.channel_id = 2051;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     auto ch = RawBoth::create(cfg).value();
     auto sub = ch.subscriber().value();
     cfg.udp.peer = ch.local_endpoint();
@@ -371,12 +376,12 @@ TEST(BothTransportTest, FixedEgressUsesConfiguredProducerId) {
     cfg.shm.name = unique_shm_name("fixed-host-in");
     cfg.udp.channel_id = 2065;
     cfg.udp.num_producers = 2;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     cfg.drive_mode = salias::BothDriveMode::Inline;
     auto in = Host::create(cfg).value();
     auto sub = in.subscriber().value();
     cfg.udp.peer = in.local_endpoint();
-    cfg.ingress = false;
+    cfg.direction = salias::BridgeDirection::LocalToRemote;
     cfg.shm.name = unique_shm_name("fixed-host-a");
     auto a = Host::create(cfg).value();
     cfg.shm.name = unique_shm_name("fixed-host-b");
@@ -460,7 +465,7 @@ TEST(BothTransportTest, StrictIngressDrainsFirstBatchBeforeReportingRestart) {
         salias::BothConfig cfg;
         cfg.shm.name = unique_shm_name("first-batch-restart");
         cfg.udp.channel_id = 2093;
-        cfg.ingress = true;
+        cfg.direction = salias::BridgeDirection::RemoteToLocal;
         cfg.drive_mode = salias::BothDriveMode::Inline;
         auto in = In::create(cfg).value();
         auto sub = in.subscriber().value();
@@ -501,7 +506,7 @@ TEST(BothTransportTest, FixedIngressDrainsBothLanesAndRetriesFullShm) {
     cfg.shm.name = unique_shm_name("fixed-lanes");
     cfg.udp.channel_id = 2053;
     cfg.udp.num_producers = 2;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     cfg.drive_mode = salias::BothDriveMode::Inline;
     auto ch = In::create(cfg).value();
     auto sub = ch.subscriber().value();
@@ -545,11 +550,11 @@ TEST(BothTransportTest, FixedReservedIndicesAreSharedWithIpc) {
     ASSERT_FALSE(unsupported);
     EXPECT_EQ(unsupported.error(), salias::Error::BadConfig);
     cfg.drive_mode = salias::BothDriveMode::Inline;
-    for (bool ingress : {false, true}) {
-        cfg.ingress = ingress;
+    for (auto dir : {salias::BridgeDirection::LocalToRemote, salias::BridgeDirection::RemoteToLocal}) {
+        cfg.direction = dir;
         auto ch = Both::create(cfg).value();
         auto ipc = Ipc::connect(cfg.shm.name).value();
-        if (ingress) {
+        if (dir == salias::BridgeDirection::RemoteToLocal) {
             auto ch_slot = ch.publisher(0);
             ASSERT_FALSE(ch_slot);
             EXPECT_EQ(ch_slot.error(), salias::Error::NoPublisherSlots);
@@ -575,7 +580,7 @@ TEST(BothTransportTest, ScopedIpcAndIngressRejectConflictingReopens) {
     cfg.shm.name = unique_shm_name("scoped-ingress");
     cfg.udp.channel_id = 2043;
     cfg.drive_mode = salias::BothDriveMode::Inline;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     const auto conflict = salias::unexpected(salias::Error::BadConfig);
     {
         auto ipc = Ipc::create(cfg.shm).value();
@@ -607,7 +612,7 @@ TEST(BothTransportTest, PersistentBridgeReopensWithOriginalLocalSubscriber) {
         ASSERT_TRUE(pub.send(Order24{seq}));
         EXPECT_EQ(sub.try_recv_copy().value().value().seq, seq);
     }
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     EXPECT_EQ(Both::open_or_create(cfg).error(), salias::Error::BadConfig);
     ASSERT_TRUE(Both::unlink(cfg.shm.name));
     EXPECT_FALSE(sub.alive());
@@ -644,7 +649,7 @@ TEST(BothTransportTest, FailedPersistenceStartupRollsBackOnlyNewSharedMemory) {
         cfg.shm.name = unique_shm_name("both-start-fail");
         cfg.shm.shm_options.lifetime = salias::ShmLifetime::Persistent;
         cfg.drive_mode = salias::BothDriveMode::Inline;
-        cfg.ingress = true;
+        cfg.direction = salias::BridgeDirection::RemoteToLocal;
         cfg.udp.num_producers = 0;
         ASSERT_FALSE(Both::open_or_create(cfg));
         cfg.udp.num_producers = 1;
@@ -671,7 +676,7 @@ TEST(BothTransportTest, BlockingInlineIngressDrivesItsOwnBridge) {
             salias::BothConfig cfg;
             cfg.shm.name = unique_shm_name("blocking-inline");
             cfg.drive_mode = salias::BothDriveMode::Inline;
-            cfg.ingress = true;
+            cfg.direction = salias::BridgeDirection::RemoteToLocal;
             cfg.udp.channel_id = 2042;
             auto ch = RawBoth::create(cfg).value();
             auto sub = ch.subscriber().value();
@@ -777,8 +782,12 @@ TEST(BothTransportTest, DedicatedAndExternalBridgesExposeStartupErrors) {
     auto owner = RawBoth::create(cfg).value();
     EXPECT_FALSE(owner.bridge_status());
     cfg.udp.handshake_timeout = 5ms;
-    using Bridge = salias::UdpEgressBridge<salias::Mode::FifoSpsc>;
-    auto bridge = Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline).value();
+    salias::BridgeConfig bridge_cfg{};
+    bridge_cfg.udp = cfg.udp;
+    bridge_cfg.direction = salias::BridgeDirection::LocalToRemote;
+    bridge_cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto bridge =
+        salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(cfg.shm.name, bridge_cfg).value();
     EXPECT_FALSE(bridge.bridge_status().value());
     EXPECT_LE(bridge.next_timeout(), 5ms);
     std::this_thread::sleep_for(10ms);
@@ -1075,12 +1084,15 @@ TEST(BothTransportTest, StrictBridgeChecksExplicitAndExternalPublicationWindows)
     cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
     auto ch = RawBoth::create(cfg).value();
     EXPECT_EQ(ch.publication_window(), cfg.shm.publication_window);
-    using Bridge = salias::UdpEgressBridge<salias::Mode::FifoSpsc>;
-    auto attach = Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline);
+    salias::BridgeConfig bridge_cfg{};
+    bridge_cfg.udp = cfg.udp;
+    bridge_cfg.direction = salias::BridgeDirection::LocalToRemote;
+    bridge_cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto attach = salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(cfg.shm.name, bridge_cfg);
     ASSERT_FALSE(attach);
     EXPECT_EQ(attach.error(), salias::Error::BadConfig);
-    cfg.udp.ring_bytes = cfg.shm.publication_window;
-    EXPECT_TRUE(Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline));
+    bridge_cfg.udp.ring_bytes = cfg.shm.publication_window;
+    EXPECT_TRUE(salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(cfg.shm.name, bridge_cfg));
 }
 
 TEST(BothTransportTest, StrictFullWindowRetriesInOrderAfterReceiverReleases) {
@@ -1128,7 +1140,7 @@ TEST(BothTransportTest, StrictFullWindowRetriesInOrderAfterReceiverReleases) {
 TEST(BothTransportTest, RawIngressChecksDestinationWindowBeforeAcceptingTraffic) {
     salias::BothConfig cfg;
     cfg.drive_mode = salias::BothDriveMode::Inline;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     cfg.shm.name = unique_shm_name("both-ingress");
     cfg.shm.publication_window = kWindow;
     cfg.udp.channel_id = 2016;
@@ -1161,12 +1173,15 @@ TEST(BothTransportTest, RawIngressChecksDestinationWindowBeforeAcceptingTraffic)
     EXPECT_EQ(invalid.error(), salias::Error::BadConfig);
     cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
     auto ch = RawBoth::create(cfg).value();
-    using Bridge = salias::UdpIngressBridge<salias::Mode::FifoSpsc>;
-    auto attach = Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline);
+    salias::BridgeConfig bridge_cfg{};
+    bridge_cfg.udp = cfg.udp;
+    bridge_cfg.direction = salias::BridgeDirection::RemoteToLocal;
+    bridge_cfg.drive_mode = salias::BothDriveMode::Inline;
+    auto attach = salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(cfg.shm.name, bridge_cfg);
     ASSERT_FALSE(attach);
     EXPECT_EQ(attach.error(), salias::Error::BadConfig);
-    cfg.udp.ring_bytes = kWindow;
-    EXPECT_TRUE(Bridge::attach(cfg.shm.name, cfg.udp, salias::BothDriveMode::Inline));
+    bridge_cfg.udp.ring_bytes = kWindow;
+    EXPECT_TRUE(salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(cfg.shm.name, bridge_cfg));
 }
 
 TEST(BothTransportTest, RawIngressAccountsForPartialBatchesAndMixedLengths) {
@@ -1176,7 +1191,7 @@ TEST(BothTransportTest, RawIngressAccountsForPartialBatchesAndMixedLengths) {
         cfg.shm.name = unique_shm_name("partial-ingress");
         cfg.shm.publication_window_messages = 3;
         cfg.udp.channel_id = 2054;
-        cfg.ingress = true;
+        cfg.direction = salias::BridgeDirection::RemoteToLocal;
         cfg.drive_mode = salias::BothDriveMode::Inline;
         cfg.backpressure = policy;
         auto ch = RawBoth::create(cfg).value();
@@ -1220,7 +1235,7 @@ TEST(BothTransportTest, IngressSkipsExpiredPendingFrameAndResumes) {
     cfg.shm.publication_window_messages = 1;
     cfg.udp.channel_id = 2014;
     cfg.drive_mode = salias::BothDriveMode::Inline;
-    cfg.ingress = true;
+    cfg.direction = salias::BridgeDirection::RemoteToLocal;
     auto ch = RawBoth::create(cfg).value();
     auto sub = ch.subscriber().value();
     cfg.udp.peer = ch.local_endpoint();
@@ -1471,7 +1486,7 @@ TEST(BothTransportTest, InlineAndExternalBridgeHostAToHostBIngressEndToEnd) {
         ingress_cfg.udp.channel_id = 2003;
         ingress_cfg.udp.local = {"127.0.0.1", 0};
         ingress_cfg.drive_mode = salias::BothDriveMode::Inline;
-        ingress_cfg.ingress = true;
+        ingress_cfg.direction = salias::BridgeDirection::RemoteToLocal;
         auto host_b = BothIngress::create(ingress_cfg).value();
         EXPECT_GE(host_b.native_handle(), 0);
 
@@ -1487,7 +1502,7 @@ TEST(BothTransportTest, InlineAndExternalBridgeHostAToHostBIngressEndToEnd) {
         egress_cfg.udp.local = {"127.0.0.1", 0};
         egress_cfg.udp.peer = host_b.local_endpoint();
         egress_cfg.drive_mode = salias::BothDriveMode::Inline;
-        egress_cfg.ingress = false;
+        egress_cfg.direction = salias::BridgeDirection::LocalToRemote;
         auto host_a = BothChan::create(egress_cfg).value();
         auto pub_a = host_a.publisher().value();
         auto local_sub_a = host_a.subscriber().value();
@@ -1515,7 +1530,7 @@ TEST(BothTransportTest, InlineAndExternalBridgeHostAToHostBIngressEndToEnd) {
         EXPECT_EQ(b_local_got, 64u);
     }
 
-    // 场景 B：ExternalBridge（业务进程纯 SHM，独立 UdpEgressBridge / UdpIngressBridge 进程级旁路挂载）
+    // 场景 B：ExternalBridge（业务进程纯 SHM，独立 ChannelBridge 进程级旁路挂载）
     {
         using IpcFanout = salias::Channel<salias::Mode::FifoSpmc, salias::RawPayloadSchema,
                                           salias::Transport::Ipc>;
@@ -1529,14 +1544,18 @@ TEST(BothTransportTest, InlineAndExternalBridgeHostAToHostBIngressEndToEnd) {
         auto sub_b1 = ch_b.subscriber().value();
         auto sub_b2 = ch_b.subscriber().value();
 
-        salias::UdpConfig in_udp{.channel_id = 2004, .local = {"127.0.0.1", 0}};
+        salias::BridgeConfig in_cfg{};
+        in_cfg.udp = {.channel_id = 2004, .local = {"127.0.0.1", 0}};
+        in_cfg.direction = salias::BridgeDirection::RemoteToLocal;
         auto ingress_bridge =
-            salias::UdpIngressBridge<salias::Mode::FifoSpmc>::attach(shm_b, in_udp).value();
+            salias::ChannelBridge::attach<salias::Mode::FifoSpmc>(shm_b, in_cfg).value();
 
-        salias::UdpConfig out_udp{
+        salias::BridgeConfig out_cfg{};
+        out_cfg.udp = {
             .channel_id = 2004, .local = {"127.0.0.1", 0}, .peer = ingress_bridge.local_endpoint()};
+        out_cfg.direction = salias::BridgeDirection::LocalToRemote;
         auto egress_bridge =
-            salias::UdpEgressBridge<salias::Mode::FifoSpmc>::attach(shm_a, out_udp).value();
+            salias::ChannelBridge::attach<salias::Mode::FifoSpmc>(shm_a, out_cfg).value();
 
         // 验证 TTL 跨时钟域过滤（0ns 立即过期不占网络带宽，5s 长期有效送达两端）
         ASSERT_TRUE(pub_a.send_for(std::uint64_t{999}, 0ns).has_value());
@@ -1608,22 +1627,31 @@ TEST(BothTransportTest, LocalPriorityNeverStallsLocalShmWhenRemotePeerIsDead) {
 }
 
 TEST(BothTransportTest, ExternalBridgeAttachRejectsExternalBridgeDriveModeAndMultiProducerIngressLatchesReady) {
-    // 1) BUG-15a: UdpEgressBridge::attach / UdpIngressBridge::attach 拒绝 BothDriveMode::ExternalBridge，且不占用 SHM 槽位
+    // 1) BUG-15a: ChannelBridge::attach 拒绝 BothDriveMode::ExternalBridge，且不占用 SHM 槽位
     {
         const std::string shm_name = unique_shm_name("attach-reject-mode");
         salias::Config shm_cfg{.name = shm_name, .capacity = kWindow, .num_consumers = 1};
         auto ipc = salias::Channel<salias::Mode::FifoSpsc>::create(shm_cfg).value();
-        salias::UdpConfig ucfg{.channel_id = 2090};
+        salias::BridgeConfig bcfg{};
+        bcfg.udp = {.channel_id = 2090};
+        bcfg.drive_mode = salias::BothDriveMode::ExternalBridge;
 
-        auto bad_egress = salias::UdpEgressBridge<salias::Mode::FifoSpsc>::attach(
-            shm_name, ucfg, salias::BothDriveMode::ExternalBridge);
+        bcfg.direction = salias::BridgeDirection::LocalToRemote;
+        auto bad_egress = salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(shm_name, bcfg);
         ASSERT_FALSE(bad_egress.has_value());
         EXPECT_EQ(bad_egress.error(), salias::Error::BadConfig);
 
-        auto bad_ingress = salias::UdpIngressBridge<salias::Mode::FifoSpsc>::attach(
-            shm_name, ucfg, salias::BothDriveMode::ExternalBridge);
+        bcfg.direction = salias::BridgeDirection::RemoteToLocal;
+        auto bad_ingress = salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(shm_name, bcfg);
         ASSERT_FALSE(bad_ingress.has_value());
         EXPECT_EQ(bad_ingress.error(), salias::Error::BadConfig);
+
+        // 非法方向枚举值也应被拒绝且不占用槽位
+        bcfg.drive_mode = salias::BothDriveMode::Inline;
+        bcfg.direction = static_cast<salias::BridgeDirection>(99);
+        auto bad_dir = salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(shm_name, bcfg);
+        ASSERT_FALSE(bad_dir.has_value());
+        EXPECT_EQ(bad_dir.error(), salias::Error::BadConfig);
 
         // 确认失败调用未泄漏或霸占唯一的本地订阅/发布槽
         EXPECT_TRUE(ipc.subscriber().has_value());
@@ -1637,7 +1665,7 @@ TEST(BothTransportTest, ExternalBridgeAttachRejectsExternalBridgeDriveModeAndMul
         cfg.shm.name = unique_shm_name("multi-prod-latch-drain");
         cfg.udp.channel_id = 2091;
         cfg.udp.num_producers = 2;
-        cfg.ingress = true;
+        cfg.direction = salias::BridgeDirection::RemoteToLocal;
         cfg.drive_mode = salias::BothDriveMode::Inline;
         auto in = RawBoth::create(cfg).value();
         auto sub = in.subscriber().value();
@@ -1688,7 +1716,7 @@ TEST(BothTransportTest, ExternalBridgeAttachRejectsExternalBridgeDriveModeAndMul
         salias::BothConfig cfg;
         cfg.shm.name = unique_shm_name("single-prod-tail-drain");
         cfg.udp.channel_id = 2092;
-        cfg.ingress = true;
+        cfg.direction = salias::BridgeDirection::RemoteToLocal;
         cfg.drive_mode = salias::BothDriveMode::Inline;
         auto in = RawBoth::create(cfg).value();
         auto sub = in.subscriber().value();
@@ -1737,7 +1765,7 @@ TEST(BothTransportTest, LowLatencyEqual4MiBShmAndUdpRingAutoAlignsStopHeaderAndS
         bad_cfg.shm.profile = salias::Profile::LowLatency;
         bad_cfg.udp.channel_id = 2190;
         bad_cfg.udp.ring_bytes = kFourMiB;
-        bad_cfg.ingress = true;
+        bad_cfg.direction = salias::BridgeDirection::RemoteToLocal;
         bad_cfg.drive_mode = salias::BothDriveMode::Inline;
         auto rejected = RawBoth::create(bad_cfg);
         ASSERT_FALSE(rejected.has_value());
@@ -1754,7 +1782,7 @@ TEST(BothTransportTest, LowLatencyEqual4MiBShmAndUdpRingAutoAlignsStopHeaderAndS
         in_cfg.shm.shm_options.lifetime = salias::ShmLifetime::Persistent;
         in_cfg.udp.channel_id = 2190;
         in_cfg.udp.ring_bytes = kFourMiB;
-        in_cfg.ingress = true;
+        in_cfg.direction = salias::BridgeDirection::RemoteToLocal;
         in_cfg.drive_mode = salias::BothDriveMode::Inline;
 
         {
@@ -1807,7 +1835,7 @@ TEST(BothTransportTest, LowLatencyEqual4MiBShmAndUdpRingAutoAlignsStopHeaderAndS
         eg_cfg.shm.profile = salias::Profile::LowLatency;
         eg_cfg.udp.channel_id = 2191;
         eg_cfg.udp.ring_bytes = kFourMiB;
-        eg_cfg.ingress = false;
+        eg_cfg.direction = salias::BridgeDirection::LocalToRemote;
         eg_cfg.drive_mode = salias::BothDriveMode::Inline;
 
         auto eg_ch = RawBoth::create(eg_cfg);
@@ -1825,7 +1853,7 @@ TEST(BothTransportTest, SpinBudgetMicroBurstsAndSharedSocketDemuxAcrossBridges) 
     in1_cfg.udp.local = {"127.0.0.1", 0};
     in1_cfg.udp.ring_bytes = 256u << 10;
     in1_cfg.udp.share_socket = true;
-    in1_cfg.ingress = true;
+    in1_cfg.direction = salias::BridgeDirection::RemoteToLocal;
     in1_cfg.drive_mode = salias::BothDriveMode::DedicatedThread;
     in1_cfg.io_wait = salias::IoWaitPolicy::AdaptiveSpin;
     in1_cfg.spin_budget_us = 1500;

@@ -104,6 +104,12 @@ enum class BothBackpressurePolicy : std::uint8_t {
     LocalPriority = 1,   ///< 桥接目标无法接收时跳过该帧并累加 dropped_remote_messages()。
 };
 
+/// 本机 SHM 与远端网络之间的数据桥接方向。
+enum class BridgeDirection : std::uint8_t {
+    LocalToRemote = 0,  ///< 本机 SHM -> 远端网络（出站转发）。
+    RemoteToLocal = 1,  ///< 远端网络 -> 本机 SHM（入站灌入）。
+};
+
 /// IPv4 地址与 UDP 端口描述（port = 0 表示由操作系统分配临时端口）。
 struct EndpointAddress {
     std::string address = "127.0.0.1";
@@ -176,19 +182,33 @@ struct UdpConfig {
     UdpTuningOptions tuning{};                   ///< 高级 Socket 与 SLUD 协议微调参数。
 };
 
+/// 独立旁路桥接器（ChannelBridge::attach）的配置参数。
+struct BridgeConfig {
+    UdpConfig udp{};                                              ///< 远端 UDP 传输配置。
+    BridgeDirection direction = BridgeDirection::LocalToRemote;   ///< 桥接数据方向（默认本机 SHM -> 远端网络）。
+    BothDriveMode drive_mode = BothDriveMode::DedicatedThread;    ///< 驱动模式（支持 DedicatedThread / Inline）。
+    IoWaitPolicy io_wait = IoWaitPolicy::AdaptiveSpin;            ///< DedicatedThread 空闲等待策略。
+    BothBackpressurePolicy backpressure = BothBackpressurePolicy::StrictReliable;  ///< 背压耦合策略。
+    int io_thread_cpu = -1;                                       ///< DedicatedThread 模式下后台 I/O 泵线程绑核编号（-1 不绑核）。
+    std::uint32_t spin_budget_us = 50;                            ///< AdaptiveSpin 纯用户态 PAUSE 自旋驻留微秒预算。
+    std::uint32_t idle_sleep_us = 0;                              ///< 自旋耗尽后休眠/poll 步长（微秒；0 按策略默认：AdaptiveSpin 50，Sleep 200）。
+    std::uint16_t bridge_batch_size = 64;                         ///< 桥接器单步最大搬运帧数（0 视为默认 64）。
+    std::uint16_t ingress_lane_batch = 16;                        ///< 多生产者入站桥单流连续排空配额（0 视为默认 16）。
+};
+
 /// 创建或连接混合模式（本机具名 SHM + 远端 UDP）通道所需的参数。
 struct BothConfig {
-    Config shm{};                                ///< 原生具名 SHM 配置（本机进程可直接用 Ipc::connect(shm.name) 挂载）。
-    UdpConfig udp{};                             ///< 远端 UDP 传输配置。
+    Config shm{};                                                 ///< 原生具名 SHM 配置（本机进程可直接用 Ipc::connect(shm.name) 挂载）。
+    UdpConfig udp{};                                              ///< 远端 UDP 传输配置。
     BothDriveMode drive_mode = BothDriveMode::DedicatedThread;
     IoWaitPolicy io_wait = IoWaitPolicy::AdaptiveSpin;
     BothBackpressurePolicy backpressure = BothBackpressurePolicy::StrictReliable;
-    int io_thread_cpu = -1;                      ///< DedicatedThread 模式下后台 I/O 泵线程绑核编号（-1 不绑核）。
-    bool ingress = false;                        ///< false=本机写 SHM 并向远端 UDP Egress 广播；true=收远端 UDP 灌入本机 SHM。
-    std::uint32_t spin_budget_us = 50;           ///< AdaptiveSpin 纯用户态 PAUSE 自旋驻留微秒预算。
-    std::uint32_t idle_sleep_us = 0;             ///< 自旋耗尽后休眠/poll 步长（微秒；0 按策略默认：AdaptiveSpin 50，Sleep 200）。
-    std::uint16_t bridge_batch_size = 64;        ///< 桥接器单步最大搬运帧数（0 视为默认 64）。
-    std::uint16_t ingress_lane_batch = 16;       ///< 多生产者入站桥单流连续排空配额（0 视为默认 16）。
+    int io_thread_cpu = -1;                                       ///< DedicatedThread 模式下后台 I/O 泵线程绑核编号（-1 不绑核）。
+    BridgeDirection direction = BridgeDirection::LocalToRemote;   ///< 桥接数据方向（默认本机 SHM -> 远端网络）。
+    std::uint32_t spin_budget_us = 50;                            ///< AdaptiveSpin 纯用户态 PAUSE 自旋驻留微秒预算。
+    std::uint32_t idle_sleep_us = 0;                              ///< 自旋耗尽后休眠/poll 步长（微秒；0 按策略默认：AdaptiveSpin 50，Sleep 200）。
+    std::uint16_t bridge_batch_size = 64;                         ///< 桥接器单步最大搬运帧数（0 视为默认 64）。
+    std::uint16_t ingress_lane_batch = 16;                        ///< 多生产者入站桥单流连续排空配额（0 视为默认 16）。
 };
 
 }  // namespace salias

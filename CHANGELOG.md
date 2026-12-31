@@ -16,6 +16,13 @@ are released.
 
 ## [Unreleased]
 
+## [v9.0.0] - 2026-12-31
+
+### Changed (Breaking)
+
+- **统一旁路桥接接口**：移除 `salias::UdpEgressBridge` 与 `salias::UdpIngressBridge`，收敛为单一非模板句柄类 `salias::ChannelBridge`，通过 `ChannelBridge::attach<Mode, Schema>(shm_name, BridgeConfig)` 统一挂载具名 SHM 通道，并新增 `salias::BridgeConfig` 收拢桥接参数。
+- **自解释桥接方向枚举**：新增 `enum class salias::BridgeDirection : std::uint8_t { LocalToRemote = 0, RemoteToLocal = 1 }`，替换 `BothConfig::ingress` 布尔字段，统一 `Transport::Both` 与 `ChannelBridge` 的方向语义。
+
 ## [v8.2.0] - 2026-12-30
 
 ### Added

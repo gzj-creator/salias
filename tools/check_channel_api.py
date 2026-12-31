@@ -57,7 +57,7 @@ MCPP_IMPORT_TEST = ROOT / "checks/modules/import.cpp"
 FREEZE = ROOT / "doc/api/channel-api-freeze.json"
 FREEZE_STATE = "persistent_shm"
 REMOVAL_RELEASE_TAG = "v6.0.0"
-FREEZE_RELEASE_TAG = "v8.2.0"
+FREEZE_RELEASE_TAG = "v9.0.0"
 
 ALIASES = (
     "SubscriptionPolicy",
@@ -131,8 +131,8 @@ REMOVED_TYPE_EXPRESSIONS = {
 REMOVED_TYPE_EXPRESSIONS.update({f"salias::{name}": f"salias::{name}" for name in V7_REMOVED})
 NEGATIVE_CONTRACT_TESTS = {REMOVED_TEST}
 CODE_ROOTS = ("include", "src", "tests", "checks/modules", "checks/consumer", "bench", "example")
-EXPECTED_COUNTS = {"core": 42, "compat": 0, "extras": 0, "removed": 36}
-EXPECTED_MODULE_COUNTS = {"core": 42, "extras": 0}
+EXPECTED_COUNTS = {"core": 43, "compat": 0, "extras": 0, "removed": 36}
+EXPECTED_MODULE_COUNTS = {"core": 43, "extras": 0}
 FREEZE_PACKAGING_FILES = ("mcpp.toml", "build.mcpp")
 
 

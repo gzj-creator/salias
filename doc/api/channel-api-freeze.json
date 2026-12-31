@@ -1,13 +1,13 @@
 {
-  "aggregate_sha256": "d3af6d94b226a81f83db54847051710b7d547b2d6556e9e9242df69e63049df4",
+  "aggregate_sha256": "7c8c61b95ae4e6b3f690456b7e03950572128f607de21245b3d64885c664b535",
   "api": "salias-channel",
   "api_counts": {
     "compat": 0,
-    "core": 42,
+    "core": 43,
     "extras": 0,
     "removed": 36
   },
-  "basis_commit": "9d383ec68d17aecdf3b40328b07bf9c789e4d601",
+  "basis_commit": "e0d597c326825608ea7d479e31996dd08841e4d5",
   "files": [
     {
       "path": "build.mcpp",
@@ -15,7 +15,7 @@
     },
     {
       "path": "doc/api/channel-api-manifest.json",
-      "sha256": "84c65841773e523784c1a11b5559ad828f6b8e5c9db8ce242298ccca0ae8ecbc"
+      "sha256": "138bf418d2f6e8e36846b7d41fab1376c3126b37f42cf407845c1452cd15cb28"
     },
     {
       "path": "include/salias/channel.hpp",
@@ -23,11 +23,11 @@
     },
     {
       "path": "include/salias/config.hpp",
-      "sha256": "8a66ccb25ce67d35ad3f96405dc2a614866188a31e6c648bbf465a0bbfe52e64"
+      "sha256": "d1b4eb6cf0ae5b6b798911e87b692fa9cf9685b2f818eb9927cb11ecbf4fb252"
     },
     {
       "path": "include/salias/detail/both/both_channel.hpp",
-      "sha256": "3b63d49d18a81f35eacc7287851d66f29d5d026474ca5cc952080c92f476218d"
+      "sha256": "9722b6b5cc75f4210f6aaca216526de190e35fe544d787bf262d6b151a9c316b"
     },
     {
       "path": "include/salias/detail/both/both_publisher.hpp",
@@ -39,7 +39,7 @@
     },
     {
       "path": "include/salias/detail/both/udp_bridge.hpp",
-      "sha256": "e79e92f95fa5008208be5336a37236d6ef83a5349ca862d2b37d73b925b610d6"
+      "sha256": "1d9f4e1a6f3add1246c24bf6449d3aa03cc9c643a91e3fa7db7b5f5ee6db9620"
     },
     {
       "path": "include/salias/detail/common/channel_error.hpp",
@@ -151,7 +151,7 @@
     },
     {
       "path": "mcpp.toml",
-      "sha256": "307d5f0773a3c93e0b2ff50ed9573005930a828edb0f1dba6105ba49619934f3"
+      "sha256": "9c6b734665413f54c10fd6007f5c60bbfca133bef7c0ec4c6c759dd6ea817bcb"
     },
     {
       "path": "src/both/bridge_runner.hpp",
@@ -247,7 +247,7 @@
     },
     {
       "path": "src/salias.cppm",
-      "sha256": "184f8a2d489d5f2e71f25ef5add745f8c25795f8610480053afa03d4d771103d"
+      "sha256": "a935e21b8702801d8eedd850a978c9907814693b21e7f16b2b4690ad348ddc93"
     },
     {
       "path": "src/udp/datagram_sink.hpp",
@@ -286,12 +286,12 @@
       "sha256": "887aa5afa36614867a12087df28bc7f5545d69005d3532e865ee098f9c6e4bfc"
     }
   ],
-  "freeze_date": "2026-12-30",
+  "freeze_date": "2026-12-31",
   "module_export_counts": {
-    "core": 42,
+    "core": 43,
     "extras": 0
   },
-  "release_tag": "v8.2.0",
+  "release_tag": "v9.0.0",
   "schema_version": 1,
   "state": "persistent_shm",
   "wire_protocol_version": 18

@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "api": "salias-channel",
-  "baseline_date": "2026-12-30",
-  "baseline_version": "8.2.0",
+  "baseline_date": "2026-12-31",
+  "baseline_version": "9.0.0",
   "current_api_state": "persistent_shm",
   "removal_metadata": {
     "approved_by": "repository owner",
@@ -39,7 +39,10 @@
     "BothBackpressurePolicy",
     "BothConfig",
     "BothDriveMode",
+    "BridgeConfig",
+    "BridgeDirection",
     "Channel",
+    "ChannelBridge",
     "Config",
     "EndpointAddress",
     "Error",
@@ -71,9 +74,7 @@
     "Subscriber",
     "Transport",
     "UdpConfig",
-    "UdpEgressBridge",
     "UdpFanout",
-    "UdpIngressBridge",
     "UdpTuningOptions",
     "Unexpected",
     "unexpected"
@@ -86,7 +87,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 116,
+        "line": 122,
         "declaration": "struct Config {"
       },
       "replacement": "salias::Config (self)",
@@ -1321,7 +1322,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 108,
+        "line": 114,
         "declaration": "struct EndpointAddress {"
       },
       "replacement": "salias::EndpointAddress (self)",
@@ -1339,7 +1340,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 132,
+        "line": 138,
         "declaration": "struct UdpTuningOptions {"
       },
       "replacement": "salias::UdpTuningOptions (self)",
@@ -1357,7 +1358,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 150,
+        "line": 156,
         "declaration": "struct UdpConfig {"
       },
       "replacement": "salias::UdpConfig (self)",
@@ -1375,7 +1376,7 @@
       "status": "core",
       "location": {
         "file": "include/salias/config.hpp",
-        "line": 180,
+        "line": 200,
         "declaration": "struct BothConfig {"
       },
       "replacement": "salias::BothConfig (self)",
@@ -1385,7 +1386,53 @@
         "module": true,
         "mcpp": true
       },
-      "notes": "Generic Both egress reserves an additional slot. Raw and typed bridges preserve TTL. Egress uses udp.producer_id and ingress accepts one lane per UDP producer. Blocking ingress receives observe terminal bridge errors."
+      "notes": "Generic Both egress reserves an additional slot. Uses BridgeDirection (LocalToRemote / RemoteToLocal). Raw and typed bridges preserve TTL. Egress uses udp.producer_id and ingress accepts one lane per UDP producer. Blocking ingress receives observe terminal bridge errors."
+    },
+    {
+      "name": "salias::BridgeDirection",
+      "kind": "enum",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 108,
+        "declaration": "enum class BridgeDirection : std::uint8_t {"
+      },
+      "replacement": "salias::BridgeDirection (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "members": [
+        {
+          "name": "LocalToRemote",
+          "status": "core"
+        },
+        {
+          "name": "RemoteToLocal",
+          "status": "core"
+        }
+      ],
+      "notes": "Explicit data flow direction between local SHM and remote network."
+    },
+    {
+      "name": "salias::BridgeConfig",
+      "kind": "struct",
+      "status": "core",
+      "location": {
+        "file": "include/salias/config.hpp",
+        "line": 186,
+        "declaration": "struct BridgeConfig {"
+      },
+      "replacement": "salias::BridgeConfig (self)",
+      "exports": {
+        "header": true,
+        "umbrella": true,
+        "module": true,
+        "mcpp": true
+      },
+      "notes": "Configuration for standalone ChannelBridge::attach."
     },
     {
       "name": "salias::BadExpectedAccess",
@@ -1442,40 +1489,22 @@
       "notes": "Factory helper constructing salias::Unexpected<Error>."
     },
     {
-      "name": "salias::UdpEgressBridge",
-      "kind": "class_template",
+      "name": "salias::ChannelBridge",
+      "kind": "class",
       "status": "core",
       "location": {
         "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 740,
-        "declaration": "class UdpEgressBridge : public detail::both::ExternalBridgeBase {"
+        "line": 691,
+        "declaration": "class ChannelBridge {"
       },
-      "replacement": "salias::UdpEgressBridge (self)",
+      "replacement": "salias::ChannelBridge (self)",
       "exports": {
         "header": true,
         "umbrella": true,
         "module": true,
         "mcpp": true
       },
-      "notes": "Standalone SHM-to-UDP egress bridge for ExternalBridge deployments."
-    },
-    {
-      "name": "salias::UdpIngressBridge",
-      "kind": "class_template",
-      "status": "core",
-      "location": {
-        "file": "include/salias/detail/both/udp_bridge.hpp",
-        "line": 780,
-        "declaration": "class UdpIngressBridge : public detail::both::ExternalBridgeBase {"
-      },
-      "replacement": "salias::UdpIngressBridge (self)",
-      "exports": {
-        "header": true,
-        "umbrella": true,
-        "module": true,
-        "mcpp": true
-      },
-      "notes": "Standalone UDP-to-SHM ingress bridge for ExternalBridge deployments."
+      "notes": "Standalone non-template bridge handle attaching to named SHM channels via ChannelBridge::attach<Mode, Schema>(shm_name, BridgeConfig)."
     },
     {
       "name": "salias::ShmPermissions",

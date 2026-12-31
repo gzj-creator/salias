@@ -1,12 +1,12 @@
-# v8.1.0 公共接口基线
+# v9.0.0 公共接口基线
 
-2026-12-24。`main` 的基准提交为 `b10f11d`。
-[接口清单](channel-api-manifest.json)记录 42 个核心名称、36 个已删除名称，
-兼容别名和 extras 均为 0。[模块](../../src/salias.cppm)导出同一组 42 个核心名称。
+2026-12-31。`main` 的基准提交为 `e0d597c`。
+[接口清单](channel-api-manifest.json)记录 43 个核心名称、36 个已删除名称，
+兼容别名和 extras 均为 0。[模块](../../src/salias.cppm)导出同一组 43 个核心名称。
 
 [冻结记录](channel-api-freeze.json)涵盖 69 个文件，包括核心和公共头、模块接口、清单及
 mcpp 包配置。聚合 SHA-256 为
-`50d5cf56ce00441e127802347cd39a7281e32145199c74b48fc3a1bd2489e822`。
+`7c8c61b95ae4e6b3f690456b7e03950572128f607de21245b3d64885c664b535`。
 `basis_commit` 记录本次接口改动的起点。
 
 可靠通道控制段为 v18，Latest 为 v2，固定通道为 v3。协议版本独立于业务 schema 版本。

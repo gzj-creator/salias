@@ -4,7 +4,7 @@
  * @details 桥接引擎由以下方式驱动：
  *          - DedicatedThread：内部由 src/both/bridge_runner.cpp 驱动绑核 std::jthread（业务写线程 0 syscall）；
  *          - Inline：无后台线程，由调用方在业务循环或事件循环调用 progress() 内联推进同一 step()；
- *          - ExternalBridge：业务进程纯 Ipc 运行，独立进程通过 UdpEgressBridge / UdpIngressBridge 挂载具名 SHM。
+ *          - ExternalBridge：业务进程纯 Ipc 运行，独立进程通过 ChannelBridge::attach 挂载具名 SHM。
  *          StrictReliable 对暂时满窗的帧保序重试，LocalPriority 允许跳过并计数。
  */
 #pragma once
@@ -683,32 +683,110 @@ inline Result<void> validate_bridge_window(std::size_t shm_window, std::size_t u
     return {};
 }
 
-class ExternalBridgeBase {
+}  // namespace salias::detail::both
+
+namespace salias {
+
+/// 独立进程或旁路线程挂载本机具名 SHM 通用 Channel 并与远端网络桥接的统一句柄。
+class ChannelBridge {
 public:
+    ChannelBridge() noexcept = default;
+    ChannelBridge(ChannelBridge&&) noexcept = default;
+    ChannelBridge& operator=(ChannelBridge&&) noexcept = default;
+    ChannelBridge(const ChannelBridge&) = delete;
+    ChannelBridge& operator=(const ChannelBridge&) = delete;
+    ~ChannelBridge() noexcept = default;
+
+    /**
+     * @brief 挂载已有具名 SHM 通用 Channel 并按 config.direction 启动桥接。
+     * @tparam M 通道模式（须与目标 SHM 通道一致）。
+     * @tparam Schema 消息 Schema（默认为 RawPayloadSchema，须与目标 SHM 通道一致）。
+     * @param shm_name 本机具名 SHM 通道名。
+     * @param config 桥接配置（包含 UDP 参数、方向、驱动模式、背压与调度策略）。
+     * @return 成功返回 ChannelBridge 句柄，失败返回对应错误码。
+     */
+    template <Mode M, class Schema = RawPayloadSchema>
+    requires (std::same_as<Schema, RawPayloadSchema> || detail::WireSchema<Schema>)
+    static Result<ChannelBridge> attach(std::string_view shm_name,
+                                        const BridgeConfig& config) noexcept {
+        if (config.drive_mode != BothDriveMode::DedicatedThread &&
+            config.drive_mode != BothDriveMode::Inline) {
+            return unexpected(Error::BadConfig);
+        }
+        if (config.direction != BridgeDirection::LocalToRemote &&
+            config.direction != BridgeDirection::RemoteToLocal) {
+            return unexpected(Error::BadConfig);
+        }
+        const bool is_ingress = (config.direction == BridgeDirection::RemoteToLocal);
+        auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
+        if (!shm_ch) return unexpected(shm_ch.error());
+        // 外部桥接器只能读取创建者选定的窗口，挂载前检查可接受的最大完整帧。
+        if (config.backpressure == BothBackpressurePolicy::StrictReliable) {
+            auto valid = detail::both::validate_bridge_window<Schema>(
+                shm_ch->publication_window(), config.udp.ring_bytes, is_ingress);
+            if (!valid) return unexpected(valid.error());
+        }
+
+        std::shared_ptr<detail::both::BridgeState> eng;
+        if (!is_ingress) {
+            auto shm_sub = detail::both::BridgeAccess::subscribe(*shm_ch);
+            if (!shm_sub) return unexpected(shm_sub.error());
+            auto created = detail::both::VarEgressEngine<M, Schema>::create(
+                std::move(*shm_sub), config.udp, shm_ch->publication_window(),
+                config.backpressure, config.bridge_batch_size);
+            if (!created) return unexpected(created.error());
+            eng = std::move(*created);
+        } else {
+            auto shm_pub = shm_ch->publisher();
+            if (!shm_pub) return unexpected(shm_pub.error());
+            auto created = detail::both::VarIngressEngine<M, Schema>::create(
+                std::move(*shm_pub), config.udp, config.backpressure,
+                config.bridge_batch_size, config.ingress_lane_batch);
+            if (!created) return unexpected(created.error());
+            eng = std::move(*created);
+        }
+
+        ChannelBridge bridge(std::move(eng));
+        auto started = bridge.start(config.drive_mode, config.io_wait, config.io_thread_cpu,
+                                    config.spin_budget_us, config.idle_sleep_us, is_ingress);
+        if (!started) return unexpected(started.error());
+        return bridge;
+    }
+
+    /// @brief Inline 模式下在当前线程推进一次桥接步进；DedicatedThread 下返回 false。
     bool progress() noexcept { return !pump_.running() && engine_ && engine_->step(); }
+    /// @brief 查询桥接就绪状态；遇到不可恢复错误时返回对应 Error。
     [[nodiscard]] Result<bool> bridge_status() const noexcept {
         if (!engine_) return unexpected(Error::BadConfig);
         return engine_->bridge_status();
     }
+    /// @brief 返回当前生效的 UDP 载荷 MTU 字节预算。
     [[nodiscard]] std::uint16_t effective_mtu_bytes() const noexcept {
         return engine_ ? engine_->effective_mtu_bytes() : 0;
     }
+    /// @brief 返回本端实际绑定的 UDP 地址与端口。
     [[nodiscard]] EndpointAddress local_endpoint() const noexcept {
         return engine_ ? engine_->local_endpoint() : EndpointAddress{};
     }
-    [[nodiscard]] int native_handle() const noexcept { return engine_ ? engine_->native_handle() : -1; }
+    /// @brief 返回底层 UDP Socket 文件描述符（供外部事件循环集成）。
+    [[nodiscard]] int native_handle() const noexcept {
+        return engine_ ? engine_->native_handle() : -1;
+    }
+    /// @brief 返回 Inline 模式下距离下一次定时步进的等待时长。
     [[nodiscard]] std::chrono::nanoseconds next_timeout() const noexcept {
         return !pump_.running() && engine_ ? engine_->next_timeout() : std::chrono::nanoseconds::zero();
     }
+    /// @brief 返回累计成功转发的消息条数。
     [[nodiscard]] std::uint64_t forwarded_messages() const noexcept {
         return engine_ ? engine_->forwarded_messages() : 0u;
     }
+    /// @brief 返回 LocalPriority 策略下因目标背压跳过的消息条数。
     [[nodiscard]] std::uint64_t dropped_remote_messages() const noexcept {
         return engine_ ? engine_->dropped_remote_messages() : 0u;
     }
 
-protected:
-    explicit ExternalBridgeBase(std::shared_ptr<BridgeState> engine) noexcept
+private:
+    explicit ChannelBridge(std::shared_ptr<detail::both::BridgeState> engine) noexcept
         : engine_(std::move(engine)) {}
 
     Result<void> start(BothDriveMode mode, IoWaitPolicy wait, int cpu,
@@ -718,100 +796,16 @@ protected:
             return unexpected(Error::BadConfig);
         }
         if (mode == BothDriveMode::DedicatedThread) {
-            auto started =
-                BridgePump::start(engine_, wait, cpu, spin_budget_us, idle_sleep_us, ingress);
+            auto started = detail::both::BridgePump::start(
+                engine_, wait, cpu, spin_budget_us, idle_sleep_us, ingress);
             if (!started) return unexpected(started.error());
             pump_ = std::move(*started);
         }
         return {};
     }
 
-private:
-    std::shared_ptr<BridgeState> engine_;
-    BridgePump pump_;
-};
-
-}  // namespace salias::detail::both
-
-namespace salias {
-
-/// 独立进程/旁路线程挂载任意具名 SHM 通用 Channel 并向远端 UDP 转发（ExternalBridge 一等公民）
-template <Mode M, class Schema = RawPayloadSchema>
-class UdpEgressBridge : public detail::both::ExternalBridgeBase {
-public:
-    static Result<UdpEgressBridge> attach(std::string_view shm_name, const UdpConfig& udp_cfg,
-                                          BothDriveMode drive_mode = BothDriveMode::DedicatedThread,
-                                          IoWaitPolicy wait_policy = IoWaitPolicy::AdaptiveSpin,
-                                          BothBackpressurePolicy bp =
-                                              BothBackpressurePolicy::StrictReliable,
-                                          int cpu_index = -1,
-                                          std::uint32_t spin_budget_us = 50,
-                                          std::uint32_t idle_sleep_us = 0) noexcept {
-        if (drive_mode != BothDriveMode::DedicatedThread && drive_mode != BothDriveMode::Inline) {
-            return unexpected(Error::BadConfig);
-        }
-        auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
-        if (!shm_ch) return unexpected(shm_ch.error());
-        // 外部桥接器只能读取创建者选定的窗口，挂载前检查可接受的最大完整帧。
-        if (bp == BothBackpressurePolicy::StrictReliable) {
-            auto valid = detail::both::validate_bridge_window<Schema>(
-                shm_ch->publication_window(), udp_cfg.ring_bytes, /*ingress=*/false);
-            if (!valid) return unexpected(valid.error());
-        }
-        auto shm_sub = detail::both::BridgeAccess::subscribe(*shm_ch);
-        if (!shm_sub) return unexpected(shm_sub.error());
-
-        auto eng = detail::both::VarEgressEngine<M, Schema>::create(
-            std::move(*shm_sub), udp_cfg, shm_ch->publication_window(), bp);
-        if (!eng) return unexpected(eng.error());
-        UdpEgressBridge bridge(std::move(*eng));
-        auto started = bridge.start(drive_mode, wait_policy, cpu_index, spin_budget_us, idle_sleep_us,
-                                    /*ingress=*/false);
-        if (!started) return unexpected(started.error());
-        return bridge;
-    }
-
-private:
-    using ExternalBridgeBase::ExternalBridgeBase;
-};
-
-/// 独立进程或旁路线程接收 UDP 流，写入本机具名 SHM 通道。
-template <Mode M, class Schema = RawPayloadSchema>
-class UdpIngressBridge : public detail::both::ExternalBridgeBase {
-public:
-    static Result<UdpIngressBridge> attach(std::string_view shm_name, const UdpConfig& udp_cfg,
-                                           BothDriveMode drive_mode = BothDriveMode::DedicatedThread,
-                                           IoWaitPolicy wait_policy = IoWaitPolicy::AdaptiveSpin,
-                                           BothBackpressurePolicy bp =
-                                               BothBackpressurePolicy::StrictReliable,
-                                           int cpu_index = -1,
-                                           std::uint32_t spin_budget_us = 50,
-                                           std::uint32_t idle_sleep_us = 0) noexcept {
-        if (drive_mode != BothDriveMode::DedicatedThread && drive_mode != BothDriveMode::Inline) {
-            return unexpected(Error::BadConfig);
-        }
-        auto shm_ch = Channel<M, Schema, Transport::Ipc>::connect(shm_name);
-        if (!shm_ch) return unexpected(shm_ch.error());
-        if (bp == BothBackpressurePolicy::StrictReliable) {
-            auto valid = detail::both::validate_bridge_window<Schema>(
-                shm_ch->publication_window(), udp_cfg.ring_bytes, /*ingress=*/true);
-            if (!valid) return unexpected(valid.error());
-        }
-        auto shm_pub = shm_ch->publisher();
-        if (!shm_pub) return unexpected(shm_pub.error());
-
-        auto eng = detail::both::VarIngressEngine<M, Schema>::create(
-            std::move(*shm_pub), udp_cfg, bp);
-        if (!eng) return unexpected(eng.error());
-        UdpIngressBridge bridge(std::move(*eng));
-        auto started = bridge.start(drive_mode, wait_policy, cpu_index, spin_budget_us, idle_sleep_us,
-                                    /*ingress=*/true);
-        if (!started) return unexpected(started.error());
-        return bridge;
-    }
-
-private:
-    using ExternalBridgeBase::ExternalBridgeBase;
+    std::shared_ptr<detail::both::BridgeState> engine_;
+    detail::both::BridgePump pump_;
 };
 
 }  // namespace salias

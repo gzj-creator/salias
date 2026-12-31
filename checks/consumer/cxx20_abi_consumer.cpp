@@ -264,11 +264,19 @@ int main() {
         ll_cfg.shm.profile = salias::Profile::LowLatency;
         ll_cfg.udp.channel_id = 9103;
         ll_cfg.udp.ring_bytes = 4u << 20;
-        ll_cfg.ingress = true;
+        ll_cfg.direction = salias::BridgeDirection::RemoteToLocal;
         ll_cfg.drive_mode = salias::BothDriveMode::Inline;
         auto ll_ch = RawBoth::create(ll_cfg);
         require(ll_ch.has_value(), "BothConfig LowLatency explicit 8MiB/4MiB create");
         require(ll_ch->publication_window() == (4u << 20), "BothConfig LowLatency 4MiB window");
+
+        salias::BridgeConfig ext_cfg{};
+        ext_cfg.udp.channel_id = 9104;
+        ext_cfg.direction = salias::BridgeDirection::LocalToRemote;
+        ext_cfg.drive_mode = salias::BothDriveMode::ExternalBridge;
+        auto bad_ext = salias::ChannelBridge::attach<salias::Mode::FifoSpsc>(ll_cfg.shm.name, ext_cfg);
+        require(!bad_ext.has_value() && bad_ext.error() == salias::Error::BadConfig,
+                "ChannelBridge rejects ExternalBridge drive_mode in C++20");
     }
 
     return 0;

@@ -157,12 +157,12 @@ UDP 端点、Both 通道及独立桥提供 `effective_mtu_bytes()`，单位为 U
 `Both` 用 `create(BothConfig)` 或 `open_or_create(BothConfig)` 打开具名共享内存。
 通过 `shm.shm_options.lifetime` 选择持久模式，`unlink(name)` 仅清理本机共享段。重启仍须重建 UDP
 会话，远端确认进度和网络缓冲不会随共享段保留。桥启动失败会回滚本次新建的段，保留已有段。
-`ingress = false` 表示从 SHM 转到 UDP，
-`true` 表示从 UDP 写入 SHM。`Inline` 允许独立端点并发请求 `progress()`。
+`direction = BridgeDirection::LocalToRemote` 表示从本机 SHM 转到远端 UDP，
+`BridgeDirection::RemoteToLocal` 表示从远端 UDP 写入本机 SHM。`Inline` 允许独立端点并发请求 `progress()`。
 同一桥接器串行处理显式和隐式步进，忙时并发请求跳过本次步进，订阅者仍可读取 SHM。
 `DedicatedThread` 由后台线程推进，此时通道及独立桥的 `progress()` 返回 `false`，
 `next_timeout()` 返回 `0ns`。`ExternalBridge` 的业务进程只创建 SHM，桥接进程调用
-`UdpEgressBridge::attach` 或 `UdpIngressBridge::attach`。使用专用线程时，业务端须持有
+`ChannelBridge::attach<Mode, Schema>(shm_name, bridge_cfg)`。使用专用线程时，业务端须持有
 Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停止。通用入站订阅者仍可读完本机缓存，
 随后 `recv_copy()` 返回已有终止错误或 `SessionLost`。
 
@@ -188,7 +188,7 @@ Both 通道或独立桥，最后一个拥有该线程的对象销毁时线程停
 打开这些索引会返回 `NoSubscriberSlots` 或 `NoPublisherSlots`。要同时本机和远端消费，
 请使用至少两个消费者的 SPMC 或 MPMC。固定槽 `ExternalBridge` 返回 `BadConfig`。
 后台等待策略 `IoWaitPolicy::AdaptiveSpin` 支持通过 `spin_budget_us`（默认 50 µs）与 `idle_sleep_us` 配置纯用户态 `PAUSE` 自旋驻留预算及超时内核态等待步长；`IoWaitPolicy::Sleep` 在短暂自旋后休眠 200 µs，旧名称 `Futex` 仍可用。
-当 `BothConfig` 在 `StrictReliable` 且 `shm.profile = Profile::LowLatency` 下使用原始字节入站（`ingress = true`）时，须显式满足 `udp.ring_bytes <= shm.publication_window <= shm.capacity - 8`（不会静默修改 `shm.capacity`），否则返回 `BadConfig`。
+当 `BothConfig` 在 `StrictReliable` 且 `shm.profile = Profile::LowLatency` 下使用原始字节入站（`direction = BridgeDirection::RemoteToLocal`）时，须显式满足 `udp.ring_bytes <= shm.publication_window <= shm.capacity - 8`（不会静默修改 `shm.capacity`），否则返回 `BadConfig`。
 
 严格出站在收到兼容的 READY 后才开始读 SHM。静态多单播要求所有配置目标就绪，
 开放组播要求至少一个兼容成员就绪。单播和必需成员的窗口或包长不兼容时报 `BadConfig`。
